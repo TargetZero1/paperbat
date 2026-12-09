@@ -1,0 +1,22 @@
+[package]
+name = "paperbat-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Paperbat — Free, fast, 100% offline Adobe Acrobat alternative built in Rust"
+
+[lib]
+name = "paperbat_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+pdf-core.workspace = true
+tauri = { version = "2.13", features = ["tray-icon", "image-png"] }
+tauri-plugin-dialog = "2.9"
+tauri-plugin-single-instance = "2.5"
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true

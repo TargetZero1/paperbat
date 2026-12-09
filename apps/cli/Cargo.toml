@@ -1,0 +1,17 @@
+[package]
+name = "paperbat-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Paperbat — Fast, free, offline Adobe Acrobat alternative (CLI & native MCP server)"
+
+[[bin]]
+name = "paperbat"
+path = "src/main.rs"
+
+[dependencies]
+pdf-core.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true

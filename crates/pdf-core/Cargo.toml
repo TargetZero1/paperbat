@@ -1,0 +1,18 @@
+[package]
+name = "pdf-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust offline PDF rendering, organization, compression, signing, and conversion engine"
+
+[dependencies]
+hayro.workspace = true
+lopdf.workspace = true
+image.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+rayon.workspace = true
+flate2.workspace = true
+getrandom = "0.4"
+zip = { version = "2", default-features = false, features = ["deflate"] }
