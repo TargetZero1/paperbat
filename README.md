@@ -19,13 +19,21 @@
 
 <p align="center">
   <a href="#why-paperbat">Why Paperbat</a> ·
+  <a href="#desktop-studio">Screenshots</a> ·
   <a href="#speed--footprint">Benchmarks</a> ·
   <a href="#install">Install</a> ·
   <a href="#tools">34 Tools &amp; 22 MCP Tools</a> ·
   <a href="#security--sandboxing">Security</a> ·
   <a href="#cli-quick-reference-30-subcommands">CLI</a> ·
-  <a href="#acrobat-keyboard-shortcuts--windows-integration">Shortcuts</a> ·
   <a href="#architecture">Architecture</a>
+</p>
+
+<br>
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/TargetZero1/paperbat/main/docs/images/paperbat-home.png" alt="Paperbat Home Dashboard — Coral-crimson hero banner, Suggested Tools, pure-Rust Template Gallery, and Starred Recent Files" width="100%">
+  <br>
+  <sub>Paperbat Home Dashboard — instant offline templates, quick tools, PDF Spaces, and recent documents.</sub>
 </p>
 
 ---
@@ -68,7 +76,30 @@ Most free PDF apps stop at viewing, merging, and simple annotations — leaving 
 
 ---
 
-## Speed & Footprint
+## Desktop Studio
+
+Every screenshot below is captured directly from Paperbat's real Tauri 2 + React 19 UI rendering PDFs with the pure-Rust `hayro` engine (reproducible via [`docs/capture_screenshots.py`](docs/capture_screenshots.py)).
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/TargetZero1/paperbat/main/docs/images/paperbat-studio.png" alt="Paperbat Document Studio showing a rendered PDF page, All Tools sidebar, floating Quick Action rail, and live 95/100 Print Preflight Audit" width="100%">
+  <br>
+  <sub>Multi-tab Document Studio with pure-Rust rendering, floating Quick Action rail, and live 0–100 Print &amp; Archival Preflight Audit.</sub>
+</p>
+
+<table>
+<tr>
+<td width="50%"><img src="https://raw.githubusercontent.com/TargetZero1/paperbat/main/docs/images/paperbat-organize.png" alt="Organize Pages Grid showing 6 page cards, multi-select glow, inline blank page insertion, and bulk actions"></td>
+<td width="50%"><img src="https://raw.githubusercontent.com/TargetZero1/paperbat/main/docs/images/paperbat-alltools-light.png" alt="All Tools directory in Light Paper theme showing 34 categorized offline PDF tools with instant search"></td>
+</tr>
+<tr>
+<td align="center"><sub>Organize Pages Grid — multi-select, drag-to-reorder, rotate, duplicate &amp; extract</sub></td>
+<td align="center"><sub>Light Paper Theme — searchable 34-tool directory (100% free &amp; offline)</sub></td>
+</tr>
+</table>
+
+---
+
+## Speed &amp; Footprint
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/TargetZero1/paperbat/main/docs/speed.gif" width="760" alt="Paperbat pure-Rust PDF benchmarks: 14.6 ms summary, 15.9 ms Markdown export, 16.5 ms inspect and preflight, 17.3 ms Word docx export, 18.4 ms compress, 20.6 ms AES-256 encrypt, 22.1 ms merge, 34.6 ms 150 DPI PNG render">

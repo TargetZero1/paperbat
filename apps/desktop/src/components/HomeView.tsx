@@ -241,7 +241,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
     <div className="home-layout">
       <aside className="home-sidebar">
         <div className="brand-row">
-          <div className="brand-badge">P</div>
+          <img
+            src="/logo.png"
+            alt="Paperbat"
+            style={{ width: 28, height: 28, borderRadius: 7, display: "block" }}
+          />
           <span>Paperbat</span>
         </div>
 
