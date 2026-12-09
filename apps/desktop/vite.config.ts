@@ -4,6 +4,10 @@ import react from "@vitejs/plugin-react";
 export default defineConfig({
   plugins: [react()],
   clearScreen: false,
+  build: {
+    sourcemap: false,
+    minify: "esbuild",
+  },
   server: {
     port: 1420,
     strictPort: true,

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod mcp;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -316,7 +318,20 @@ enum Commands {
         pages: u32,
     },
     /// Start the native Model Context Protocol (MCP) JSON-RPC server over stdio
-    Mcp,
+    Mcp {
+        /// Restrict all MCP input reads to files inside these directories (repeatable)
+        #[arg(long = "read-root")]
+        read_roots: Vec<PathBuf>,
+        /// Restrict all MCP output writes to paths inside these directories (repeatable)
+        #[arg(long = "write-root")]
+        write_roots: Vec<PathBuf>,
+        /// Disable and hide all mutating/exporting MCP tools (inspection only)
+        #[arg(long)]
+        read_only: bool,
+        /// Reject input files larger than this size in MiB (default: 100)
+        #[arg(long, default_value_t = 100)]
+        max_file_mb: u64,
+    },
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -767,8 +782,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             create_sample_pdf(&output, pages)?;
             println!("Created {pages}-page sample PDF -> {}", output.display());
         }
-        Commands::Mcp => {
-            mcp::serve_stdio()?;
+        Commands::Mcp {
+            read_roots,
+            write_roots,
+            read_only,
+            max_file_mb,
+        } => {
+            let policy =
+                mcp::McpSecurityPolicy::new(read_roots, write_roots, read_only, max_file_mb)?;
+            mcp::serve_stdio(&policy)?;
         }
     }
     Ok(())

@@ -9,9 +9,9 @@
 <p align="center"><b>Free, 100% offline Adobe Acrobat alternative — Desktop PDF Studio, CLI &amp; 22-Tool MCP Server in pure Rust.</b></p>
 
 <p align="center">
-  <a href="https://github.com/TargetZero1/paperbat/actions/workflows/ci.yml"><img src="https://github.com/TargetZero1/paperbat/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/TargetZero1/paperbat/releases/latest"><img src="https://img.shields.io/github/v/release/TargetZero1/paperbat?color=e5484d&amp;label=release" alt="Release"></a>
   <img src="https://img.shields.io/badge/unsafe_code-forbid-34d399" alt="forbid(unsafe_code)">
+  <img src="https://img.shields.io/badge/100%25%20offline-zero%20telemetry-22c55e" alt="100% Offline, Zero Telemetry">
   <img src="https://img.shields.io/badge/Rust-2024%20Edition-e05a3a" alt="Rust 2024">
   <img src="https://img.shields.io/badge/Windows%20Installer-5.91%20MB-38bdf8" alt="5.91 MB Installer">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License">
@@ -22,10 +22,10 @@
   <a href="#speed--footprint">Benchmarks</a> ·
   <a href="#install">Install</a> ·
   <a href="#tools">34 Tools &amp; 22 MCP Tools</a> ·
+  <a href="#security--sandboxing">Security</a> ·
   <a href="#cli-quick-reference-30-subcommands">CLI</a> ·
   <a href="#acrobat-keyboard-shortcuts--windows-integration">Shortcuts</a> ·
-  <a href="#architecture">Architecture</a> ·
-  <a href="#build--test">Build</a>
+  <a href="#architecture">Architecture</a>
 </p>
 
 ---
@@ -115,24 +115,46 @@ Get-FileHash .\Paperbat_1.0.0_x64-setup.exe -Algorithm SHA256
 
 Paperbat's MCP server is strictly **opt-in**, binds **no network ports**, and runs over stdin/stdout only while invoked by your agent.
 
-**Claude Code:**
+**Claude Code (sandboxed to specific folders):**
 
 ```sh
-claude mcp add --scope user paperbat -- /path/to/paperbat-cli.exe mcp
+claude mcp add --scope user paperbat -- /path/to/paperbat-cli.exe mcp --read-root /path/to/pdfs --write-root /path/to/pdfs/out
 ```
 
-**Claude Desktop, Cursor, Codex, or Antigravity:**
+**Claude Desktop, Cursor, Codex, or Antigravity (sandboxed):**
 
 ```json
 {
   "mcpServers": {
     "paperbat": {
       "command": "/path/to/paperbat-cli.exe",
-      "args": ["mcp"]
+      "args": [
+        "mcp",
+        "--read-root", "/path/to/pdfs",
+        "--write-root", "/path/to/pdfs/out"
+      ]
     }
   }
 }
 ```
+
+---
+
+## Security &amp; Sandboxing
+
+Paperbat is engineered for sensitive documents — contracts, tax filings, medical forms, and IDs. See [`SECURITY.md`](SECURITY.md) for the full security policy.
+
+- **Workspace-wide `#![forbid(unsafe_code)]`**: enforced at compile time across `pdf-core`, `paperbat-cli`, and `paperbat-desktop`, with zero C/C++ PDFium or Poppler DLLs.
+- **Hardened release builds**: compiled with `overflow-checks = true`, `lto = "fat"`, `strip = true`, `panic = "abort"`, and `--remap-path-prefix` so local build paths, debug symbols, and unwind tables are stripped from shipped binaries.
+- **Zero-network Desktop CSP &amp; session hygiene**: strict Tauri 2 Content Security Policy (`connect-src 'none'`, `script-src 'self'`, `object-src 'none'`), production source maps disabled (`sourcemap: false`), atomic `.pdf` saves (write temp + rename), and automatic cleanup of per-PID session temp directories on exit.
+- **Opt-in MCP Access Gating**: `paperbat mcp` opens zero network ports and supports strict agent containment:
+
+| Flag | Default | Purpose |
+| :--- | :---: | :--- |
+| `--read-root <DIR>` | *(optional, repeatable)* | Canonicalizes and jails every input read inside approved directories (blocks `../` and symlink escapes) |
+| `--write-root <DIR>` | *(optional, repeatable)* | Canonicalizes and jails every output write inside approved directories |
+| `--read-only` | `false` | Hides and blocks all 14 mutating/exporting tools (inspection only) |
+| `--max-file-mb <N>` | `100` | Rejects oversized hostile files before parsing into memory |
 
 ### Build CLI from Source (Windows / macOS / Linux)
 

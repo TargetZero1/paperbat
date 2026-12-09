@@ -10,18 +10,189 @@ use pdf_core::{
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
+
+/// Maximum JSON-RPC request size (4 MiB) to defend against memory exhaustion over stdio.
+const MAX_JSONRPC_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Tools that never modify files on disk and remain permitted under `--read-only`.
+const READ_ONLY_TOOLS: &[&str] = &[
+    "pdf_inspect",
+    "pdf_extract_text",
+    "pdf_render_page",
+    "pdf_bookmarks",
+    "pdf_list_forms",
+    "pdf_preflight",
+    "pdf_compare",
+    "pdf_summary",
+];
+
+/// Access-control policy for the opt-in stdio MCP server.
+#[derive(Debug, Clone)]
+pub struct McpSecurityPolicy {
+    read_roots: Vec<PathBuf>,
+    write_roots: Vec<PathBuf>,
+    read_only: bool,
+    max_file_bytes: u64,
+}
+
+impl McpSecurityPolicy {
+    pub fn new(
+        read_roots: Vec<PathBuf>,
+        write_roots: Vec<PathBuf>,
+        read_only: bool,
+        max_file_mb: u64,
+    ) -> Result<Self, String> {
+        let canon_read = canonicalize_roots(read_roots, "--read-root")?;
+        let canon_write = canonicalize_roots(write_roots, "--write-root")?;
+        let max_file_bytes = max_file_mb.max(1).saturating_mul(1024 * 1024);
+        Ok(Self {
+            read_roots: canon_read,
+            write_roots: canon_write,
+            read_only,
+            max_file_bytes,
+        })
+    }
+
+    pub fn is_tool_allowed(&self, name: &str) -> bool {
+        !self.read_only || READ_ONLY_TOOLS.contains(&name)
+    }
+
+    /// Validate and canonicalize an existing input file path against `--read-root` and `--max-file-mb`.
+    pub fn check_read_path(&self, raw: &str) -> Result<PathBuf, String> {
+        let p = Path::new(raw);
+        let canon = std::fs::canonicalize(p)
+            .map_err(|e| format!("Cannot access input '{}': {e}", p.display()))?;
+        if !canon.is_file() {
+            return Err(format!("Input path is not a regular file: {}", p.display()));
+        }
+        if !self.read_roots.is_empty() && !self.read_roots.iter().any(|r| canon.starts_with(r)) {
+            return Err(format!(
+                "Access denied: '{}' is outside allowed --read-root directories",
+                p.display()
+            ));
+        }
+        let meta = std::fs::metadata(&canon)
+            .map_err(|e| format!("Failed to inspect '{}': {e}", canon.display()))?;
+        if meta.len() > self.max_file_bytes {
+            return Err(format!(
+                "File '{}' ({} bytes) exceeds --max-file-mb limit ({} bytes)",
+                p.display(),
+                meta.len(),
+                self.max_file_bytes
+            ));
+        }
+        Ok(canon)
+    }
+
+    /// Validate an output file path against `--write-root` (blocking `..` and symlink escapes).
+    pub fn check_write_file(&self, raw: &str) -> Result<PathBuf, String> {
+        if self.read_only {
+            return Err("Access denied: server is running in --read-only mode".to_string());
+        }
+        let p = PathBuf::from(raw);
+        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(format!(
+                "Access denied: parent traversal ('..') is forbidden in output path '{}'",
+                p.display()
+            ));
+        }
+        if self.write_roots.is_empty() {
+            return Ok(p);
+        }
+        let parent = p
+            .parent()
+            .filter(|par| !par.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = p
+            .file_name()
+            .ok_or_else(|| format!("Invalid output file path '{}'", p.display()))?;
+        let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
+            format!(
+                "Output directory '{}' must exist when --write-root is active: {e}",
+                parent.display()
+            )
+        })?;
+        let resolved = canon_parent.join(file_name);
+        if !self.write_roots.iter().any(|r| resolved.starts_with(r)) {
+            return Err(format!(
+                "Access denied: '{}' is outside allowed --write-root directories",
+                p.display()
+            ));
+        }
+        Ok(resolved)
+    }
+
+    /// Validate an output directory path (used by `pdf_burst`) against `--write-root`.
+    pub fn check_write_dir(&self, raw: &str) -> Result<PathBuf, String> {
+        if self.read_only {
+            return Err("Access denied: server is running in --read-only mode".to_string());
+        }
+        let p = PathBuf::from(raw);
+        if p.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(format!(
+                "Access denied: parent traversal ('..') is forbidden in output directory '{}'",
+                p.display()
+            ));
+        }
+        if self.write_roots.is_empty() {
+            return Ok(p);
+        }
+        let resolved = if p.exists() {
+            std::fs::canonicalize(&p)
+                .map_err(|e| format!("Cannot access output directory '{}': {e}", p.display()))?
+        } else {
+            let parent = p
+                .parent()
+                .filter(|par| !par.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let leaf = p
+                .file_name()
+                .ok_or_else(|| format!("Invalid output directory '{}'", p.display()))?;
+            let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
+                format!(
+                    "Parent of output directory '{}' must exist when --write-root is active: {e}",
+                    p.display()
+                )
+            })?;
+            canon_parent.join(leaf)
+        };
+        if !self.write_roots.iter().any(|r| resolved.starts_with(r)) {
+            return Err(format!(
+                "Access denied: '{}' is outside allowed --write-root directories",
+                p.display()
+            ));
+        }
+        Ok(resolved)
+    }
+}
+
+fn canonicalize_roots(roots: Vec<PathBuf>, flag: &str) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::with_capacity(roots.len());
+    for root in roots {
+        let canon = std::fs::canonicalize(&root)
+            .map_err(|e| format!("Invalid {flag} '{}': {e}", root.display()))?;
+        if !canon.is_dir() {
+            return Err(format!("{flag} '{}' is not a directory", root.display()));
+        }
+        out.push(canon);
+    }
+    Ok(out)
+}
 
 /// Lightweight, zero-overhead JSON-RPC 2.0 Model Context Protocol (MCP) server over stdio.
 /// Lets AI coding agents (Claude, Codex, Cursor, Antigravity) inspect, read, render, merge,
 /// split, burst, compress, export, compare, audit, and transform local PDFs natively offline.
-pub fn serve_stdio() -> io::Result<()> {
+pub fn serve_stdio(policy: &McpSecurityPolicy) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
 
     for line in stdin.lock().lines() {
         let line = line?;
+        if line.len() > MAX_JSONRPC_LINE_BYTES {
+            continue;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -55,7 +226,7 @@ pub fn serve_stdio() -> io::Result<()> {
             "tools/list" => json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": { "tools": tool_definitions() }
+                "result": { "tools": filtered_tool_definitions(policy) }
             }),
             "tools/call" => {
                 let params = req.get("params").cloned().unwrap_or(Value::Null);
@@ -64,7 +235,7 @@ pub fn serve_stdio() -> io::Result<()> {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                match dispatch_tool(name, &args) {
+                match dispatch_tool(name, &args, policy) {
                     Ok(content) => json!({
                         "jsonrpc": "2.0",
                         "id": req_id,
@@ -93,6 +264,25 @@ pub fn serve_stdio() -> io::Result<()> {
     }
 
     Ok(())
+}
+
+fn filtered_tool_definitions(policy: &McpSecurityPolicy) -> Value {
+    let defs = tool_definitions();
+    if !policy.read_only {
+        return defs;
+    }
+    let filtered: Vec<Value> = defs
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|tool| {
+            tool.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| policy.is_tool_allowed(n))
+        })
+        .collect();
+    Value::Array(filtered)
 }
 
 fn tool_definitions() -> Value {
@@ -376,7 +566,13 @@ fn tool_definitions() -> Value {
     ])
 }
 
-fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
+fn dispatch_tool(name: &str, args: &Value, policy: &McpSecurityPolicy) -> Result<Value, String> {
+    if !policy.is_tool_allowed(name) {
+        return Err(format!(
+            "Access denied: tool '{name}' is disabled in --read-only mode"
+        ));
+    }
+
     let get_str = |key: &str| -> Result<String, String> {
         args.get(key)
             .and_then(Value::as_str)
@@ -386,12 +582,12 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
 
     match name {
         "pdf_inspect" => {
-            let path = PathBuf::from(get_str("path")?);
+            let path = policy.check_read_path(&get_str("path")?)?;
             let meta = inspect_pdf(&path).map_err(|e| e.to_string())?;
             Ok(json!([{ "type": "text", "text": serde_json::to_string_pretty(&meta).unwrap() }]))
         }
         "pdf_extract_text" => {
-            let path = PathBuf::from(get_str("path")?);
+            let path = policy.check_read_path(&get_str("path")?)?;
             let pages = match args.get("pages").and_then(Value::as_str) {
                 Some(spec) if !spec.trim().is_empty() => {
                     let meta = inspect_pdf(&path).map_err(|e| e.to_string())?;
@@ -403,7 +599,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
             Ok(json!([{ "type": "text", "text": text }]))
         }
         "pdf_render_page" => {
-            let path = PathBuf::from(get_str("path")?);
+            let path = policy.check_read_path(&get_str("path")?)?;
             let page = args
                 .get("page")
                 .and_then(Value::as_u64)
@@ -418,43 +614,46 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
             }]))
         }
         "pdf_merge" => {
-            let inputs: Vec<PathBuf> = args
+            let raw_inputs = args
                 .get("inputs")
                 .and_then(Value::as_array)
-                .ok_or_else(|| "Missing array argument 'inputs'".to_string())?
-                .iter()
-                .filter_map(Value::as_str)
-                .map(PathBuf::from)
-                .collect();
-            let output = PathBuf::from(get_str("output")?);
+                .ok_or_else(|| "Missing array argument 'inputs'".to_string())?;
+            let mut inputs = Vec::with_capacity(raw_inputs.len());
+            for item in raw_inputs {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| "Every entry in 'inputs' must be a string path".to_string())?;
+                inputs.push(policy.check_read_path(s)?);
+            }
+            let output = policy.check_write_file(&get_str("output")?)?;
             let count = merge_pdfs(&inputs, &output).map_err(|e| e.to_string())?;
             Ok(
                 json!([{ "type": "text", "text": format!("Merged {count} pages into {}", output.display()) }]),
             )
         }
         "pdf_split" => {
-            let input = PathBuf::from(get_str("input")?);
+            let input = policy.check_read_path(&get_str("input")?)?;
             let pages = get_str("pages")?;
-            let output = PathBuf::from(get_str("output")?);
+            let output = policy.check_write_file(&get_str("output")?)?;
             let count = split_pdf(&input, &pages, &output).map_err(|e| e.to_string())?;
             Ok(
                 json!([{ "type": "text", "text": format!("Extracted {count} pages into {}", output.display()) }]),
             )
         }
         "pdf_burst" => {
-            let input = PathBuf::from(get_str("input")?);
+            let input = policy.check_read_path(&get_str("input")?)?;
             let pages_per_chunk = args
                 .get("pages_per_chunk")
                 .and_then(Value::as_u64)
                 .unwrap_or(1) as u32;
-            let output_dir = PathBuf::from(get_str("output_dir")?);
+            let output_dir = policy.check_write_dir(&get_str("output_dir")?)?;
             let parts =
                 burst_pdf(&input, pages_per_chunk, &output_dir).map_err(|e| e.to_string())?;
             Ok(json!([{ "type": "text", "text": serde_json::to_string_pretty(&parts).unwrap() }]))
         }
         "pdf_compress" => {
-            let input = PathBuf::from(get_str("input")?);
-            let output = PathBuf::from(get_str("output")?);
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let output = policy.check_write_file(&get_str("output")?)?;
             let preset = match args
                 .get("preset")
                 .and_then(Value::as_str)
@@ -469,62 +668,65 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
             Ok(json!([{ "type": "text", "text": serde_json::to_string_pretty(&report).unwrap() }]))
         }
         "pdf_from_images" => {
-            let images: Vec<PathBuf> = args
+            let raw_images = args
                 .get("images")
                 .and_then(Value::as_array)
-                .ok_or_else(|| "Missing array argument 'images'".to_string())?
-                .iter()
-                .filter_map(Value::as_str)
-                .map(PathBuf::from)
-                .collect();
-            let output = PathBuf::from(get_str("output")?);
+                .ok_or_else(|| "Missing array argument 'images'".to_string())?;
+            let mut images = Vec::with_capacity(raw_images.len());
+            for item in raw_images {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| "Every entry in 'images' must be a string path".to_string())?;
+                images.push(policy.check_read_path(s)?);
+            }
+            let output = policy.check_write_file(&get_str("output")?)?;
             let count = images_to_pdf(&images, &output).map_err(|e| e.to_string())?;
             Ok(
                 json!([{ "type": "text", "text": format!("Created {count}-page PDF at {}", output.display()) }]),
             )
         }
         "pdf_export_docx" => {
-            let input = PathBuf::from(get_str("input")?);
-            let output = PathBuf::from(get_str("output")?);
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let output = policy.check_write_file(&get_str("output")?)?;
             let pages = export_to_docx(&input, &output).map_err(|e| e.to_string())?;
             Ok(
                 json!([{ "type": "text", "text": format!("Exported {pages} pages to DOCX at {}", output.display()) }]),
             )
         }
         "pdf_export_md" => {
-            let input = PathBuf::from(get_str("input")?);
-            let output = PathBuf::from(get_str("output")?);
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let output = policy.check_write_file(&get_str("output")?)?;
             let pages = export_to_markdown(&input, &output).map_err(|e| e.to_string())?;
             Ok(
                 json!([{ "type": "text", "text": format!("Exported {pages} pages to Markdown at {}", output.display()) }]),
             )
         }
         "pdf_export_html" => {
-            let input = PathBuf::from(get_str("input")?);
-            let output = PathBuf::from(get_str("output")?);
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let output = policy.check_write_file(&get_str("output")?)?;
             let pages = export_to_html(&input, &output).map_err(|e| e.to_string())?;
             Ok(
                 json!([{ "type": "text", "text": format!("Exported {pages} pages to HTML at {}", output.display()) }]),
             )
         }
         "pdf_preflight" => {
-            let path = PathBuf::from(get_str("path")?);
+            let path = policy.check_read_path(&get_str("path")?)?;
             let report = preflight_audit(&path).map_err(|e| e.to_string())?;
             Ok(json!([{ "type": "text", "text": serde_json::to_string_pretty(&report).unwrap() }]))
         }
         "pdf_bookmarks" => {
-            let path = PathBuf::from(get_str("path")?);
+            let path = policy.check_read_path(&get_str("path")?)?;
             let items = list_bookmarks(&path).map_err(|e| e.to_string())?;
             Ok(json!([{ "type": "text", "text": serde_json::to_string_pretty(&items).unwrap() }]))
         }
         "pdf_list_forms" => {
-            let path = PathBuf::from(get_str("path")?);
+            let path = policy.check_read_path(&get_str("path")?)?;
             let fields = list_form_fields(&path).map_err(|e| e.to_string())?;
             Ok(json!([{ "type": "text", "text": serde_json::to_string_pretty(&fields).unwrap() }]))
         }
         "pdf_fill_forms" => {
-            let input = PathBuf::from(get_str("input")?);
-            let output = PathBuf::from(get_str("output")?);
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let output = policy.check_write_file(&get_str("output")?)?;
             let obj = args
                 .get("values")
                 .and_then(Value::as_object)
@@ -543,8 +745,8 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
             )
         }
         "pdf_crop" => {
-            let input = PathBuf::from(get_str("input")?);
-            let output = PathBuf::from(get_str("output")?);
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let output = policy.check_write_file(&get_str("output")?)?;
             let margins = CropMargins {
                 top: args.get("top").and_then(Value::as_f64).unwrap_or(0.05) as f32,
                 bottom: args.get("bottom").and_then(Value::as_f64).unwrap_or(0.05) as f32,
@@ -565,8 +767,8 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
             )
         }
         "pdf_bates" => {
-            let input = PathBuf::from(get_str("input")?);
-            let output = PathBuf::from(get_str("output")?);
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let output = policy.check_write_file(&get_str("output")?)?;
             let cfg = HeaderFooterConfig {
                 header_text: args
                     .get("header")
@@ -594,16 +796,16 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
             )
         }
         "pdf_sanitize" => {
-            let input = PathBuf::from(get_str("input")?);
-            let output = PathBuf::from(get_str("output")?);
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let output = policy.check_write_file(&get_str("output")?)?;
             let stripped = sanitize_metadata(&input, &output).map_err(|e| e.to_string())?;
             Ok(
                 json!([{ "type": "text", "text": format!("Stripped {stripped} metadata object(s) -> {}", output.display()) }]),
             )
         }
         "pdf_compare" => {
-            let a = PathBuf::from(get_str("a")?);
-            let b = PathBuf::from(get_str("b")?);
+            let a = policy.check_read_path(&get_str("a")?)?;
+            let b = policy.check_read_path(&get_str("b")?)?;
             let page = args.get("page").and_then(Value::as_u64).unwrap_or(1) as u32;
             let report = compare_pdfs(&a, &b, page).map_err(|e| e.to_string())?;
             let meta = json!({
@@ -624,24 +826,24 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
             ]))
         }
         "pdf_summary" => {
-            let path = PathBuf::from(get_str("path")?);
+            let path = policy.check_read_path(&get_str("path")?)?;
             let max_points = args.get("max_points").and_then(Value::as_u64).unwrap_or(5) as usize;
             let summary = summarize_pdf(&path, max_points).map_err(|e| e.to_string())?;
             Ok(json!([{ "type": "text", "text": serde_json::to_string_pretty(&summary).unwrap() }]))
         }
         "pdf_insert_blank" => {
-            let input = PathBuf::from(get_str("input")?);
+            let input = policy.check_read_path(&get_str("input")?)?;
             let after = args.get("after").and_then(Value::as_u64).unwrap_or(0) as u32;
-            let output = PathBuf::from(get_str("output")?);
+            let output = policy.check_write_file(&get_str("output")?)?;
             let total = insert_blank_page(&input, after, &output).map_err(|e| e.to_string())?;
             Ok(
                 json!([{ "type": "text", "text": format!("Inserted blank page after page {after} (now {total} pages) -> {}", output.display()) }]),
             )
         }
         "pdf_insert_image" => {
-            let input = PathBuf::from(get_str("input")?);
-            let image = PathBuf::from(get_str("image")?);
-            let output = PathBuf::from(get_str("output")?);
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let image = policy.check_read_path(&get_str("image")?)?;
+            let output = policy.check_write_file(&get_str("output")?)?;
             let page = args.get("page").and_then(Value::as_u64).unwrap_or(1) as u32;
             let rect = NormalizedRect {
                 x: args.get("x").and_then(Value::as_f64).unwrap_or(0.1) as f32,
@@ -655,5 +857,72 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value, String> {
             )
         }
         _ => Err(format!("Unknown tool: {name}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pdf_core::create_sample_pdf;
+
+    #[test]
+    fn mcp_security_policy_blocks_escape_and_read_only_writes() {
+        let base = std::env::temp_dir().join(format!("paperbat-sec-{}", std::process::id()));
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let inside_pdf = allowed.join("ok.pdf");
+        let outside_pdf = outside.join("secret.pdf");
+        create_sample_pdf(&inside_pdf, 1).unwrap();
+        create_sample_pdf(&outside_pdf, 1).unwrap();
+
+        let policy =
+            McpSecurityPolicy::new(vec![allowed.clone()], vec![allowed.clone()], false, 10)
+                .unwrap();
+
+        // Inside root succeeds
+        assert!(policy.check_read_path(inside_pdf.to_str().unwrap()).is_ok());
+        // Outside root is blocked
+        let err = policy
+            .check_read_path(outside_pdf.to_str().unwrap())
+            .unwrap_err();
+        assert!(err.contains("Access denied"));
+
+        // Parent traversal in write path is blocked
+        let traversal = allowed.join("..").join("outside").join("evil.pdf");
+        assert!(
+            policy
+                .check_write_file(traversal.to_str().unwrap())
+                .is_err()
+        );
+
+        // Outside write path is blocked
+        assert!(
+            policy
+                .check_write_file(outside.join("out.pdf").to_str().unwrap())
+                .is_err()
+        );
+        // Inside write path succeeds
+        assert!(
+            policy
+                .check_write_file(allowed.join("out.pdf").to_str().unwrap())
+                .is_ok()
+        );
+
+        // Read-only mode hides and blocks mutating tools
+        let ro = McpSecurityPolicy::new(vec![allowed.clone()], vec![], true, 10).unwrap();
+        let ro_tools = filtered_tool_definitions(&ro);
+        assert_eq!(ro_tools.as_array().unwrap().len(), READ_ONLY_TOOLS.len());
+        let ro_err = dispatch_tool(
+            "pdf_merge",
+            &json!({ "inputs": [], "output": "x.pdf" }),
+            &ro,
+        )
+        .unwrap_err();
+        assert!(ro_err.contains("--read-only"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

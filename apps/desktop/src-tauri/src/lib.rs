@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pdf_core::{
     BookmarkItem, CompressOptions, CompressPreset, CompressionReport, CropMargins, FormFieldInfo,
@@ -54,8 +56,20 @@ fn cmd_get_startup_files(state: tauri::State<'_, StartupFiles>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn session_temp_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("paperbat-session-{}", std::process::id()))
+}
+
+fn cleanup_session_temp() {
+    let dir = session_temp_dir();
+    if dir.exists() {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 #[tauri::command]
 fn cmd_quit_app(app: tauri::AppHandle) {
+    cleanup_session_temp();
     app.exit(0);
 }
 
@@ -80,7 +94,7 @@ struct CompareReportDto {
 
 #[tauri::command]
 fn cmd_create_temp_output(prefix: String) -> Result<String, String> {
-    let dir = std::env::temp_dir().join("paperbat-session");
+    let dir = session_temp_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let safe_prefix: String = prefix
@@ -109,9 +123,28 @@ async fn cmd_copy_file(from: String, to: String) -> Result<(), String> {
         if src == dst {
             return Ok(());
         }
-        std::fs::copy(&src, &dst)
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        let is_pdf = |p: &std::path::Path| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+        };
+        if !is_pdf(&src) || !is_pdf(&dst) {
+            return Err("Only .pdf files may be saved through cmd_copy_file".to_string());
+        }
+        let parent = dst
+            .parent()
+            .ok_or_else(|| "Destination path has no parent directory".to_string())?;
+        let tmp = parent.join(format!(
+            ".paperbat-save-{}-{}.tmp",
+            std::process::id(),
+            TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::copy(&src, &tmp).map_err(|e| e.to_string())?;
+        if let Err(err) = std::fs::rename(&tmp, &dst) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.to_string());
+        }
+        Ok(())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -877,7 +910,10 @@ pub fn run() {
                         show_main_window(app);
                         let _ = app.emit("tray-action", "images_to_pdf");
                     }
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        cleanup_session_temp();
+                        app.exit(0);
+                    }
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {

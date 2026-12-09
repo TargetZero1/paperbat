@@ -27,6 +27,8 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Build paperbat CLI + MCP server
+        env:
+          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/paperbat"
         run: cargo build --release --target ${{ matrix.target }} -p paperbat-cli
       - name: Package CLI archive
         run: |
@@ -60,6 +62,8 @@ jobs:
         run: npm ci
       - name: Build Tauri 2 Windows installers (NSIS + MSI)
         working-directory: apps/desktop
+        env:
+          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/paperbat"
         run: npm run tauri build
       - name: Collect installers
         shell: pwsh
