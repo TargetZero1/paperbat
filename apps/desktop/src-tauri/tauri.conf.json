@@ -1,12 +1,12 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Paperbat",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "identifier": "dev.paperbat.pdf",
   "build": {
-    "beforeDevCommand": "npm run dev",
-    "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeDevCommand": "trunk serve --config ../src-ui/Trunk.toml",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "trunk build --release --config ../src-ui/Trunk.toml",
     "frontendDist": "../dist"
   },
   "app": {

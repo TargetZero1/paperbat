@@ -78,7 +78,7 @@ Most free PDF apps stop at viewing, merging, and simple annotations — leaving 
 
 ## Desktop Studio
 
-Every screenshot below is captured directly from Paperbat's real Tauri 2 + React 19 UI rendering PDFs with the pure-Rust `hayro` engine (reproducible via [`docs/capture_screenshots.py`](docs/capture_screenshots.py)).
+Every screenshot below is captured directly from Paperbat's real **Tauri 2 + pure-Rust Leptos WASM** UI (zero TypeScript, zero Node.js) rendering PDFs with the pure-Rust `hayro` engine (reproducible via [`docs/capture_screenshots.py`](docs/capture_screenshots.py)).
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/TargetZero1/paperbat/main/docs/images/paperbat-studio.png" alt="Paperbat Document Studio showing a rendered PDF page, All Tools sidebar, floating Quick Action rail, and live 95/100 Print Preflight Audit" width="100%">
@@ -262,13 +262,15 @@ Paperbat mirrors standard Adobe Acrobat navigation and native Windows desktop er
 
 | Shortcut | Action | Shortcut | Action |
 | :--- | :--- | :--- | :--- |
-| `Ctrl+O` | Open PDF | `Ctrl+Z` / `Ctrl+Y` | Live Undo / Redo |
+| `Ctrl+K` | Command Palette (34 tools) | `Ctrl+Z` / `Ctrl+Y` | Live Undo / Redo |
+| `Ctrl+O` | Open PDF | `Ctrl+F` | Search text in document |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As | `Ctrl+F` | Search text in document |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom In / Out / Fit | `Ctrl+Shift+Plus` / `Minus` | Rotate page CW / CCW |
 | `V` / `H` | Select / Hand Pan | `T` / `U` / `S` / `D` | Text / Highlight / Sticky Note / Draw |
 | `←` / `→` or `PgUp` / `PgDn` | Previous / Next page | `Home` / `End` | First / Last page |
 | `Ctrl+W` | Close active tab | `?` | Open Shortcuts Cheat Sheet |
 
+- **100% Pure-Rust UI + 10 Languages + Crash Recovery**: built with **Leptos WASM + Tauri 2** (zero TypeScript, zero Node.js, zero `node_modules`), instant 10-language switcher (EN, ID, ES, DE, FR, JA, ZH, PT, RU, IT), and automatic session recovery after unexpected close.
 - **Lingering Windows System Tray**: closing the window minimizes Paperbat to the system tray for instant relaunch, with right-click quick actions (**Open Paperbat**, **Open PDF...**, **New Sample PDF**, **Quit**).
 - **Single-instance `.pdf` file association**: double-clicking any `.pdf` in Windows Explorer opens it directly as a new tab inside your running Paperbat window.
 - **Dual Themes + Night Paper Mode**: instant toggle between **Dark Studio** and **Light Paper** themes, plus one-click Document Paper Invert for late-night reading.
@@ -283,7 +285,7 @@ One shared `#![forbid(unsafe_code)]` Rust crate powers every surface — Desktop
 ```mermaid
 flowchart LR
     subgraph Surfaces
-        UI["Desktop Studio<br/>(Tauri 2 + React 19 + Vite)"]
+        UI["Desktop Studio<br/>(Tauri 2 + Pure-Rust Leptos WASM)"]
         CLI["paperbat CLI<br/>(30 subcommands)"]
         MCP["MCP Server<br/>(22 stdio JSON-RPC tools)"]
     end
@@ -303,16 +305,17 @@ flowchart LR
 paperbat/
 ├── crates/pdf-core/           # Shared pure-Rust PDF engine (#![forbid(unsafe_code)])
 ├── apps/cli/                  # Single-binary `paperbat` CLI + 22-tool stdio MCP server
-├── apps/desktop/              # Tauri 2.0 + React 19 + TypeScript Desktop PDF Studio
+├── apps/desktop/src-ui/       # 100% Pure-Rust Leptos WASM frontend (zero TypeScript/Node)
+├── apps/desktop/src-tauri/    # Tauri 2.0 native Windows/macOS/Linux shell + System Tray
 ├── docs/                      # Reproducible bench.ps1, speed_chart.py, brand assets
-└── .github/workflows/         # CI (fmt, clippy, test, frontend) & multi-OS Release workflow
+└── .github/workflows/         # CI & multi-OS Release workflow
 ```
 
 ---
 
 ## Build &amp; Test
 
-Requires **Rust 1.92+** (Edition 2024) and **Node.js 22+** (only for the Tauri desktop UI).
+Requires **Rust 1.92+** (Edition 2024) — **zero Node.js or npm required**.
 
 ```sh
 # Format, lint, and run all pure-Rust engine + CLI integration tests
@@ -320,11 +323,12 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p pdf-core -p paperbat-cli
 
-# Run or package the Tauri 2.0 desktop application
-cd apps/desktop
-npm ci
-npm run tauri dev     # Live desktop development
-npm run tauri build   # Build native release installers (.exe / .msi / .dmg / .AppImage)
+# Build or run the pure-Rust Tauri 2 + Leptos WASM desktop studio
+rustup target add wasm32-unknown-unknown
+cargo install trunk tauri-cli
+cd apps/desktop/src-tauri
+cargo tauri dev       # Live desktop development (Trunk + Tauri 2)
+cargo tauri build     # Build native release installers (.exe / .msi / .dmg / .AppImage)
 ```
 
 ---

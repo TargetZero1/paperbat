@@ -4,8 +4,8 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
-  - package-ecosystem: "npm"
-    directory: "/apps/desktop"
+  - package-ecosystem: "cargo"
+    directory: "/apps/desktop/src-ui"
     schedule:
       interval: "weekly"
   - package-ecosystem: "github-actions"

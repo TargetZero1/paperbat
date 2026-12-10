@@ -51,20 +51,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-node@v4
         with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
-      - name: Install desktop dependencies
-        working-directory: apps/desktop
-        run: npm ci
-      - name: Build Tauri 2 Windows installers (NSIS + MSI)
-        working-directory: apps/desktop
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Trunk & cargo-tauri
+        shell: pwsh
+        run: |
+          $tzip = "$env:TEMP\trunk.zip"
+          Invoke-WebRequest "https://github.com/trunk-rs/trunk/releases/download/v0.22.2/trunk-x86_64-pc-windows-msvc.zip" -OutFile $tzip
+          Expand-Archive $tzip "$env:USERPROFILE\.cargo\bin" -Force
+          $czip = "$env:TEMP\cargo-tauri.zip"
+          Invoke-WebRequest "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.0/cargo-tauri-x86_64-pc-windows-msvc.zip" -OutFile $czip
+          Expand-Archive $czip "$env:USERPROFILE\.cargo\bin" -Force
+      - name: Build Tauri 2 + Pure-Rust WASM Windows installers (NSIS + MSI)
+        working-directory: apps/desktop/src-tauri
         env:
           RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/paperbat"
-        run: npm run tauri build
+        run: cargo tauri build
       - name: Collect installers
         shell: pwsh
         run: |
