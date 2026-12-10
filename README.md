@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/unsafe_code-forbid-34d399" alt="forbid(unsafe_code)">
   <img src="https://img.shields.io/badge/100%25%20offline-zero%20telemetry-22c55e" alt="100% Offline, Zero Telemetry">
   <img src="https://img.shields.io/badge/Rust-2024%20Edition-e05a3a" alt="Rust 2024">
-  <img src="https://img.shields.io/badge/Windows%20Installer-5.91%20MB-38bdf8" alt="5.91 MB Installer">
+  <img src="https://img.shields.io/badge/Windows%20Installer-4.61%20MB-38bdf8" alt="4.61 MB Installer">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License">
 </p>
 
@@ -55,7 +55,7 @@ Not just a viewer: pure-Rust **Word (`.docx`), Markdown &amp; HTML export**, **0
 <td width="33%" valign="top">
 
 ### Humans &amp; AI Agents
-One `#![forbid(unsafe_code)]` Rust engine powers the **5.91 MB** Tauri 2 Desktop Studio (with Windows System Tray &amp; PDF Spaces), a **30-command CLI**, and a built-in **22-tool stdio MCP server** — 100% offline, zero accounts, zero telemetry.
+One `#![forbid(unsafe_code)]` Rust engine powers the **4.61 MB** Tauri 2 + pure-Rust Leptos WASM Desktop Studio (with Windows System Tray, pinch-to-zoom, Presentation Mode &amp; PDF Spaces), a **30-command CLI**, and a built-in **22-tool stdio MCP server** — 100% offline, zero accounts, zero telemetry.
 
 </td>
 </tr>
@@ -107,12 +107,12 @@ Every screenshot below is captured directly from Paperbat's real **Tauri 2 + pur
 
 Measured end-to-end (full CLI process launch + PDF parse + output write, median of 3 runs after 1 warm-up) on Windows 11 x64 (`--release`, `lto = "thin"`, `strip = "symbols"`). Reproduce on your own machine with [`docs/bench.ps1`](docs/bench.ps1); the chart is drawn by [`docs/speed_chart.py`](docs/speed_chart.py).
 
-| Artifact / Operation | Paperbat v1.0.0 (Measured) | Notes |
+| Artifact / Operation | Paperbat v1.1.1 (Measured) | Notes |
 | :--- | :---: | :--- |
-| **Windows NSIS Installer (`.exe`)** | **5.91 MB** | Includes `.pdf` file association + System Tray |
-| **Windows MSI Installer (`.msi`)** | **8.45 MB** | Standard Windows Installer package |
-| **Standalone CLI + 22-Tool MCP (`.exe`)** | **12.46 MB** | Single binary with embedded fonts &amp; CMaps |
-| **Portable Desktop App (`.exe`)** | **22.01 MB** | Zero-install standalone Tauri 2 executable |
+| **Windows NSIS Installer (`.exe`)** | **4.61 MB** | Includes `.pdf` file association + System Tray |
+| **Windows MSI Installer (`.msi`)** | **6.22 MB** | Standard Windows Installer package |
+| **Standalone CLI + 22-Tool MCP (`.exe`)** | **7.50 MB** | Single binary with embedded fonts &amp; CMaps |
+| **Portable Desktop App (`.exe`)** | **11.32 MB** | Zero-install standalone Tauri 2 + Leptos WASM executable |
 | **Offline extractive summary (10 pages)** | **14.6 ms** | Pure-Rust TF scoring, zero API keys |
 | **Export 10-page PDF → Markdown (`.md`)** | **15.9 ms** | Clean page-headed Markdown |
 | **Inspect / Preflight print audit (10 pages)** | **16.5 ms** | Fonts, low-res images, encryption, 0–100 score |
@@ -127,19 +127,19 @@ Measured end-to-end (full CLI process launch + PDF parse + output write, median 
 
 ### Desktop App &amp; CLI (Windows x64)
 
-Download directly from [**GitHub Releases (`v1.0.0`)**](https://github.com/TargetZero1/paperbat/releases/latest) — every release includes `SHA256SUMS.txt`:
+Download directly from [**GitHub Releases (`v1.1.1`)**](https://github.com/TargetZero1/paperbat/releases/latest) — every release includes `SHA256SUMS.txt`:
 
 | Package | Size | Best For |
 | :--- | :---: | :--- |
-| **`Paperbat_1.0.0_x64-setup.exe`** | **5.91 MB** | Recommended Windows installer (`.pdf` association, Start Menu, System Tray) |
-| **`Paperbat_1.0.0_x64_en-US.msi`** | **8.45 MB** | Enterprise / standard MSI deployment |
-| **`Paperbat-Portable.exe`** | **22.01 MB** | Zero-install standalone desktop executable (run from USB or any folder) |
-| **`paperbat-cli.exe`** | **12.46 MB** | Standalone CLI + 22-tool MCP server for terminals, CI, and AI agents |
+| **`Paperbat_1.1.1_x64-setup.exe`** | **4.61 MB** | Recommended Windows installer (`.pdf` association, Start Menu, System Tray) |
+| **`Paperbat_1.1.1_x64_en-US.msi`** | **6.22 MB** | Enterprise / standard MSI deployment |
+| **`Paperbat-Portable.exe`** | **11.32 MB** | Zero-install standalone desktop executable (run from USB or any folder) |
+| **`paperbat-cli.exe`** | **7.50 MB** | Standalone CLI + 22-tool MCP server for terminals, CI, and AI agents |
 
 Verify your download against `SHA256SUMS.txt` in PowerShell:
 
 ```powershell
-Get-FileHash .\Paperbat_1.0.0_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Paperbat_1.1.1_x64-setup.exe -Algorithm SHA256
 ```
 
 ### AI Agents (22-Tool Stdio MCP Server)
@@ -177,7 +177,7 @@ Paperbat is engineered for sensitive documents — contracts, tax filings, medic
 
 - **Workspace-wide `#![forbid(unsafe_code)]`**: enforced at compile time across `pdf-core`, `paperbat-cli`, and `paperbat-desktop`, with zero C/C++ PDFium or Poppler DLLs.
 - **Hardened release builds**: compiled with `overflow-checks = true`, `lto = "fat"`, `strip = true`, `panic = "abort"`, and `--remap-path-prefix` so local build paths, debug symbols, and unwind tables are stripped from shipped binaries.
-- **Zero-network Desktop CSP &amp; session hygiene**: strict Tauri 2 Content Security Policy (`connect-src 'none'`, `script-src 'self'`, `object-src 'none'`), production source maps disabled (`sourcemap: false`), atomic `.pdf` saves (write temp + rename), and automatic cleanup of per-PID session temp directories on exit.
+- **Zero-network Desktop CSP &amp; session hygiene**: strict Tauri 2 Content Security Policy (`connect-src 'none'`, `script-src 'self'`, `object-src 'none'`), pure-Rust WebAssembly UI (zero npm/JS dependencies), atomic `.pdf` saves (write temp + rename), and automatic cleanup of per-PID session temp directories on exit.
 - **Opt-in MCP Access Gating**: `paperbat mcp` opens zero network ports and supports strict agent containment:
 
 | Flag | Default | Purpose |

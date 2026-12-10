@@ -1156,16 +1156,20 @@ pub fn App() -> impl IntoView {
                         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px 18px;font-size:13px">
                             <div><kbd>"Ctrl+K"</kbd>" Command Palette"</div>
                             <div><kbd>"Ctrl+O"</kbd>" Open PDF"</div>
-                            <div><kbd>"Ctrl+S"</kbd>" Save"</div>
-                            <div><kbd>"Ctrl+Shift+S"</kbd>" Save As"</div>
-                            <div><kbd>"Ctrl+Z"</kbd>" Undo"</div>
-                            <div><kbd>"Ctrl+Y"</kbd>" Redo"</div>
+                            <div><kbd>"Ctrl+S"</kbd>" / "<kbd>"Ctrl+Shift+S"</kbd>" Save / As"</div>
+                            <div><kbd>"Ctrl+Z"</kbd>" / "<kbd>"Ctrl+Y"</kbd>" Undo / Redo"</div>
                             <div><kbd>"Ctrl+F"</kbd>" Find in PDF"</div>
-                            <div><kbd>"Ctrl+W"</kbd>" Close Tab"</div>
-                            <div><kbd>"Ctrl+="</kbd>" / "<kbd>"Ctrl+-"</kbd>" Zoom"</div>
-                            <div><kbd>"←"</kbd>" / "<kbd>"→"</kbd>" Prev / Next Page"</div>
-                            <div><kbd>"V"</kbd>" / "<kbd>"T"</kbd>" Select / Text"</div>
-                            <div><kbd>"?"</kbd>" Toggle Shortcuts"</div>
+                            <div><kbd>"Ctrl+D"</kbd>" Edit Properties"</div>
+                            <div><kbd>"Ctrl+P"</kbd>" Print PDF"</div>
+                            <div><kbd>"F11"</kbd>" / "<kbd>"Ctrl+L"</kbd>" Presentation Mode"</div>
+                            <div><kbd>"Ctrl+0"</kbd>" / "<kbd>"1"</kbd>" / "<kbd>"2"</kbd>" Fit / 100% / Width"</div>
+                            <div><kbd>"Pinch"</kbd>" / "<kbd>"Ctrl+Wheel"</kbd>" Smooth Zoom"</div>
+                            <div><kbd>"↑ ↓ ← →"</kbd>" / "<kbd>"Space"</kbd>" Scroll & Slides"</div>
+                            <div><kbd>"Ctrl+Shift+±"</kbd>" Rotate CW / CCW"</div>
+                            <div><kbd>"V"</kbd>" / "<kbd>"H"</kbd>" / "<kbd>"E"</kbd>" Select / Hand / Edit"</div>
+                            <div><kbd>"T"</kbd>" / "<kbd>"U"</kbd>" / "<kbd>"S"</kbd>" / "<kbd>"D"</kbd>" Annotate"</div>
+                            <div><kbd>"F4"</kbd>" / "<kbd>"F8"</kbd>" Toggle Sidebars"</div>
+                            <div><kbd>"Ctrl+W"</kbd>" / "<kbd>"?"</kbd>" Close Tab / Help"</div>
                         </div>
                     </div>
                 </div>

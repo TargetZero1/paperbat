@@ -459,6 +459,46 @@ pub fn add_header_footer_bates(
     Ok(total)
 }
 
+/// Update standard PDF `/Info` document properties (Title, Author, Subject, Keywords).
+pub fn update_metadata(
+    input: &Path,
+    title: Option<&str>,
+    author: Option<&str>,
+    subject: Option<&str>,
+    keywords: Option<&str>,
+    output: &Path,
+) -> Result<()> {
+    let mut doc = Document::load(input)?;
+    let info_id = if let Ok(Object::Reference(id)) = doc.trailer.get(b"Info") {
+        *id
+    } else {
+        let id = doc.add_object(dictionary! {});
+        doc.trailer.set("Info", Object::Reference(id));
+        id
+    };
+
+    if let Ok(Object::Dictionary(dict)) = doc.get_object_mut(info_id) {
+        let apply = |d: &mut lopdf::Dictionary, key: &[u8], val: Option<&str>| {
+            if let Some(v) = val {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    d.remove(key);
+                } else {
+                    d.set(key, Object::string_literal(trimmed));
+                }
+            }
+        };
+        apply(dict, b"Title", title);
+        apply(dict, b"Author", author);
+        apply(dict, b"Subject", subject);
+        apply(dict, b"Keywords", keywords);
+    }
+
+    let mut file = std::fs::File::create(output)?;
+    doc.save_to(&mut file)?;
+    Ok(())
+}
+
 /// Visually and textually compare two PDFs on a given 1-based page (highlights changed pixels in magenta).
 pub fn compare_pdfs(path_a: &Path, path_b: &Path, page_1based: u32) -> Result<CompareReport> {
     let doc_a = Document::load(path_a)?;

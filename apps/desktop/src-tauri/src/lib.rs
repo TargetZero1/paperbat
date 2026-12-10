@@ -13,7 +13,7 @@ use pdf_core::{
     insert_image_on_page, inspect_page_elements, inspect_pdf, list_bookmarks, list_form_fields,
     merge_pdfs, parse_page_ranges, preflight_audit, protect_pdf, render_page_png,
     reorder_and_transform, replace_pdf_image, sanitize_metadata, search_text, split_pdf,
-    stamp_signature_png, summarize_pdf, unlock_pdf,
+    stamp_signature_png, summarize_pdf, unlock_pdf, update_metadata,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -65,6 +65,41 @@ fn cleanup_session_temp() {
     if dir.exists() {
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[tauri::command]
+fn cmd_toggle_fullscreen(app: tauri::AppHandle) -> Result<bool, String> {
+    if let Some(window) = app.get_webview_window("main") {
+        let cur = window.is_fullscreen().unwrap_or(false);
+        window.set_fullscreen(!cur).map_err(|e| e.to_string())?;
+        Ok(!cur)
+    } else {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+async fn cmd_update_metadata(
+    input: String,
+    title: Option<String>,
+    author: Option<String>,
+    subject: Option<String>,
+    keywords: Option<String>,
+    output: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        update_metadata(
+            &PathBuf::from(input),
+            title.as_deref(),
+            author.as_deref(),
+            subject.as_deref(),
+            keywords.as_deref(),
+            &PathBuf::from(output),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -927,7 +962,9 @@ pub fn run() {
                     }
                 });
 
-            if let Ok(app_icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png")) {
+            if let Ok(app_icon) =
+                tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))
+            {
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.set_icon(app_icon.clone());
                 }
@@ -948,6 +985,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             cmd_get_startup_files,
+            cmd_toggle_fullscreen,
+            cmd_update_metadata,
             cmd_quit_app,
             cmd_create_temp_output,
             cmd_copy_file,

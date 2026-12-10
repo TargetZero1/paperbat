@@ -64,7 +64,7 @@ pub use organize::{
 pub use pro_tools::{
     CompareReport, CropMargins, HeaderFooterConfig, NormPoint, PdfSummary, TemplateKind,
     add_freehand_ink, add_header_footer_bates, add_sticky_note, compare_pdfs, create_template_pdf,
-    crop_pages, sanitize_metadata, summarize_pdf,
+    crop_pages, sanitize_metadata, summarize_pdf, update_metadata,
 };
 pub use protect::protect_pdf;
 pub use render::{

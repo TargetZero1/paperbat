@@ -358,6 +358,32 @@ pub async fn quit_app() -> Result<(), String> {
     tauri_invoke_unit("cmd_quit_app", &serde_json::json!({})).await
 }
 
+pub async fn toggle_fullscreen() -> Result<bool, String> {
+    tauri_invoke("cmd_toggle_fullscreen", &serde_json::json!({})).await
+}
+
+pub async fn update_metadata(
+    input: &str,
+    title: Option<&str>,
+    author: Option<&str>,
+    subject: Option<&str>,
+    keywords: Option<&str>,
+    output: &str,
+) -> Result<(), String> {
+    tauri_invoke_unit(
+        "cmd_update_metadata",
+        &serde_json::json!({
+            "input": input,
+            "title": title,
+            "author": author,
+            "subject": subject,
+            "keywords": keywords,
+            "output": output
+        }),
+    )
+    .await
+}
+
 pub async fn create_temp_output(prefix: &str) -> Result<String, String> {
     tauri_invoke(
         "cmd_create_temp_output",

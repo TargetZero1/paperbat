@@ -10,7 +10,7 @@ use pdf_core::{
     images_to_pdf, insert_blank_page, insert_image_on_page, inspect_page_elements, inspect_pdf,
     list_bookmarks, list_form_fields, merge_pdfs, preflight_audit, protect_pdf, render_page_png,
     replace_pdf_image, rotate_pages, sanitize_metadata, search_text, split_pdf,
-    stamp_signature_png, summarize_pdf, unlock_pdf,
+    stamp_signature_png, summarize_pdf, unlock_pdf, update_metadata,
 };
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
@@ -714,6 +714,22 @@ fn v1_exporters_and_pro_tools() {
         .as_bool()
         .unwrap();
     assert!(need_app);
+
+    // Verify editable document properties roundtrip (Ctrl+D)
+    let meta_pdf = dir.join("meta_updated.pdf");
+    update_metadata(
+        &filled_pdf,
+        Some("Q4 Executive Deck"),
+        Some("Paperbat QA"),
+        Some("Board Review"),
+        Some("quarterly,slides,offline"),
+        &meta_pdf,
+    )
+    .unwrap();
+    let meta_info = inspect_pdf(&meta_pdf).unwrap();
+    assert_eq!(meta_info.title.as_deref(), Some("Q4 Executive Deck"));
+    assert_eq!(meta_info.author.as_deref(), Some("Paperbat QA"));
+    assert_eq!(meta_info.subject.as_deref(), Some("Board Review"));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
