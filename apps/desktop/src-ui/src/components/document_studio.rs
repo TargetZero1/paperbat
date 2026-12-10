@@ -283,6 +283,10 @@ pub fn DocumentStudio(
     let (dirty_order, set_dirty_order) = signal(false);
     let (active_index, set_active_index) = signal::<usize>(0);
     let (zoom, set_zoom) = signal::<f32>(1.2);
+    let (visual_zoom, set_visual_zoom) = signal::<f32>(1.2);
+    let zoom_debounce_id = StoredValue::new_local(None::<i32>);
+    let pinch_start_dist = StoredValue::new_local(None::<f64>);
+    let pinch_start_zoom = StoredValue::new_local(1.2_f32);
     let (rendered, set_rendered) = signal::<Option<RenderedPage>>(None);
     let (loading_page, set_loading_page) = signal(false);
     let (thumbnails, set_thumbnails) = signal::<HashMap<u32, String>>(HashMap::new());
@@ -794,6 +798,79 @@ pub fn DocumentStudio(
             }
         });
     on_cleanup(move || key_handle.remove());
+
+    // Keep visual_zoom synced whenever crisp zoom is changed via buttons or shortcuts
+    Effect::new(move |_| {
+        set_visual_zoom.set(zoom.get());
+    });
+
+    // Smooth 60 FPS visual pinch-zoom with 130ms debounced crisp hayro re-render
+    let schedule_pinch_zoom = move |target: f32| {
+        let clamped = target.clamp(0.4, 3.5);
+        set_visual_zoom.set(clamped);
+        if let Some(win) = web_sys::window() {
+            if let Some(old_id) = zoom_debounce_id.get_value() {
+                win.clear_timeout_with_handle(old_id);
+            }
+            let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
+                set_zoom.set(clamped);
+            });
+            if let Ok(id) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
+                cb.as_ref().unchecked_ref(),
+                130,
+            ) {
+                zoom_debounce_id.set_value(Some(id));
+            }
+        }
+    };
+
+    // Windows Precision Touchpad / macOS Trackpad pinch-to-zoom + Ctrl+MouseWheel
+    // (Chromium/WebView2 dispatches touchpad pinch gestures as `wheel` with `ctrlKey = true`).
+    if let Some(win) = web_sys::window() {
+        let wheel_cb = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::WheelEvent)>::new(
+            move |e: web_sys::WheelEvent| {
+                if !e.ctrl_key() && !e.meta_key() {
+                    return;
+                }
+                e.prevent_default();
+                let dy = e.delta_y() as f32;
+                // Normalize pixel vs line delta modes; clamp extreme single-tick spikes
+                let norm_dy = match e.delta_mode() {
+                    1 => dy * 16.0,
+                    2 => dy * 100.0,
+                    _ => dy,
+                }
+                .clamp(-120.0, 120.0);
+                let factor = (-norm_dy * 0.0085).exp();
+                let next = visual_zoom.get_untracked() * factor;
+                schedule_pinch_zoom(next);
+            },
+        );
+        let opts = web_sys::AddEventListenerOptions::new();
+        opts.set_passive(false);
+        let _ = win.add_event_listener_with_callback_and_add_event_listener_options(
+            "wheel",
+            wheel_cb.as_ref().unchecked_ref(),
+            &opts,
+        );
+        let wheel_cb_holder = StoredValue::new_local(Some(wheel_cb));
+        on_cleanup(move || {
+            let mut taken = None;
+            wheel_cb_holder.update_value(|slot| {
+                taken = slot.take();
+            });
+            if let Some(cb) = taken
+                && let Some(w) = web_sys::window()
+            {
+                let _ = w.remove_event_listener_with_callback("wheel", cb.as_ref().unchecked_ref());
+            }
+            if let Some(old_id) = zoom_debounce_id.get_value()
+                && let Some(w) = web_sys::window()
+            {
+                w.clear_timeout_with_handle(old_id);
+            }
+        });
+    }
 
     // Coordinate conversion helper for page stage
     let get_norm_point = move |client_x: i32, client_y: i32| -> Option<NormPoint> {
@@ -2619,8 +2696,40 @@ pub fn DocumentStudio(
                         </div>
                     </Show>
 
-                    // Scrollable PDF Page Viewport
-                    <div class="viewer-scroll">
+                    // Scrollable PDF Page Viewport (supports 2-finger touchscreen pinch as well as trackpad pinch)
+                    <div
+                        class="viewer-scroll"
+                        on:touchstart=move |ev: web_sys::TouchEvent| {
+                            let touches = ev.touches();
+                            if touches.length() == 2
+                                && let (Some(t0), Some(t1)) = (touches.item(0), touches.item(1))
+                            {
+                                let dx = (t1.client_x() - t0.client_x()) as f64;
+                                let dy = (t1.client_y() - t0.client_y()) as f64;
+                                pinch_start_dist.set_value(Some((dx * dx + dy * dy).sqrt().max(1.0)));
+                                pinch_start_zoom.set_value(visual_zoom.get_untracked());
+                            }
+                        }
+                        on:touchmove=move |ev: web_sys::TouchEvent| {
+                            let touches = ev.touches();
+                            if touches.length() == 2
+                                && let Some(start_dist) = pinch_start_dist.get_value()
+                                && let (Some(t0), Some(t1)) = (touches.item(0), touches.item(1))
+                            {
+                                ev.prevent_default();
+                                let dx = (t1.client_x() - t0.client_x()) as f64;
+                                let dy = (t1.client_y() - t0.client_y()) as f64;
+                                let dist = (dx * dx + dy * dy).sqrt().max(1.0);
+                                let ratio = (dist / start_dist) as f32;
+                                schedule_pinch_zoom(pinch_start_zoom.get_value() * ratio);
+                            }
+                        }
+                        on:touchend=move |ev: web_sys::TouchEvent| {
+                            if ev.touches().length() < 2 {
+                                pinch_start_dist.set_value(None);
+                            }
+                        }
+                    >
                         {move || {
                             if loading_page.get() && rendered.with(Option::is_none) {
                                 view! {
@@ -2640,10 +2749,20 @@ pub fn DocumentStudio(
                                         on:pointerup=on_stage_pointer_up
                                         style=move || {
                                             let m = quick_mode.get();
-                                            if matches!(m, QuickMode::Text | QuickMode::Comment | QuickMode::Draw) {
-                                                "cursor:crosshair"
+                                            let cursor = if matches!(m, QuickMode::Text | QuickMode::Comment | QuickMode::Draw) {
+                                                "crosshair"
                                             } else {
-                                                "cursor:default"
+                                                "default"
+                                            };
+                                            let crisp = zoom.get().max(0.1);
+                                            let vis = visual_zoom.get();
+                                            let ratio = vis / crisp;
+                                            if (ratio - 1.0).abs() > 0.002 {
+                                                format!(
+                                                    "cursor:{cursor};transform:scale({ratio:.4});transform-origin:top center;will-change:transform;"
+                                                )
+                                            } else {
+                                                format!("cursor:{cursor};")
                                             }
                                         }
                                     >
@@ -3490,16 +3609,25 @@ pub fn DocumentStudio(
                         <button
                             type="button"
                             class="rail-btn"
-                            on:click=move |_| set_zoom.update(|z| *z = (*z + 0.2).min(3.0))
-                            title="Zoom in (Ctrl+=)"
+                            on:click=move |_| set_zoom.update(|z| *z = (*z + 0.2).min(3.5))
+                            title="Zoom in (Ctrl+= or Pinch Out)"
                         >
                             {svg_icon(IC_ZOOM_IN, 16, "currentColor")}
                         </button>
                         <button
                             type="button"
                             class="rail-btn"
-                            on:click=move |_| set_zoom.update(|z| *z = (*z - 0.2).max(0.5))
-                            title="Zoom out (Ctrl+-)"
+                            style="font-size:10px;font-weight:600;padding:2px 0"
+                            on:click=move |_| set_zoom.set(1.0)
+                            title="Reset zoom to 100% (Ctrl+1)"
+                        >
+                            {move || format!("{}%", (visual_zoom.get() * 100.0).round() as i32)}
+                        </button>
+                        <button
+                            type="button"
+                            class="rail-btn"
+                            on:click=move |_| set_zoom.update(|z| *z = (*z - 0.2).max(0.4))
+                            title="Zoom out (Ctrl+- or Pinch In)"
                         >
                             {svg_icon(IC_ZOOM_OUT, 16, "currentColor")}
                         </button>
