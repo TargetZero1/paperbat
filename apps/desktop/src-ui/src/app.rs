@@ -256,13 +256,49 @@ pub fn App() -> impl IntoView {
             set_active_tab_id.set(id);
             return;
         }
+        let is_docx = path.to_ascii_lowercase().ends_with(".docx");
         set_status.set(StatusMsg {
             kind: StatusKind::Idle,
-            text: "Opening PDF…".to_string(),
+            text: if is_docx {
+                "Converting Word document…".to_string()
+            } else {
+                "Opening PDF…".to_string()
+            },
         });
         wasm_bindgen_futures::spawn_local(async move {
-            match tauri_api::inspect_pdf(&path).await {
-                Ok(meta) => {
+            let effective_path = if is_docx {
+                match tauri_api::create_temp_output("word_doc").await {
+                    Ok(tmp_pdf) => match tauri_api::docx_to_pdf(&path, &tmp_pdf).await {
+                        Ok(_) => tmp_pdf,
+                        Err(err) => {
+                            set_status.set(StatusMsg {
+                                kind: StatusKind::Err,
+                                text: format!("Could not open Word document: {err}"),
+                            });
+                            return;
+                        }
+                    },
+                    Err(err) => {
+                        set_status.set(StatusMsg {
+                            kind: StatusKind::Err,
+                            text: err,
+                        });
+                        return;
+                    }
+                }
+            } else {
+                path.clone()
+            };
+
+            match tauri_api::inspect_pdf(&effective_path).await {
+                Ok(mut meta) => {
+                    if is_docx {
+                        let nice_name = std::path::Path::new(&path)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| meta.file_name.clone());
+                        meta.file_name = nice_name;
+                    }
                     let tab_id = format!(
                         "tab-{}-{}",
                         js_sys::Date::now() as u64,
@@ -285,7 +321,11 @@ pub fn App() -> impl IntoView {
                     );
                     let new_tab = OpenTab {
                         id: tab_id.clone(),
-                        original_path: path.clone(),
+                        original_path: if is_docx {
+                            effective_path
+                        } else {
+                            path.clone()
+                        },
                         meta,
                         undo_stack: Vec::new(),
                         redo_stack: Vec::new(),
@@ -616,9 +656,12 @@ pub fn App() -> impl IntoView {
                     .iter()
                     .filter_map(|v| v.as_str().map(ToString::to_string))
                     .collect();
-                let pdfs: Vec<String> = paths
+                let docs: Vec<String> = paths
                     .iter()
-                    .filter(|p| p.to_ascii_lowercase().ends_with(".pdf"))
+                    .filter(|p| {
+                        let lo = p.to_ascii_lowercase();
+                        lo.ends_with(".pdf") || lo.ends_with(".docx")
+                    })
                     .cloned()
                     .collect();
                 let imgs: Vec<String> = paths
@@ -632,7 +675,7 @@ pub fn App() -> impl IntoView {
                     })
                     .cloned()
                     .collect();
-                for p in pdfs {
+                for p in docs {
                     open_path_with_tool(p, None);
                 }
                 if !imgs.is_empty() {
@@ -1067,7 +1110,7 @@ pub fn App() -> impl IntoView {
                     {move || status.get().text}
                 </span>
                 <span>
-                    "Paperbat 1.1.2 · "
+                    "Paperbat 1.1.3 · "
                     <kbd>"Ctrl+K"</kbd>" Command Palette · "
                     <kbd>"?"</kbd>" Shortcuts"
                 </span>
@@ -1078,8 +1121,8 @@ pub fn App() -> impl IntoView {
                 <div class="dropzone-overlay">
                     <div class="dropzone-card">
                         {svg_icon(IC_UPLOAD, 42, "#e5484d")}
-                        <h3>"Drop PDFs or Images Anywhere"</h3>
-                        <p>"PDFs open in a new tab · PNG, JPEG, and WebP convert to PDF"</p>
+                        <h3>"Drop PDFs, Word (.docx), or Images Anywhere"</h3>
+                        <p>"PDF and Word documents open in a new tab · PNG, JPEG, and WebP convert to PDF"</p>
                     </div>
                 </div>
             </Show>

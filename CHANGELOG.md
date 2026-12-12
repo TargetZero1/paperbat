@@ -2,6 +2,15 @@
 
 All notable changes to Paperbat are documented in this file.
 
+## 1.1.3
+
+### Direct PDF Text Selection, Open Word (.docx) Files, Resizable Sidebars & UI Polish
+- **Direct On-Page Text Selection**: Added a transparent 1:1 aligned `.pdf-text-layer` over every rendered PDF page in Select mode, sorted in natural reading order so users can highlight, double-click, `Ctrl+C` copy, and `Ctrl+A` select text directly on the page (and across all inspector panels).
+- **Open Word (`.docx`) Documents Directly Offline**: Pure-Rust `pdf_core::docx_to_pdf` reads `word/document.xml` in memory (capped at 16 MiB, zero disk extraction) and converts Word files into multi-page selectable PDFs via File Open (`Ctrl+O`), CLI arguments, or drag-and-drop.
+- **Draggable Resizable Sidebars**: Left and right sidebars across Home Dashboard and Document Studio can be smoothly dragged wider/narrower (persisted in `localStorage`, double-click divider to reset) with full word-wrapping in Extracted Text.
+- **Exact `±10%` `Ctrl+Scroll` Zoom**: Calibrated discrete mouse-wheel `Ctrl+Scroll`, `Ctrl+=`/`Ctrl+-`, and right-rail buttons to exact `10%` steps (`30%–400%`) while preserving smooth proportional touchpad pinch-to-zoom.
+- **Flagship UI Polish**: Fixed responsive Home grid at 125% Windows DPI, removed promotional copy from app chrome, and compacted the top bar language switcher.
+
 ## 1.1.2
 
 ### Security Patch & Hardening Release (0 CVEs across 615 locked crates)

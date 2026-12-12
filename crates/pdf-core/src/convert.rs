@@ -186,3 +186,296 @@ pub fn create_sample_pdf(output: &Path, num_pages: u32) -> Result<()> {
     crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
 }
+
+const MAX_DOCX_XML_BYTES: u64 = 16 * 1024 * 1024;
+
+fn unescape_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&'
+            && let Some(semi_rel) = input[i..].find(';')
+            && semi_rel <= 12
+        {
+            let entity = &input[i + 1..i + semi_rel];
+            match entity {
+                "amp" => {
+                    out.push('&');
+                    i += semi_rel + 1;
+                    continue;
+                }
+                "lt" => {
+                    out.push('<');
+                    i += semi_rel + 1;
+                    continue;
+                }
+                "gt" => {
+                    out.push('>');
+                    i += semi_rel + 1;
+                    continue;
+                }
+                "quot" => {
+                    out.push('"');
+                    i += semi_rel + 1;
+                    continue;
+                }
+                "apos" => {
+                    out.push('\'');
+                    i += semi_rel + 1;
+                    continue;
+                }
+                num if num.starts_with('#') => {
+                    let parsed = if let Some(hex) =
+                        num.strip_prefix("#x").or_else(|| num.strip_prefix("#X"))
+                    {
+                        u32::from_str_radix(hex, 16).ok()
+                    } else {
+                        num[1..].parse::<u32>().ok()
+                    };
+                    if let Some(ch) = parsed.and_then(char::from_u32) {
+                        out.push(ch);
+                        i += semi_rel + 1;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn extract_docx_paragraphs(xml: &str) -> Vec<(bool, f32, String)> {
+    let mut paragraphs = Vec::new();
+    let mut rest = xml;
+    while let Some(p_start) = rest.find("<w:p") {
+        let after_tag = &rest[p_start + 4..];
+        // Ensure tag boundary (<w:p> or <w:p ...>, not <w:pPr>)
+        let Some(first_ch) = after_tag.chars().next() else {
+            break;
+        };
+        if first_ch != '>' && !first_ch.is_ascii_whitespace() {
+            rest = after_tag;
+            continue;
+        }
+        let Some(p_end) = rest[p_start..].find("</w:p>") else {
+            break;
+        };
+        let block = &rest[p_start..p_start + p_end];
+        rest = &rest[p_start + p_end + 6..];
+
+        let is_heading = block.contains("Heading")
+            || block.contains("heading")
+            || block.contains("val=\"Title\"");
+        let is_bold = is_heading || block.contains("<w:b/>") || block.contains("<w:b ");
+        let font_size = if block.contains("Heading1") || block.contains("val=\"Title\"") {
+            16.5
+        } else if block.contains("Heading2") {
+            13.5
+        } else if is_heading {
+            12.0
+        } else {
+            10.5
+        };
+
+        let mut text = String::new();
+        let mut cursor = block;
+        while let Some(t_start) = cursor.find("<w:t") {
+            let after_t = &cursor[t_start + 4..];
+            let Some(ch) = after_t.chars().next() else {
+                break;
+            };
+            if ch != '>' && !ch.is_ascii_whitespace() {
+                cursor = after_t;
+                continue;
+            }
+            let Some(gt) = cursor[t_start..].find('>') else {
+                break;
+            };
+            let content_start = t_start + gt + 1;
+            let Some(t_end_rel) = cursor[content_start..].find("</w:t>") else {
+                break;
+            };
+            let raw_run = &cursor[content_start..content_start + t_end_rel];
+            text.push_str(&unescape_xml_entities(raw_run));
+            cursor = &cursor[content_start + t_end_rel + 6..];
+        }
+        let cleaned = text.trim().to_string();
+        if !cleaned.is_empty() {
+            paragraphs.push((is_bold, font_size, cleaned));
+        }
+    }
+    paragraphs
+}
+
+fn wrap_paragraph_lines(text: &str, max_chars: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        if cur.is_empty() {
+            cur.push_str(word);
+        } else if cur.len() + 1 + word.len() <= max_chars {
+            cur.push(' ');
+            cur.push_str(word);
+        } else {
+            lines.push(cur);
+            cur = word.to_string();
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+/// Convert a Microsoft Word `.docx` document into a multi-page selectable PDF (100% pure Rust).
+/// Reads `word/document.xml` strictly in-memory with a 16 MiB cap (zero disk extraction).
+pub fn docx_to_pdf(input: &Path, output: &Path) -> Result<u32> {
+    use std::io::Read;
+
+    let file = std::fs::File::open(input)?;
+    let mut archive = zip::ZipArchive::new(file)?;
+    let xml = {
+        let entry = archive.by_name("word/document.xml").map_err(|_| {
+            PdfError::InvalidInput("Not a valid .docx archive (missing word/document.xml)".into())
+        })?;
+        let mut raw = String::new();
+        entry.take(MAX_DOCX_XML_BYTES).read_to_string(&mut raw)?;
+        raw
+    };
+
+    let paragraphs = extract_docx_paragraphs(&xml);
+    let mut doc = Document::with_version("1.7");
+    let pages_id = doc.new_object_id();
+
+    let font_regular = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let font_bold = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica-Bold",
+    });
+    let resources_id = doc.add_object(dictionary! {
+        "Font" => dictionary! {
+            "F1" => font_regular,
+            "F2" => font_bold,
+        },
+    });
+
+    let mut page_ops: Vec<Vec<Operation>> = Vec::new();
+    let mut current_ops: Vec<Operation> = Vec::new();
+    let margin_x = 56.0_f32;
+    let top_y = 786.0_f32;
+    let bottom_y = 56.0_f32;
+    let mut y = top_y;
+
+    if paragraphs.is_empty() {
+        current_ops.push(Operation::new("BT", vec![]));
+        current_ops.push(Operation::new(
+            "rg",
+            vec![0.35.into(), 0.35.into(), 0.4.into()],
+        ));
+        current_ops.push(Operation::new("Tf", vec!["F1".into(), 11.into()]));
+        current_ops.push(Operation::new("Td", vec![margin_x.into(), top_y.into()]));
+        current_ops.push(Operation::new(
+            "Tj",
+            vec![Object::string_literal("(Empty Word document)")],
+        ));
+        current_ops.push(Operation::new("ET", vec![]));
+    } else {
+        for (is_bold, font_size, text) in paragraphs {
+            let max_chars = ((483.0 / (font_size * 0.54)) as usize).clamp(36, 98);
+            let lines = wrap_paragraph_lines(&text, max_chars);
+            let leading = font_size * 1.42;
+            let font_key = if is_bold { "F2" } else { "F1" };
+
+            for line in lines {
+                if y - leading < bottom_y {
+                    page_ops.push(std::mem::take(&mut current_ops));
+                    y = top_y;
+                }
+                let ascii_safe: String = line
+                    .chars()
+                    .map(|c| match c {
+                        '\u{2018}' | '\u{2019}' => '\'',
+                        '\u{201C}' | '\u{201D}' => '"',
+                        '\u{2013}' | '\u{2014}' => '-',
+                        '\u{2022}' => '*',
+                        c if (c as u32) <= 0xFF => c,
+                        _ => '?',
+                    })
+                    .collect();
+                current_ops.push(Operation::new("BT", vec![]));
+                current_ops.push(Operation::new(
+                    "rg",
+                    vec![0.1.into(), 0.1.into(), 0.12.into()],
+                ));
+                current_ops.push(Operation::new(
+                    "Tf",
+                    vec![font_key.into(), font_size.into()],
+                ));
+                current_ops.push(Operation::new("Td", vec![margin_x.into(), y.into()]));
+                current_ops.push(Operation::new(
+                    "Tj",
+                    vec![Object::string_literal(ascii_safe)],
+                ));
+                current_ops.push(Operation::new("ET", vec![]));
+                y -= leading;
+            }
+            y -= font_size * 0.55;
+        }
+    }
+
+    if !current_ops.is_empty() || page_ops.is_empty() {
+        page_ops.push(current_ops);
+    }
+
+    let page_count = page_ops.len() as u32;
+    let mut kids = Vec::with_capacity(page_ops.len());
+    for ops in page_ops {
+        let content = Content { operations: ops };
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.encode()?));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        kids.push(Object::Reference(page_id));
+    }
+
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Count" => page_count as i64,
+            "Kids" => kids,
+        }),
+    );
+
+    let title = input
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Word Document".to_string());
+    let info_id = doc.add_object(dictionary! {
+        "Title" => Object::string_literal(title),
+        "Creator" => Object::string_literal("Paperbat"),
+    });
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    doc.trailer.set("Info", info_id);
+
+    crate::save_doc_atomic(&mut doc, output)?;
+    Ok(page_count)
+}

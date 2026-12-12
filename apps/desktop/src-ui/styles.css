@@ -2269,12 +2269,52 @@ kbd,
   flex-direction: column;
   flex-shrink: 0;
   min-height: 0;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .right-drawer pre {
   white-space: pre-wrap;
   word-break: break-word;
   overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* Transparent 1:1 aligned selectable text layer over rendered PDF pages */
+.page-img {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
+}
+
+.pdf-text-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  overflow: hidden;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
+  line-height: 1;
+}
+
+.pdf-text-span {
+  position: absolute;
+  color: transparent;
+  white-space: pre;
+  cursor: text;
+  user-select: text;
+  -webkit-user-select: text;
+  display: flex;
+  align-items: center;
+  font-family: Helvetica, Arial, sans-serif;
+}
+
+.pdf-text-span::selection,
+.pdf-text-layer ::selection {
+  background: rgba(59, 130, 246, 0.36);
+  color: transparent;
 }
 
 .right-rail {

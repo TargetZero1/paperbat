@@ -5,12 +5,13 @@ use pdf_core::{
     NormalizedRect, RgbColor, TemplateKind, add_freehand_ink, add_header_footer_bates,
     add_highlight_rect, add_redact_rect, add_stamp, add_sticky_note, add_text_annotation,
     add_watermark, burst_pdf, compare_pdfs, compress_pdf, create_sample_pdf, create_template_pdf,
-    crop_pages, delete_pdf_image, edit_text_block_in_place, export_pages_to_images, export_to_docx,
-    export_to_html, export_to_markdown, extract_text, fill_form_fields, find_and_replace_text,
-    images_to_pdf, insert_blank_page, insert_image_on_page, inspect_page_elements, inspect_pdf,
-    list_bookmarks, list_form_fields, merge_pdfs, preflight_audit, protect_pdf, render_page_png,
-    replace_pdf_image, rotate_pages, sanitize_metadata, search_text, split_pdf,
-    stamp_signature_png, summarize_pdf, unlock_pdf, update_metadata,
+    crop_pages, delete_pdf_image, docx_to_pdf, edit_text_block_in_place, export_pages_to_images,
+    export_to_docx, export_to_html, export_to_markdown, extract_text, fill_form_fields,
+    find_and_replace_text, images_to_pdf, insert_blank_page, insert_image_on_page,
+    inspect_page_elements, inspect_pdf, list_bookmarks, list_form_fields, merge_pdfs,
+    preflight_audit, protect_pdf, render_page_png, replace_pdf_image, rotate_pages,
+    sanitize_metadata, search_text, split_pdf, stamp_signature_png, summarize_pdf, unlock_pdf,
+    update_metadata,
 };
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
@@ -775,6 +776,23 @@ fn v1_exporters_and_pro_tools() {
     );
     // Unrelated text on page 1 outside the redacted band remains intact
     assert!(after_redact_text.contains("Paperbat"));
+
+    // Verify pure-Rust Word (.docx) -> selectable PDF roundtrip
+    let word_docx = dir.join("roundtrip.docx");
+    export_to_docx(&secret_pdf, &word_docx).unwrap();
+    let word_as_pdf = dir.join("word_opened.pdf");
+    let word_pages = docx_to_pdf(&word_docx, &word_as_pdf).unwrap();
+    assert!(word_pages >= 1);
+    let word_text = extract_text(&word_as_pdf, None).unwrap();
+    assert!(
+        word_text.contains("Paperbat Sample"),
+        "Word->PDF text missing: {word_text}"
+    );
+    let word_elems = inspect_page_elements(&word_as_pdf, 1).unwrap();
+    assert!(
+        !word_elems.text_blocks.is_empty(),
+        "Converted Word PDF must expose selectable text blocks"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

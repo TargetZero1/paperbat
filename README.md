@@ -127,19 +127,19 @@ Measured end-to-end (full CLI process launch + PDF parse + output write, median 
 
 ### Desktop App &amp; CLI (Windows x64)
 
-Download directly from [**GitHub Releases (`v1.1.2`)**](https://github.com/TargetZero1/paperbat/releases/latest) — every release includes `SHA256SUMS.txt`:
+Download directly from [**GitHub Releases (`v1.1.3`)**](https://github.com/TargetZero1/paperbat/releases/latest) — every release includes `SHA256SUMS.txt`:
 
 | Package | Size | Best For |
 | :--- | :---: | :--- |
-| **`Paperbat_1.1.2_x64-setup.exe`** | **4.63 MB** | Recommended Windows installer (`.pdf` association, Start Menu, System Tray) |
-| **`Paperbat_1.1.2_x64_en-US.msi`** | **6.25 MB** | Enterprise / standard MSI deployment |
+| **`Paperbat_1.1.3_x64-setup.exe`** | **4.63 MB** | Recommended Windows installer (`.pdf` association, Start Menu, System Tray) |
+| **`Paperbat_1.1.3_x64_en-US.msi`** | **6.26 MB** | Enterprise / standard MSI deployment |
 | **`Paperbat-Portable.exe`** | **11.45 MB** | Zero-install standalone desktop executable (run from USB or any folder) |
 | **`paperbat-cli.exe`** | **7.62 MB** | Standalone CLI + 22-tool MCP server for terminals, CI, and AI agents |
 
 Verify your download against `SHA256SUMS.txt` in PowerShell:
 
 ```powershell
-Get-FileHash .\Paperbat_1.1.2_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Paperbat_1.1.3_x64-setup.exe -Algorithm SHA256
 ```
 
 ### AI Agents (22-Tool Stdio MCP Server)

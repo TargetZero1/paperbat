@@ -253,7 +253,11 @@ pub async fn pick_open_pdf() -> Option<String> {
         "options": {
             "multiple": false,
             "directory": false,
-            "filters": [{ "name": "PDF Documents", "extensions": ["pdf"] }]
+            "filters": [
+                { "name": "Documents (PDF, Word)", "extensions": ["pdf", "docx"] },
+                { "name": "PDF Documents", "extensions": ["pdf"] },
+                { "name": "Word Documents (.docx)", "extensions": ["docx"] }
+            ]
         }
     });
     let val: serde_json::Value = tauri_invoke("plugin:dialog|open", &args).await.ok()?;
@@ -632,6 +636,15 @@ pub async fn export_images(
         }),
     )
     .await
+}
+
+pub async fn docx_to_pdf(input: &str, output: &str) -> Result<u32, String> {
+    #[derive(Serialize)]
+    struct Args<'a> {
+        input: &'a str,
+        output: &'a str,
+    }
+    tauri_invoke("cmd_docx_to_pdf", &Args { input, output }).await
 }
 
 pub async fn create_sample_pdf() -> Result<String, String> {

@@ -76,7 +76,7 @@ pub use annotate::{
     RgbColor, add_highlight_rect, add_redact_rect, add_stamp, add_text_annotation, add_watermark,
 };
 pub use compress::{CompressOptions, CompressPreset, CompressionReport, compress_pdf};
-pub use convert::{create_sample_pdf, images_to_pdf};
+pub use convert::{create_sample_pdf, docx_to_pdf, images_to_pdf};
 pub use edit_in_place::{
     EditableImageBlock, EditableTextBlock, PageEditableContent, delete_pdf_image,
     edit_text_block_in_place, find_and_replace_text, inspect_page_elements, replace_pdf_image,

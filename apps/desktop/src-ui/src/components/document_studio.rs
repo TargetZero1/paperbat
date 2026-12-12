@@ -583,14 +583,12 @@ pub fn DocumentStudio(
         });
     });
 
-    // Inspect existing editable text & image objects when Edit PDF Content mode is active
+    // Always inspect page text & image objects on load so text is immediately mouse-selectable
+    // in Select mode AND ready for instant click-to-edit in Edit PDF Content mode.
     Effect::new(move |_| {
         let mode = quick_mode.get();
         let path = tab.with(|t| t.meta.file_path.clone());
         let page_num = current_source_page.get();
-        if mode != QuickMode::EditContent {
-            return;
-        }
         let my_gen = inspect_gen.get_value().wrapping_add(1);
         inspect_gen.set_value(my_gen);
         set_selected_text_block.set(None);
@@ -605,23 +603,25 @@ pub fn DocumentStudio(
                     let txt_n = res.text_blocks.len();
                     let img_n = res.image_blocks.len();
                     set_editable_content.set(Some(res));
-                    if txt_n == 0 && img_n == 0 {
-                        on_status.run((
-                            StatusKind::Idle,
-                            "No vector text/image objects on this page (possibly a flat scan). Use Add Text or Redact."
-                                .to_string(),
-                        ));
-                    } else {
-                        on_status.run((
-                            StatusKind::Ok,
-                            format!(
-                                "In-Place Edit: {txt_n} text block(s) & {img_n} image(s) detected. Click any box to edit live."
-                            ),
-                        ));
+                    if mode == QuickMode::EditContent {
+                        if txt_n == 0 && img_n == 0 {
+                            on_status.run((
+                                StatusKind::Idle,
+                                "No vector text/image objects on this page (possibly a flat scan). Use Add Text or Redact."
+                                    .to_string(),
+                            ));
+                        } else {
+                            on_status.run((
+                                StatusKind::Ok,
+                                format!(
+                                    "In-Place Edit: {txt_n} text block(s) & {img_n} image(s) detected. Click any box to edit live."
+                                ),
+                            ));
+                        }
                     }
                 }
                 Err(err) => {
-                    if inspect_gen.get_value() == my_gen {
+                    if inspect_gen.get_value() == my_gen && mode == QuickMode::EditContent {
                         on_status.run((
                             StatusKind::Err,
                             format!("Could not inspect page content: {err}"),
@@ -3091,6 +3091,7 @@ pub fn DocumentStudio(
                                             class="page-img"
                                             src=img_src
                                             alt=img_alt
+                                            draggable="false"
                                             style=move || {
                                                 let rot = current_rotate_delta.get();
                                                 let inv = invert_page_dark.get();
@@ -3104,6 +3105,46 @@ pub fn DocumentStudio(
                                                 s
                                             }
                                         />
+
+                                        // Transparent 1:1 Aligned Selectable Text Layer (click-drag, double-click, Ctrl+C / Ctrl+A)
+                                        <Show when=move || quick_mode.get() == QuickMode::Select && current_rotate_delta.get() == 0 && editable_content.with(Option::is_some)>
+                                            {move || {
+                                                let Some(content) = editable_content.get() else {
+                                                    return ().into_any();
+                                                };
+                                                let page_h_px = rendered
+                                                    .with(|r| r.as_ref().map(|p| p.height as f32).unwrap_or(1000.0));
+                                                let mut blocks = content.text_blocks;
+                                                // Natural top-to-bottom, left-to-right reading order for clean multi-line drag selection
+                                                blocks.sort_by(|a, b| {
+                                                    let row_a = (a.y * 120.0).round() as i32;
+                                                    let row_b = (b.y * 120.0).round() as i32;
+                                                    row_a.cmp(&row_b).then_with(|| a.x.total_cmp(&b.x))
+                                                });
+                                                let spans = blocks.into_iter().map(|tb| {
+                                                    let fs_px = (tb.height * page_h_px * 0.82).clamp(7.0, 96.0);
+                                                    let style_str = format!(
+                                                        "left:{:.4}%;top:{:.4}%;min-width:{:.4}%;height:{:.4}%;font-size:{:.2}px;",
+                                                        tb.x * 100.0,
+                                                        tb.y * 100.0,
+                                                        tb.width * 100.0,
+                                                        tb.height * 100.0,
+                                                        fs_px,
+                                                    );
+                                                    let display = if tb.text.ends_with(char::is_whitespace) {
+                                                        tb.text
+                                                    } else {
+                                                        format!("{} ", tb.text)
+                                                    };
+                                                    view! {
+                                                        <span class="pdf-text-span" style=style_str>{display}</span>
+                                                    }
+                                                }).collect_view();
+                                                view! {
+                                                    <div class="pdf-text-layer">{spans}</div>
+                                                }.into_any()
+                                            }}
+                                        </Show>
 
                                         // Clickable Bounding Boxes + Floating Inline Text Popover in Edit PDF Content mode
                                         <Show when=move || quick_mode.get() == QuickMode::EditContent && editable_content.with(Option::is_some)>

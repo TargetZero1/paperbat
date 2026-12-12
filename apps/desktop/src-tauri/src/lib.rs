@@ -7,11 +7,11 @@ use pdf_core::{
     PageTransform, PdfMetadata, PdfSummary, PreflightReport, RgbColor, SearchHit, TemplateKind,
     add_freehand_ink, add_header_footer_bates, add_highlight_rect, add_redact_rect, add_stamp,
     add_sticky_note, add_text_annotation, add_watermark, burst_pdf, compare_pdfs, compress_pdf,
-    create_sample_pdf, create_template_pdf, crop_pages, delete_pdf_image, edit_text_block_in_place,
-    export_pages_to_images, export_to_docx, export_to_html, export_to_markdown, extract_text,
-    fill_form_fields, find_and_replace_text, images_to_pdf, insert_blank_page,
-    insert_image_on_page, inspect_page_elements, inspect_pdf, list_bookmarks, list_form_fields,
-    merge_pdfs, parse_page_ranges, preflight_audit, protect_pdf, render_page_png,
+    create_sample_pdf, create_template_pdf, crop_pages, delete_pdf_image, docx_to_pdf,
+    edit_text_block_in_place, export_pages_to_images, export_to_docx, export_to_html,
+    export_to_markdown, extract_text, fill_form_fields, find_and_replace_text, images_to_pdf,
+    insert_blank_page, insert_image_on_page, inspect_page_elements, inspect_pdf, list_bookmarks,
+    list_form_fields, merge_pdfs, parse_page_ranges, preflight_audit, protect_pdf, render_page_png,
     reorder_and_transform, replace_pdf_image, sanitize_metadata, search_text, split_pdf,
     stamp_signature_png, summarize_pdf, unlock_pdf, update_metadata,
 };
@@ -33,7 +33,10 @@ struct StartupFiles(Mutex<Vec<String>>);
 fn extract_pdf_args(args: &[String]) -> Vec<String> {
     args.iter()
         .skip(1)
-        .filter(|a| !a.starts_with('-') && a.to_lowercase().ends_with(".pdf"))
+        .filter(|a| {
+            let lo = a.to_lowercase();
+            !a.starts_with('-') && (lo.ends_with(".pdf") || lo.ends_with(".docx"))
+        })
         .filter(|a| std::path::Path::new(a).exists())
         .cloned()
         .collect()
@@ -880,6 +883,16 @@ async fn cmd_delete_pdf_image(
 }
 
 #[tauri::command]
+async fn cmd_docx_to_pdf(input: String, output: String) -> Result<u32, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        docx_to_pdf(&PathBuf::from(input), &PathBuf::from(output))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn cmd_create_sample_pdf() -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let out = std::env::temp_dir().join("paperbat-sample-document.pdf");
@@ -1031,6 +1044,7 @@ pub fn run() {
             cmd_find_replace_text,
             cmd_replace_pdf_image,
             cmd_delete_pdf_image,
+            cmd_docx_to_pdf,
             cmd_create_sample_pdf,
         ])
         .run(tauri::generate_context!())
