@@ -137,7 +137,7 @@ const ALL_TOOLS_CATEGORIES: &[ToolCategory] = &[
             ToolDef {
                 id: "create_template",
                 label: "Create from Template",
-                description: "Generate Invoice, Resume, Meeting Notes, or Event Flyer offline.",
+                description: "Generate Invoice, Resume, Meeting Notes, or Event Flyer PDFs.",
                 color: "#ec4899",
                 keywords: &["template", "invoice", "resume", "flyer", "meeting"],
                 icon: IC_GRID,
@@ -151,7 +151,7 @@ const ALL_TOOLS_CATEGORIES: &[ToolCategory] = &[
             ToolDef {
                 id: "combine",
                 label: "Combine Files (Merge)",
-                description: "Merge two or more PDFs into one unified document locally.",
+                description: "Merge two or more PDFs into one unified document.",
                 color: "#fb7185",
                 keywords: &["merge", "combine", "join", "bind", "append"],
                 icon: IC_LAYERS,
@@ -237,7 +237,7 @@ const ALL_TOOLS_CATEGORIES: &[ToolCategory] = &[
             ToolDef {
                 id: "protect",
                 label: "Protect PDF (AES-256)",
-                description: "Encrypt your PDF with strong password protection offline.",
+                description: "Encrypt your PDF with AES-256 password protection.",
                 color: "#22c55e",
                 keywords: &["protect", "encrypt", "password", "aes", "lock", "security"],
                 icon: IC_LOCK,
@@ -308,7 +308,7 @@ const ALL_TOOLS_CATEGORIES: &[ToolCategory] = &[
     },
     ToolCategory {
         id: "ai_offline",
-        title: "AI & Multi-File (100% Offline)",
+        title: "Inspect & Multi-File",
         tools: &[
             ToolDef {
                 id: "spaces",
@@ -326,8 +326,8 @@ const ALL_TOOLS_CATEGORIES: &[ToolCategory] = &[
             },
             ToolDef {
                 id: "summary",
-                label: "Offline Quick Summary",
-                description: "Extract key sentences, word counts, and read time — zero cloud.",
+                label: "Document Summary",
+                description: "Extract key sentences, word counts, and reading time.",
                 color: "#a855f7",
                 keywords: &["summary", "ai", "offline", "key points", "tldr", "insights"],
                 icon: IC_SPARKLES,
@@ -403,10 +403,6 @@ pub fn AllToolsView(
                                 <span>"Back"</span>
                             </button>
                             <h1 class="all-tools-title">{move || lang.get().all_tools()}</h1>
-                            <span class="free-pill">
-                                {svg_icon(IC_SHIELD, 12, "currentColor")}
-                                <span>{format!("{total_count} Free Offline Tools")}</span>
-                            </span>
                             {move || {
                                 active_doc_name.get().map(|doc| {
                                     view! {
@@ -419,7 +415,7 @@ pub fn AllToolsView(
                             }}
                         </div>
                         <p class="all-tools-subtitle">
-                            "Every editing, conversion, security, and inspection tool runs locally in Rust — no account or paywall."
+                            {format!("{total_count} tools for editing, converting, organizing, and securing PDFs.")}
                         </p>
                     </div>
 

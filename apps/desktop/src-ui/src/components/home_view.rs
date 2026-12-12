@@ -309,7 +309,7 @@ pub fn HomeView(
                     </button>
                 </div>
 
-                <div class="nav-section-title">"Free Templates"</div>
+                <div class="nav-section-title">"Templates"</div>
                 <div>
                     {TEMPLATES
                         .iter()
@@ -329,25 +329,18 @@ pub fn HomeView(
                         })
                         .collect_view()}
                 </div>
-
-                <div class="sidebar-trust-card">
-                    <div class="sidebar-trust-title">
-                        {svg_icon(IC_SHIELD, 14, "currentColor")}
-                        <span>"100% Free & Offline"</span>
-                    </div>
-                    "Zero paywalls, zero cloud uploads. Pure Rust PDF engine."
-                </div>
             </aside>
 
             <main class="home-main">
+                <div class="home-inner">
                 <section class="hero-banner">
                     <h1 class="hero-title">{move || lang.get().hero_heading()}</h1>
 
                     <div class="hero-cards">
                         <div class="hero-card">
                             <div>
-                                <h3>"Get insights from your files in a PDF Space"</h3>
-                                <p>"Group multiple PDFs, search across all of them, and summarize offline."</p>
+                                <h3>"PDF Spaces"</h3>
+                                <p>"Group multiple documents to search and summarize together."</p>
                             </div>
                             <div class="hero-card-actions">
                                 <button
@@ -355,7 +348,7 @@ pub fn HomeView(
                                     class="btn btn-primary"
                                     on:click=move |_| on_open_spaces.run(())
                                 >
-                                    "Open PDF Space"
+                                    "Open Space"
                                 </button>
                                 <button
                                     type="button"
@@ -370,8 +363,8 @@ pub fn HomeView(
 
                         <div class="hero-card">
                             <div>
-                                <h3>"Compress & stylize your PDF"</h3>
-                                <p>"Shrink heavy PDFs, add watermarks, stamps, headers, or Bates numbers."</p>
+                                <h3>"Compress & Prepare"</h3>
+                                <p>"Optimize file size, add watermarks, headers, or Bates numbers."</p>
                             </div>
                             <div class="hero-card-actions">
                                 <button
@@ -379,15 +372,15 @@ pub fn HomeView(
                                     class="btn"
                                     on:click=move |_| on_quick_action.run("compress".to_string())
                                 >
-                                    "Select a file"
+                                    "Choose file"
                                 </button>
                             </div>
                         </div>
 
                         <div class="hero-card">
                             <div>
-                                <h3>"Edit, sign & redact your PDF"</h3>
-                                <p>"Edit text in-place, add freehand ink, highlights, signatures, or black redactions."</p>
+                                <h3>"Edit, Sign & Redact"</h3>
+                                <p>"Edit text and images in place, sign, annotate, or permanently redact."</p>
                             </div>
                             <div class="hero-card-actions">
                                 <button
@@ -395,7 +388,7 @@ pub fn HomeView(
                                     class="btn"
                                     on:click=move |_| on_quick_action.run("edit".to_string())
                                 >
-                                    "Select a file"
+                                    "Choose file"
                                 </button>
                             </div>
                         </div>
@@ -403,13 +396,10 @@ pub fn HomeView(
                 </section>
 
                 <div class="home-grid">
-                    <div style="display:flex;flex-direction:column;gap:16px">
+                    <div class="home-left-col">
                         <section class="home-panel">
                             <div class="home-panel-header">
-                                <div>
-                                    <h2>{move || lang.get().suggested_tools()}</h2>
-                                    <p class="home-panel-sub">"Every pro tool unlocked — zero subscriptions"</p>
-                                </div>
+                                <h2>{move || lang.get().suggested_tools()}</h2>
                                 <button
                                     type="button"
                                     class="btn btn-sm"
@@ -491,12 +481,7 @@ pub fn HomeView(
 
                         <section class="home-panel">
                             <div class="home-panel-header">
-                                <div>
-                                    <h2>{move || lang.get().create_template()}</h2>
-                                    <p class="home-panel-sub">
-                                        "Generated 100% offline in pure Rust — click to open & edit"
-                                    </p>
-                                </div>
+                                <h2>{move || lang.get().create_template()}</h2>
                             </div>
                             <div class="template-grid">
                                 {TEMPLATES
@@ -766,6 +751,7 @@ pub fn HomeView(
                             }
                         }}
                     </section>
+                </div>
                 </div>
             </main>
         </div>

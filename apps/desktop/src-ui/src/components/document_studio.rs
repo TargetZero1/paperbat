@@ -2129,7 +2129,7 @@ pub fn DocumentStudio(
                                     on:click=move |_| set_right_tab.set(Some(RightDrawerTab::Summary))
                                 >
                                     {svg_icon(IC_SPARKLES, 16, "#c084fc")}
-                                    " Quick Summary (Offline)"
+                                    " Document Summary"
                                 </button>
                                 <button
                                     type="button"
@@ -2409,7 +2409,7 @@ pub fn DocumentStudio(
                                             prop:value=move || export_format.get()
                                             on:change=move |ev| set_export_format.set(event_target_value(&ev))
                                         >
-                                            <option value="docx">"Microsoft Word (.docx) — Offline"</option>
+                                            <option value="docx">"Microsoft Word (.docx)"</option>
                                             <option value="md">"Markdown (.md)"</option>
                                             <option value="html">"Standalone Web Page (.html)"</option>
                                             <option value="png">"PNG Images (150 DPI)"</option>
@@ -2986,7 +2986,7 @@ pub fn DocumentStudio(
                             if loading_page.get() && rendered.with(Option::is_none) {
                                 view! {
                                     <div style="color:var(--text-muted);margin-top:100px">
-                                        "Rendering page via pure-Rust hayro…"
+                                        "Rendering page…"
                                     </div>
                                 }.into_any()
                             } else if let Some(page_img) = rendered.get() {
@@ -3416,7 +3416,7 @@ pub fn DocumentStudio(
                                     Some(RightDrawerTab::Forms) => "PDF Form Fields".to_string(),
                                     Some(RightDrawerTab::Preflight) => "Preflight Audit".to_string(),
                                     Some(RightDrawerTab::Metadata) => "Document Info".to_string(),
-                                    Some(RightDrawerTab::Summary) => "Offline Summary".to_string(),
+                                    Some(RightDrawerTab::Summary) => "Summary".to_string(),
                                     Some(RightDrawerTab::Text) => "Extracted Text".to_string(),
                                     Some(RightDrawerTab::Search) => format!("Search ({})", search_hits.with(Vec::len)),
                                     None => String::new(),
@@ -3657,7 +3657,7 @@ pub fn DocumentStudio(
                                 <div style="padding:12px;display:flex;flex-direction:column;gap:10px;overflow-y:auto">
                                     {move || match summary.get() {
                                         None => view! {
-                                            <p style="color:var(--text-muted);font-size:12px">"Generating offline summary…"</p>
+                                            <p style="color:var(--text-muted);font-size:12px">"Generating summary…"</p>
                                         }.into_any(),
                                         Some(s) => view! {
                                             <>

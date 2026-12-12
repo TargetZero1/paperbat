@@ -85,7 +85,7 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     PaletteItem {
         id: "all_tools",
         title: "All Tools Directory (34 Tools)",
-        subtitle: "Browse every offline PDF tool",
+        subtitle: "Browse all 34 PDF tools",
         badge: "View",
     },
     PaletteItem {
@@ -109,7 +109,7 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     PaletteItem {
         id: "export",
         title: "Export PDF (Word .docx / MD / HTML / PNG)",
-        subtitle: "Pure-Rust offline document conversion",
+        subtitle: "Convert to Word, Markdown, HTML, or images",
         badge: "Convert",
     },
     PaletteItem {
@@ -181,7 +181,7 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     PaletteItem {
         id: "shortcuts",
         title: "Keyboard Shortcuts Cheat Sheet",
-        subtitle: "View all Adobe Acrobat-compatible shortcuts (?)",
+        subtitle: "View all keyboard shortcuts (?)",
         badge: "Help",
     },
 ];
@@ -202,9 +202,7 @@ pub fn App() -> impl IntoView {
         signal::<Vec<SavedSessionTab>>(load_saved_session());
     let (status, set_status) = signal(StatusMsg {
         kind: StatusKind::Idle,
-        text:
-            "100% Free & Offline · Pure-Rust engine (hayro + lopdf + Leptos WASM) · Zero telemetry"
-                .to_string(),
+        text: "Ready".to_string(),
     });
 
     let set_status_msg = Callback::new(move |(kind, text): (StatusKind, String)| {
@@ -887,7 +885,7 @@ pub fn App() -> impl IntoView {
                     </button>
                 </div>
 
-                <div style="display:flex;align-items:center;gap:8px;flex-shrink:0">
+                <div class="chrome-right">
                     <button
                         type="button"
                         class="chrome-btn chrome-btn-outline"
@@ -898,13 +896,14 @@ pub fn App() -> impl IntoView {
                         }
                     >
                         {svg_icon(IC_SEARCH, 13, "currentColor")}
-                        <span style="font-size:11px;opacity:0.85">"Ctrl+K"</span>
+                        <span style="font-size:11.5px;opacity:0.85">"Search"</span>
+                        <kbd>"Ctrl+K"</kbd>
                     </button>
 
                     <select
                         aria-label="Language"
-                        title="Interface language (10 languages)"
-                        style="background:var(--bg-input);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:3px 6px;font-size:11px;cursor:pointer;height:28px"
+                        title=move || lang.get().label()
+                        class="lang-select"
                         on:change=move |ev| {
                             let val = event_target_value(&ev);
                             set_lang.set(Lang::from_code(&val));
@@ -912,10 +911,11 @@ pub fn App() -> impl IntoView {
                     >
                         {Lang::ALL.iter().map(|l| {
                             let code = l.code();
+                            let upper = code.to_ascii_uppercase();
                             let lbl = l.label();
                             view! {
-                                <option value=code selected=move || lang.get().code() == code>
-                                    {lbl}
+                                <option value=code title=lbl selected=move || lang.get().code() == code>
+                                    {upper}
                                 </option>
                             }
                         }).collect_view()}
@@ -944,11 +944,6 @@ pub fn App() -> impl IntoView {
                             svg_icon(IC_MOON, 15, "currentColor")
                         }}
                     </button>
-
-                    <div class="free-pill">
-                        {svg_icon(IC_SHIELD, 13, "currentColor")}
-                        <span>"100% Free · Pure Rust"</span>
-                    </div>
                 </div>
             </header>
 
@@ -1072,10 +1067,9 @@ pub fn App() -> impl IntoView {
                     {move || status.get().text}
                 </span>
                 <span>
-                    "Paperbat v1.1 · Pure Rust WASM · MIT · "
-                    <kbd>"Ctrl+K"</kbd>" Palette · "
-                    <kbd>"Ctrl+Z"</kbd>" Undo · "
-                    <kbd>"Ctrl+S"</kbd>" Save"
+                    "Paperbat 1.1.2 · "
+                    <kbd>"Ctrl+K"</kbd>" Command Palette · "
+                    <kbd>"?"</kbd>" Shortcuts"
                 </span>
             </footer>
 
@@ -1085,7 +1079,7 @@ pub fn App() -> impl IntoView {
                     <div class="dropzone-card">
                         {svg_icon(IC_UPLOAD, 42, "#e5484d")}
                         <h3>"Drop PDFs or Images Anywhere"</h3>
-                        <p>"PDFs open instantly in a new tab · PNG/JPG/WebP images convert to PDF offline"</p>
+                        <p>"PDFs open in a new tab · PNG, JPEG, and WebP convert to PDF"</p>
                     </div>
                 </div>
             </Show>
@@ -1148,7 +1142,7 @@ pub fn App() -> impl IntoView {
                 <div class="modal-backdrop" on:click=move |_| set_shortcuts_open.set(false)>
                     <div class="modal" style="max-width:540px;width:92%" on:click=move |e| e.stop_propagation()>
                         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px">
-                            <h3 style="margin:0">"Adobe Acrobat Keyboard Shortcuts"</h3>
+                            <h3 style="margin:0">"Keyboard Shortcuts"</h3>
                             <button type="button" class="mini-btn" on:click=move |_| set_shortcuts_open.set(false)>
                                 {svg_icon(IC_X, 15, "currentColor")}
                             </button>

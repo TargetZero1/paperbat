@@ -349,7 +349,7 @@ pub fn SignatureModal(on_apply: Callback<String>, on_close: Callback<()>) -> imp
                 </div>
 
                 <p style="color:var(--text-muted);font-size:12px;line-height:1.45">
-                    "Draw with a mouse or stylus, or type your name. Paperbat embeds a native PDF soft-mask so the background stays 100% transparent."
+                    "Draw with a mouse or stylus, or type your name. Transparent background preserved."
                 </p>
 
                 <div class="sig-controls-row">

@@ -227,7 +227,7 @@ pub fn PdfSpacesView(
                     });
                     on_status.run((
                         StatusKind::Ok,
-                        format!("Generated offline summary for {file_name}."),
+                        format!("Generated summary for {file_name}."),
                     ));
                 }
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -273,7 +273,7 @@ pub fn PdfSpacesView(
                 });
                 on_status.run((
                     StatusKind::Ok,
-                    format!("Generated offline summaries across {count} file(s)."),
+                    format!("Generated summaries across {count} file(s)."),
                 ));
             } else if let Some(err) = failed {
                 on_status.run((StatusKind::Err, err));
@@ -369,10 +369,10 @@ pub fn PdfSpacesView(
                 <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:14px">
                     <div>
                         <h1 style="font-size:22px;font-weight:750;color:#ffffff;letter-spacing:-0.02em">
-                            "PDF Spaces — Work Across Files (100% Offline)"
+                            "PDF Spaces"
                         </h1>
-                        <p style="color:rgba(255,255,255,0.84);margin-top:5px;font-size:13px;max-width:660px;line-height:1.45">
-                            "Group multiple local PDFs to search across every document, generate offline key-point summaries, or combine into one master file."
+                        <p style="color:rgba(255,255,255,0.84);margin-top:5px;font-size:13px;max-width:620px;line-height:1.45">
+                            "Group multiple PDFs to search across documents, extract key points, or combine into one file."
                         </p>
                     </div>
                     <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -393,7 +393,7 @@ pub fn PdfSpacesView(
                             style="background:rgba(255,255,255,0.14);border-color:rgba(255,255,255,0.28);color:#ffffff"
                         >
                             {svg_icon(IC_SPARKLES, 14, "currentColor")}
-                            <span>"Summarize All (Offline)"</span>
+                            <span>"Summarize All"</span>
                         </button>
                         <button
                             type="button"
@@ -644,9 +644,6 @@ pub fn PdfSpacesView(
                                 format!("Files in {} ({})", space.name, space.files.len())
                             }}
                         </h2>
-                        <p class="home-panel-sub">
-                            "All processing runs 100% locally — nothing ever leaves your machine"
-                        </p>
                     </div>
                     <Show when=move || !active_files.get().is_empty()>
                         <button
@@ -681,7 +678,7 @@ pub fn PdfSpacesView(
                                     "Your PDF Space is empty"
                                 </strong>
                                 <p style="font-size:12.5px;max-width:380px;line-height:1.5">
-                                    "Add two or more PDFs to run cross-document keyword searches, generate offline key-point summaries, or merge them into one file."
+                                    "Add two or more PDFs to search across documents, extract key points, or merge them into one file."
                                 </p>
                                 <button
                                     type="button"
@@ -732,7 +729,7 @@ pub fn PdfSpacesView(
                                                         <button
                                                             type="button"
                                                             class="mini-btn"
-                                                            title="Summarize offline"
+                                                            title="Summarize"
                                                             disabled=move || busy.get()
                                                             on:click=move |_| {
                                                                 handle_summarize_one(path_sum.clone(), name_sum.clone());
@@ -792,7 +789,7 @@ pub fn PdfSpacesView(
                                                         <div style="font-size:11.5px;color:var(--text-faint);padding-top:4px;border-top:1px solid var(--border-subtle)">
                                                             "Click the sparkle icon or "
                                                             <strong>"Summarize All"</strong>
-                                                            " above to extract offline key points."
+                                                            " above to extract key points."
                                                         </div>
                                                     }
                                                     .into_any(),
