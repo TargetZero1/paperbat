@@ -583,8 +583,7 @@ pub fn fill_form_fields(
         }
     }
 
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(updated)
 }
 
@@ -938,8 +937,7 @@ pub fn insert_blank_page(input: &Path, after_page_1based: u32, output: &Path) ->
     doc.renumber_objects();
     doc.compress();
 
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(new_count)
 }
 
@@ -1134,7 +1132,6 @@ pub fn insert_image_on_page(
     content.operations.push(Operation::new("Q", vec![]));
 
     doc.change_page_content(page_id, content.encode()?)?;
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
 }

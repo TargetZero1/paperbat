@@ -149,7 +149,6 @@ pub fn stamp_signature_png(
 
     doc.change_page_content(page_id, content.encode()?)?;
 
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
 }

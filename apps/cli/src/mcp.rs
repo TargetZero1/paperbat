@@ -9,7 +9,7 @@ use pdf_core::{
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 /// Maximum JSON-RPC request size (4 MiB) to defend against memory exhaustion over stdio.
@@ -114,6 +114,14 @@ impl McpSecurityPolicy {
             )
         })?;
         let resolved = canon_parent.join(file_name);
+        if let Ok(meta) = std::fs::symlink_metadata(&resolved)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!(
+                "Access denied: refusing to overwrite symlink '{}'",
+                p.display()
+            ));
+        }
         if !self.write_roots.iter().any(|r| resolved.starts_with(r)) {
             return Err(format!(
                 "Access denied: '{}' is outside allowed --write-root directories",
@@ -180,19 +188,58 @@ fn canonicalize_roots(roots: Vec<PathBuf>, flag: &str) -> Result<Vec<PathBuf>, S
     Ok(out)
 }
 
+/// Read a single newline-delimited frame without ever buffering more than `max_bytes + 1` bytes in RAM.
+/// Returns `Ok(None)` on EOF, `Ok(Some(true))` for a valid frame stored in `buf`, or `Ok(Some(false))`
+/// when an oversized line was cleanly drained and discarded.
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+    buf: &mut Vec<u8>,
+) -> io::Result<Option<bool>> {
+    buf.clear();
+    let limit = (max_bytes + 1) as u64;
+    let n = reader.take(limit).read_until(b'\n', buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        let ends_with_nl = buf.ends_with(b"\n");
+        buf.clear();
+        if !ends_with_nl {
+            // Drain remaining bytes until '\n' or EOF in fixed-size chunks
+            let mut discard = Vec::with_capacity(8192);
+            loop {
+                discard.clear();
+                let drained = reader.take(8192).read_until(b'\n', &mut discard)?;
+                if drained == 0 || discard.ends_with(b"\n") {
+                    break;
+                }
+            }
+        }
+        return Ok(Some(false));
+    }
+    Ok(Some(true))
+}
+
 /// Lightweight, zero-overhead JSON-RPC 2.0 Model Context Protocol (MCP) server over stdio.
 /// Lets AI coding agents (Claude, Codex, Cursor, Antigravity) inspect, read, render, merge,
 /// split, burst, compress, export, compare, audit, and transform local PDFs natively offline.
 pub fn serve_stdio(policy: &McpSecurityPolicy) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
+    let mut reader = stdin.lock();
     let mut out = io::BufWriter::new(stdout.lock());
+    let mut raw_buf = Vec::with_capacity(4096);
 
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.len() > MAX_JSONRPC_LINE_BYTES {
+    while let Some(within_limit) =
+        read_bounded_line(&mut reader, MAX_JSONRPC_LINE_BYTES, &mut raw_buf)?
+    {
+        if !within_limit {
             continue;
         }
+        let Ok(line) = std::str::from_utf8(&raw_buf) else {
+            continue;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -924,5 +971,34 @@ mod tests {
         assert!(ro_err.contains("--read-only"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mcp_bounded_line_reader_discards_oversized_frames_safely() {
+        let stream = b"{\"ok\":1}\n0123456789ABCDEF0123456789ABCDEF\n{\"ok\":2}\n";
+        let mut cursor = io::Cursor::new(&stream[..]);
+        let mut buf = Vec::new();
+
+        assert_eq!(
+            read_bounded_line(&mut cursor, 16, &mut buf).unwrap(),
+            Some(true)
+        );
+        assert_eq!(std::str::from_utf8(&buf).unwrap().trim(), "{\"ok\":1}");
+
+        // Second line is 33 bytes (> 16) — must be cleanly drained without exceeding cap
+        assert_eq!(
+            read_bounded_line(&mut cursor, 16, &mut buf).unwrap(),
+            Some(false)
+        );
+        assert!(buf.is_empty());
+
+        // Subsequent normal frame still reads cleanly
+        assert_eq!(
+            read_bounded_line(&mut cursor, 16, &mut buf).unwrap(),
+            Some(true)
+        );
+        assert_eq!(std::str::from_utf8(&buf).unwrap().trim(), "{\"ok\":2}");
+
+        assert_eq!(read_bounded_line(&mut cursor, 16, &mut buf).unwrap(), None);
     }
 }

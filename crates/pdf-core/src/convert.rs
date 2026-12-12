@@ -97,8 +97,7 @@ pub fn images_to_pdf(images: &[PathBuf], output: &Path) -> Result<u32> {
     doc.trailer.set("Root", catalog_id);
     doc.compress();
 
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(count)
 }
 
@@ -184,7 +183,6 @@ pub fn create_sample_pdf(output: &Path, num_pages: u32) -> Result<()> {
     doc.trailer.set("Root", catalog_id);
     doc.trailer.set("Info", info_id);
 
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
 }

@@ -2,6 +2,21 @@
 
 All notable changes to Paperbat are documented in this file.
 
+## 1.1.2
+
+### Security Patch & Hardening Release (0 CVEs across 615 locked crates)
+- **Dependency Security Patches (`0 CVEs` verified via OSV.dev / RustSec)**:
+  - Upgraded `zip` `2.6.1` → `9.9.0` (eliminates `CVE-2026-115905`, `CVE-2026-115909`, `CVE-2026-115906`, `RUSTSEC-2026-0367/0368/0369`).
+  - Upgraded `base64` `0.22` → `0.23`.
+- **True Content-Stream Redaction (`crates/pdf-core/src/annotate.rs`)**:
+  - Upgraded `add_redact_rect` from visual-only masking to permanent forensic redaction: strips every underlying text (`Tj`/`TJ`/`'`/`"`) and embedded image (`Do`) operator whose bounding box intersects the redaction rectangle, removes overlapping `/Annots` annotations, and burns the opaque black box on top — verified by regression test confirming zero extractable secret leakage.
+- **Hardened MCP Stdio Server (`apps/cli/src/mcp.rs`)**:
+  - Blocked overwriting pre-existing symlinks inside `--write-root` in `check_write_file`.
+  - Replaced unbounded `stdin.lock().lines()` with a fixed-budget `read_bounded_line` reader (`MAX_JSONRPC_LINE_BYTES = 4 MiB`) that drains oversized frames without unbounded memory allocation.
+- **Atomic Saves & Key Scrubbing (`crates/pdf-core`)**:
+  - Switched all `pdf-core` PDF mutations to atomic write-temp-and-rename (`save_doc_atomic`), preventing source corruption on interrupted or in-place saves.
+  - Explicitly scrubbed stack 256-bit `file_key` buffers immediately after AES-256 PDF encryption.
+
 ## 1.1.1
 
 ### Acrobat Shortcuts, PowerPoint Slide Navigation, Presentation Mode & Binary Minimization

@@ -8,7 +8,7 @@ members = [
 exclude = ["apps/desktop/src-ui"]
 
 [workspace.package]
-version = "1.1.1"
+version = "1.1.2"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/TargetZero1/paperbat"
@@ -24,7 +24,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-base64 = "0.22"
+base64 = "0.23"
 clap = { version = "4.6", features = ["derive"] }
 rayon = "1.10"
 flate2 = "1"

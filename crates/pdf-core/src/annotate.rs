@@ -179,8 +179,7 @@ pub fn add_text_annotation(
     content.operations.push(Operation::new("Q", vec![]));
 
     doc.change_page_content(page_id, content.encode()?)?;
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
 }
 
@@ -228,18 +227,48 @@ pub fn add_highlight_rect(
     content.operations.push(Operation::new("Q", vec![]));
 
     doc.change_page_content(page_id, content.encode()?)?;
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
 }
 
-/// Permanently burn a solid opaque black redaction box onto a PDF page.
+/// Permanently redact a region on a PDF page:
+/// 1. Removes every underlying text (`Tj`/`TJ`/`'`/`"`) and embedded image (`Do`) operator whose
+///    bounding box intersects the redaction rectangle so redacted content cannot be copied or extracted.
+/// 2. Removes any page annotations (`/Annots`) whose `/Rect` overlaps the redacted region.
+/// 3. Burns a solid opaque black redaction box over the area.
 pub fn add_redact_rect(
     input: &Path,
     page_1based: u32,
     rect: NormalizedRect,
     output: &Path,
 ) -> Result<()> {
+    let rx0 = rect.x.clamp(0.0, 1.0);
+    let ry0 = rect.y.clamp(0.0, 1.0);
+    let rw = rect.width.clamp(0.01, 1.0);
+    let rh = rect.height.clamp(0.01, 1.0);
+    let rx1 = (rx0 + rw).min(1.0);
+    let ry1 = (ry0 + rh).min(1.0);
+    let pad = 0.002_f32;
+
+    let intersects_norm = |bx: f32, by: f32, bw: f32, bh: f32| -> bool {
+        bx <= rx1 + pad && (bx + bw) >= rx0 - pad && by <= ry1 + pad && (by + bh) >= ry0 - pad
+    };
+
+    // Identify every text and image drawing operator intersecting the redaction box
+    let mut scrub_ops = std::collections::HashSet::<usize>::new();
+    if let Ok(elements) = crate::inspect_page_elements(input, page_1based) {
+        for tb in &elements.text_blocks {
+            if intersects_norm(tb.x, tb.y, tb.width, tb.height) {
+                scrub_ops.insert(tb.op_index);
+            }
+        }
+        for ib in &elements.image_blocks {
+            if intersects_norm(ib.x, ib.y, ib.width, ib.height) {
+                scrub_ops.insert(ib.op_index);
+            }
+        }
+    }
+
     let mut doc = Document::load(input)?;
     let pages = doc.get_pages();
     let total = pages.len() as u32;
@@ -251,12 +280,95 @@ pub fn add_redact_rect(
     };
 
     let (page_w, page_h) = page_dimensions_pt(&doc, page_id);
-    let w_pt = rect.width.clamp(0.01, 1.0) * page_w;
-    let h_pt = rect.height.clamp(0.01, 1.0) * page_h;
-    let x_pt = rect.x.clamp(0.0, 1.0) * page_w;
-    let y_pt = (page_h - (rect.y.clamp(0.0, 1.0) * page_h) - h_pt).max(0.0);
+    let w_pt = rw * page_w;
+    let h_pt = rh * page_h;
+    let x_pt = rx0 * page_w;
+    let y_pt = (page_h - (ry0 * page_h) - h_pt).max(0.0);
 
     let mut content = doc.get_and_decode_page_content(page_id)?;
+    if !scrub_ops.is_empty() {
+        let mut filtered = Vec::with_capacity(content.operations.len() + 6);
+        for (idx, op) in content.operations.into_iter().enumerate() {
+            if scrub_ops.contains(&idx) {
+                // Preserve line advancement for `'` / `"` while permanently deleting the text payload
+                if op.operator == "'" || op.operator == "\"" {
+                    filtered.push(Operation::new("T*", vec![]));
+                }
+                continue;
+            }
+            filtered.push(op);
+        }
+        content.operations = filtered;
+    }
+
+    // Remove overlapping page annotations (/Annots) so sticky notes/links inside the box cannot leak
+    let annot_ids_to_keep: Option<Vec<Object>> = {
+        let page_dict = doc.get_object(page_id).ok().and_then(|o| o.as_dict().ok());
+        page_dict
+            .and_then(|d| d.get(b"Annots").ok())
+            .and_then(|a| match a {
+                Object::Array(arr) => Some(arr.clone()),
+                Object::Reference(r) => doc
+                    .get_object(*r)
+                    .ok()
+                    .and_then(|o| o.as_array().ok())
+                    .cloned(),
+                _ => None,
+            })
+            .map(|annots| {
+                annots
+                    .into_iter()
+                    .filter(|item| {
+                        let dict_opt = match item {
+                            Object::Reference(r) => {
+                                doc.get_object(*r).ok().and_then(|o| o.as_dict().ok())
+                            }
+                            Object::Dictionary(d) => Some(d),
+                            _ => None,
+                        };
+                        let Some(adict) = dict_opt else {
+                            return true;
+                        };
+                        let Ok(Object::Array(r_arr)) = adict.get(b"Rect") else {
+                            return true;
+                        };
+                        if r_arr.len() != 4 {
+                            return true;
+                        }
+                        let nums: Vec<f32> = r_arr
+                            .iter()
+                            .filter_map(|o| match o {
+                                Object::Real(f) => Some(*f as f32),
+                                Object::Integer(i) => Some(*i as f32),
+                                _ => None,
+                            })
+                            .collect();
+                        if nums.len() != 4 {
+                            return true;
+                        }
+                        let ax0 = nums[0].min(nums[2]);
+                        let ax1 = nums[0].max(nums[2]);
+                        let ay0 = nums[1].min(nums[3]);
+                        let ay1 = nums[1].max(nums[3]);
+                        let overlaps = ax0 <= (x_pt + w_pt)
+                            && ax1 >= x_pt
+                            && ay0 <= (y_pt + h_pt)
+                            && ay1 >= y_pt;
+                        !overlaps
+                    })
+                    .collect()
+            })
+    };
+    if let Some(kept) = annot_ids_to_keep
+        && let Ok(page_dict) = doc.get_object_mut(page_id).and_then(|o| o.as_dict_mut())
+    {
+        if kept.is_empty() {
+            page_dict.remove(b"Annots");
+        } else {
+            page_dict.set("Annots", Object::Array(kept));
+        }
+    }
+
     content.operations.push(Operation::new("q", vec![]));
     content.operations.push(Operation::new(
         "rg",
@@ -270,8 +382,7 @@ pub fn add_redact_rect(
     content.operations.push(Operation::new("Q", vec![]));
 
     doc.change_page_content(page_id, content.encode()?)?;
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
 }
 
@@ -548,8 +659,7 @@ pub fn add_stamp(
     ops.push(Operation::new("Q", vec![]));
 
     doc.change_page_content(page_id, content.encode()?)?;
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
 }
 
@@ -621,7 +731,6 @@ pub fn add_watermark(
         doc.change_page_content(page_id, content.encode()?)?;
     }
 
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(count)
 }

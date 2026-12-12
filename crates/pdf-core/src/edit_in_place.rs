@@ -498,8 +498,7 @@ pub fn edit_text_block_in_place(
     }
 
     doc.change_page_content(page_id, content.encode()?)?;
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
 }
 
@@ -539,8 +538,7 @@ pub fn find_and_replace_text(
         )));
     }
 
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(replaced)
 }
 
@@ -598,8 +596,7 @@ pub fn replace_pdf_image(
     doc.objects
         .insert(target_obj_id, Object::Stream(Stream::new(new_dict, jpeg)));
 
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
 }
 
@@ -630,7 +627,6 @@ pub fn delete_pdf_image(
     doc.change_page_content(page_id, content.encode()?)?;
     doc.prune_objects();
 
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
 }

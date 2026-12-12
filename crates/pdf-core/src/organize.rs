@@ -138,8 +138,7 @@ pub fn merge_pdfs(inputs: &[PathBuf], output: &Path) -> Result<u32> {
     merged.renumber_objects();
     merged.compress();
 
-    let mut file = std::fs::File::create(output)?;
-    merged.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut merged, output)?;
     Ok(page_count)
 }
 
@@ -257,8 +256,7 @@ pub fn reorder_and_transform(
     doc.renumber_objects();
     doc.compress();
 
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(count)
 }
 

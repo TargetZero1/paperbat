@@ -731,5 +731,50 @@ fn v1_exporters_and_pro_tools() {
     assert_eq!(meta_info.author.as_deref(), Some("Paperbat QA"));
     assert_eq!(meta_info.subject.as_deref(), Some("Board Review"));
 
+    // Verify TRUE content-stream redaction permanently strips underlying sensitive text
+    let secret_pdf = dir.join("secret_src.pdf");
+    create_sample_pdf(&secret_pdf, 1).unwrap();
+    let with_secret = dir.join("with_secret.pdf");
+    add_text_annotation(
+        &secret_pdf,
+        1,
+        "CONFIDENTIAL_SSN_999_88_7777",
+        0.10,
+        0.45,
+        14.0,
+        RgbColor {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+        },
+        &with_secret,
+    )
+    .unwrap();
+    assert!(
+        extract_text(&with_secret, Some(&[1]))
+            .unwrap()
+            .contains("CONFIDENTIAL_SSN_999_88_7777")
+    );
+    let truly_redacted = dir.join("truly_redacted.pdf");
+    add_redact_rect(
+        &with_secret,
+        1,
+        NormalizedRect {
+            x: 0.05,
+            y: 0.40,
+            width: 0.85,
+            height: 0.12,
+        },
+        &truly_redacted,
+    )
+    .unwrap();
+    let after_redact_text = extract_text(&truly_redacted, Some(&[1])).unwrap();
+    assert!(
+        !after_redact_text.contains("CONFIDENTIAL_SSN_999_88_7777"),
+        "Redacted text leaked in PDF content stream: {after_redact_text}"
+    );
+    // Unrelated text on page 1 outside the redacted band remains intact
+    assert!(after_redact_text.contains("Paperbat"));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

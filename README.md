@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/unsafe_code-forbid-34d399" alt="forbid(unsafe_code)">
   <img src="https://img.shields.io/badge/100%25%20offline-zero%20telemetry-22c55e" alt="100% Offline, Zero Telemetry">
   <img src="https://img.shields.io/badge/Rust-2024%20Edition-e05a3a" alt="Rust 2024">
-  <img src="https://img.shields.io/badge/Windows%20Installer-4.61%20MB-38bdf8" alt="4.61 MB Installer">
+  <img src="https://img.shields.io/badge/Windows%20Installer-4.63%20MB-38bdf8" alt="4.63 MB Installer">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License">
 </p>
 
@@ -55,7 +55,7 @@ Not just a viewer: pure-Rust **Word (`.docx`), Markdown &amp; HTML export**, **0
 <td width="33%" valign="top">
 
 ### Humans &amp; AI Agents
-One `#![forbid(unsafe_code)]` Rust engine powers the **4.61 MB** Tauri 2 + pure-Rust Leptos WASM Desktop Studio (with Windows System Tray, pinch-to-zoom, Presentation Mode &amp; PDF Spaces), a **30-command CLI**, and a built-in **22-tool stdio MCP server** — 100% offline, zero accounts, zero telemetry.
+One `#![forbid(unsafe_code)]` Rust engine powers the **4.63 MB** Tauri 2 + pure-Rust Leptos WASM Desktop Studio (with Windows System Tray, pinch-to-zoom, Presentation Mode &amp; PDF Spaces), a **30-command CLI**, and a built-in **22-tool stdio MCP server** — 100% offline, zero accounts, zero telemetry.
 
 </td>
 </tr>
@@ -107,12 +107,12 @@ Every screenshot below is captured directly from Paperbat's real **Tauri 2 + pur
 
 Measured end-to-end (full CLI process launch + PDF parse + output write, median of 3 runs after 1 warm-up) on Windows 11 x64 (`--release`, `lto = "thin"`, `strip = "symbols"`). Reproduce on your own machine with [`docs/bench.ps1`](docs/bench.ps1); the chart is drawn by [`docs/speed_chart.py`](docs/speed_chart.py).
 
-| Artifact / Operation | Paperbat v1.1.1 (Measured) | Notes |
+| Artifact / Operation | Paperbat v1.1.2 (Measured) | Notes |
 | :--- | :---: | :--- |
-| **Windows NSIS Installer (`.exe`)** | **4.61 MB** | Includes `.pdf` file association + System Tray |
-| **Windows MSI Installer (`.msi`)** | **6.22 MB** | Standard Windows Installer package |
-| **Standalone CLI + 22-Tool MCP (`.exe`)** | **7.50 MB** | Single binary with embedded fonts &amp; CMaps |
-| **Portable Desktop App (`.exe`)** | **11.32 MB** | Zero-install standalone Tauri 2 + Leptos WASM executable |
+| **Windows NSIS Installer (`.exe`)** | **4.63 MB** | Includes `.pdf` file association + System Tray |
+| **Windows MSI Installer (`.msi`)** | **6.25 MB** | Standard Windows Installer package |
+| **Standalone CLI + 22-Tool MCP (`.exe`)** | **7.62 MB** | Single binary with embedded fonts &amp; CMaps |
+| **Portable Desktop App (`.exe`)** | **11.45 MB** | Zero-install standalone Tauri 2 + Leptos WASM executable |
 | **Offline extractive summary (10 pages)** | **14.6 ms** | Pure-Rust TF scoring, zero API keys |
 | **Export 10-page PDF → Markdown (`.md`)** | **15.9 ms** | Clean page-headed Markdown |
 | **Inspect / Preflight print audit (10 pages)** | **16.5 ms** | Fonts, low-res images, encryption, 0–100 score |
@@ -127,19 +127,19 @@ Measured end-to-end (full CLI process launch + PDF parse + output write, median 
 
 ### Desktop App &amp; CLI (Windows x64)
 
-Download directly from [**GitHub Releases (`v1.1.1`)**](https://github.com/TargetZero1/paperbat/releases/latest) — every release includes `SHA256SUMS.txt`:
+Download directly from [**GitHub Releases (`v1.1.2`)**](https://github.com/TargetZero1/paperbat/releases/latest) — every release includes `SHA256SUMS.txt`:
 
 | Package | Size | Best For |
 | :--- | :---: | :--- |
-| **`Paperbat_1.1.1_x64-setup.exe`** | **4.61 MB** | Recommended Windows installer (`.pdf` association, Start Menu, System Tray) |
-| **`Paperbat_1.1.1_x64_en-US.msi`** | **6.22 MB** | Enterprise / standard MSI deployment |
-| **`Paperbat-Portable.exe`** | **11.32 MB** | Zero-install standalone desktop executable (run from USB or any folder) |
-| **`paperbat-cli.exe`** | **7.50 MB** | Standalone CLI + 22-tool MCP server for terminals, CI, and AI agents |
+| **`Paperbat_1.1.2_x64-setup.exe`** | **4.63 MB** | Recommended Windows installer (`.pdf` association, Start Menu, System Tray) |
+| **`Paperbat_1.1.2_x64_en-US.msi`** | **6.25 MB** | Enterprise / standard MSI deployment |
+| **`Paperbat-Portable.exe`** | **11.45 MB** | Zero-install standalone desktop executable (run from USB or any folder) |
+| **`paperbat-cli.exe`** | **7.62 MB** | Standalone CLI + 22-tool MCP server for terminals, CI, and AI agents |
 
 Verify your download against `SHA256SUMS.txt` in PowerShell:
 
 ```powershell
-Get-FileHash .\Paperbat_1.1.1_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Paperbat_1.1.2_x64-setup.exe -Algorithm SHA256
 ```
 
 ### AI Agents (22-Tool Stdio MCP Server)
@@ -207,7 +207,7 @@ cargo build --release -p paperbat-cli
 | **Annotations &amp; Markup** | Sticky Note comments (`/Annot /Subtype /Text`) · Translucent Highlights (`/ExtGState`) · Freehand Vector Ink drawing · Add Text · Bordered Stamps (`APPROVED`, `CONFIDENTIAL`, `DRAFT`, `PAID`) · Diagonal Watermarks |
 | **Create &amp; Convert** | Export PDF → Editable **Word (`.docx`)**, **Markdown (`.md`)**, **HTML (`.html`)**, **PNG (150 DPI)**, **JPEG (150 DPI)**, Plain Text · Images → PDF · 4 pure-Rust offline Templates (`Invoice`, `Resume`, `Meeting Notes`, `Event Flyer`) |
 | **Organize &amp; Assemble** | Full-screen drag-and-drop **Organize Pages Grid** (multi-select, bulk rotate CCW/CW, duplicate, delete, insert blank A4, extract selected) · Combine/Merge PDFs · Split ranges (`1-3, 5`) · Burst every N pages · Compress (`light` / `balanced` / `extreme`) · Crop margins (`/CropBox`) · Headers, Footers, Page Numbers &amp; **Bates Numbering** |
-| **Sign &amp; Secure** | **Draw + Type Signature Studio** (native PDF `/SMask` soft-mask transparency) · Interactive **AcroForm Field Filler** · **PDF 2.0 AES-256 Encryption** · Unlock PDF · Permanent Black **Redaction** · **Sanitize Metadata** (`/Info` + XMP) |
+| **Sign &amp; Secure** | **Draw + Type Signature Studio** (native PDF `/SMask` soft-mask transparency) · Interactive **AcroForm Field Filler** · **PDF 2.0 AES-256 Encryption** · Unlock PDF · **True Content-Stream Redaction** (permanently strips underlying text, images &amp; annotations) · **Sanitize Metadata** (`/Info` + XMP) |
 | **Review &amp; Inspect** | **Visual Compare** (pixel-by-pixel magenta diff + text line diff) · **Preflight Print Audit** (0–100 score, font embedding &amp; low-res image checks) · **Bookmarks / Outline** viewer · Cross-file **PDF Spaces** search · **Offline Quick Summary** |
 
 ### 22 MCP Tools (`paperbat mcp`)

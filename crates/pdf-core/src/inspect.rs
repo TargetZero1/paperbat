@@ -213,7 +213,6 @@ pub fn unlock_pdf(input: &Path, password: &str, output: &Path) -> Result<()> {
         doc.decrypt(password)?;
     }
     doc.encryption_state = None;
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
 }

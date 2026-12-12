@@ -41,6 +41,37 @@ pub enum PdfError {
 
 pub type Result<T> = std::result::Result<T, PdfError>;
 
+static ATOMIC_SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Save a `lopdf::Document` atomically via a sibling temporary file + rename so an I/O error
+/// or in-place overwrite (`input == output`) can never truncate or corrupt the target PDF.
+pub(crate) fn save_doc_atomic(doc: &mut lopdf::Document, output: &std::path::Path) -> Result<()> {
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let seq = ATOMIC_SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = parent.join(format!(".paperbat-write-{}-{seq}.tmp", std::process::id()));
+
+    let write_res = (|| -> Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        doc.save_to(&mut file)?;
+        std::io::Write::flush(&mut file)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    if let Err(err) = std::fs::rename(&tmp, output) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(PdfError::Io(err));
+    }
+    Ok(())
+}
+
 pub use annotate::{
     RgbColor, add_highlight_rect, add_redact_rect, add_stamp, add_text_annotation, add_watermark,
 };

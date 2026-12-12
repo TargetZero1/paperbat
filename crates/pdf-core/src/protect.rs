@@ -58,8 +58,11 @@ pub fn protect_pdf(
     doc.version = "2.0".to_string();
     doc.encrypt(&state)?;
 
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    // Scrub raw 256-bit key material from stack immediately after encryption
+    file_key.fill(0);
+    std::hint::black_box(&file_key);
+
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
 }
 

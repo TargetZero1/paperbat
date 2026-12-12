@@ -159,8 +159,7 @@ pub fn sanitize_metadata(input: &Path, output: &Path) -> Result<u32> {
     }
 
     doc.prune_objects();
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(stripped)
 }
 
@@ -271,8 +270,7 @@ pub fn add_sticky_note(
     content.operations.push(Operation::new("Q", vec![]));
 
     doc.change_page_content(page_id, content.encode()?)?;
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
 }
 
@@ -338,8 +336,7 @@ pub fn add_freehand_ink(
     content.operations.push(Operation::new("Q", vec![]));
 
     doc.change_page_content(page_id, content.encode()?)?;
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
 }
 
@@ -380,8 +377,7 @@ pub fn crop_pages(
         }
     }
 
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(cropped)
 }
 
@@ -454,8 +450,7 @@ pub fn add_header_footer_bates(
         doc.change_page_content(page_id, content.encode()?)?;
     }
 
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(total)
 }
 
@@ -494,8 +489,7 @@ pub fn update_metadata(
         apply(dict, b"Keywords", keywords);
     }
 
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
 }
 
@@ -883,7 +877,6 @@ pub fn create_template_pdf(kind: TemplateKind, output: &Path) -> Result<()> {
     doc.trailer.set("Root", catalog_id);
     doc.trailer.set("Info", info_id);
 
-    let mut file = std::fs::File::create(output)?;
-    doc.save_to(&mut file)?;
+    crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
 }
