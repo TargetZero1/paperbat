@@ -553,13 +553,43 @@ kbd,
 .home-sidebar {
   width: 232px;
   background: var(--bg-panel);
-  border-right: 1px solid var(--border-subtle);
   padding: 14px 10px;
   display: flex;
   flex-direction: column;
   gap: 10px;
   flex-shrink: 0;
   overflow-y: auto;
+}
+
+/* Draggable vertical sidebar resize handle (Home + Document Studio Left & Right) */
+.sidebar-resizer {
+  width: 5px;
+  flex-shrink: 0;
+  cursor: col-resize;
+  background: transparent;
+  position: relative;
+  z-index: 14;
+  user-select: none;
+  touch-action: none;
+}
+
+.sidebar-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 1px;
+  background: var(--border-subtle);
+  transition: background 0.14s ease, width 0.14s ease, left 0.14s ease;
+}
+
+.sidebar-resizer:hover::after,
+.sidebar-resizer.dragging::after {
+  left: 1px;
+  width: 3px;
+  background: var(--blue);
+  box-shadow: 0 0 8px rgba(59, 130, 246, 0.45);
 }
 
 .brand-row {
@@ -1822,7 +1852,6 @@ kbd,
 .all-tools-drawer {
   width: 252px;
   background: var(--bg-panel);
-  border-right: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
@@ -2234,13 +2263,18 @@ kbd,
 
 /* ================= RIGHT DRAWER + UTILITY RAIL ================= */
 .right-drawer {
-  width: 248px;
+  width: 288px;
   background: var(--bg-panel);
-  border-left: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
   min-height: 0;
+}
+
+.right-drawer pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .right-rail {

@@ -1,8 +1,9 @@
 use crate::i18n::Lang;
 use crate::icons::*;
-use crate::tauri_api::format_bytes;
+use crate::tauri_api::{self, format_bytes};
 use crate::types::RecentFileEntry;
 use leptos::prelude::*;
+use wasm_bindgen::JsCast;
 
 #[derive(Clone, Copy)]
 struct TemplateDef {
@@ -190,6 +191,14 @@ pub fn HomeView(
     let (search, set_search) = signal(String::new());
     let (view_mode, set_view_mode) = signal(ViewMode::List);
 
+    let init_sidebar_w = tauri_api::storage_get("paperbat.home.sidebar_w")
+        .and_then(|s| s.parse::<f32>().ok())
+        .map(|v| v.clamp(170.0, 360.0))
+        .unwrap_or(232.0);
+    let (sidebar_w, set_sidebar_w) = signal::<f32>(init_sidebar_w);
+    let (resizing_sidebar, set_resizing_sidebar) = signal(false);
+    let resize_anchor = StoredValue::new_local(None::<(f32, f32)>);
+
     let starred_count =
         Signal::derive(move || recent_files.get().iter().filter(|f| f.starred).count());
 
@@ -216,7 +225,10 @@ pub fn HomeView(
 
     view! {
         <div class="home-layout">
-            <aside class="home-sidebar">
+            <aside
+                class="home-sidebar"
+                style=move || format!("width:{}px", sidebar_w.get().round() as i32)
+            >
                 <div class="brand-row">
                     <img
                         src="/logo.png"
@@ -330,6 +342,43 @@ pub fn HomeView(
                         .collect_view()}
                 </div>
             </aside>
+
+            <div
+                class=move || if resizing_sidebar.get() { "sidebar-resizer dragging" } else { "sidebar-resizer" }
+                title="Drag to resize sidebar · Double-click to reset"
+                on:dblclick=move |_| {
+                    set_sidebar_w.set(232.0);
+                    tauri_api::storage_set("paperbat.home.sidebar_w", "232");
+                }
+                on:pointerdown=move |ev: leptos::ev::PointerEvent| {
+                    ev.prevent_default();
+                    if let Some(el) = ev.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
+                        let _ = el.set_pointer_capture(ev.pointer_id());
+                    }
+                    set_resizing_sidebar.set(true);
+                    resize_anchor.set_value(Some((ev.client_x() as f32, sidebar_w.get_untracked())));
+                }
+                on:pointermove=move |ev: leptos::ev::PointerEvent| {
+                    if !resizing_sidebar.get_untracked() {
+                        return;
+                    }
+                    if let Some((start_x, start_w)) = resize_anchor.get_value() {
+                        let next = (start_w + (ev.client_x() as f32 - start_x)).clamp(170.0, 360.0);
+                        set_sidebar_w.set(next);
+                    }
+                }
+                on:pointerup=move |_| {
+                    if resizing_sidebar.get_untracked() {
+                        set_resizing_sidebar.set(false);
+                        resize_anchor.set_value(None);
+                        tauri_api::storage_set("paperbat.home.sidebar_w", &(sidebar_w.get_untracked().round() as i32).to_string());
+                    }
+                }
+                on:pointercancel=move |_| {
+                    set_resizing_sidebar.set(false);
+                    resize_anchor.set_value(None);
+                }
+            />
 
             <main class="home-main">
                 <div class="home-inner">

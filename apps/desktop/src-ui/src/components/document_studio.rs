@@ -281,6 +281,21 @@ pub fn DocumentStudio(
     let (organize_grid_open, set_organize_grid_open) = signal(false);
     let (presentation_mode, set_presentation_mode) = signal(false);
 
+    // Resizable left & right drawer widths (persisted in localStorage, double-click handle to reset)
+    let init_left_w = tauri_api::storage_get("paperbat.studio.left_w")
+        .and_then(|s| s.parse::<f32>().ok())
+        .map(|v| v.clamp(180.0, 480.0))
+        .unwrap_or(252.0);
+    let init_right_w = tauri_api::storage_get("paperbat.studio.right_w")
+        .and_then(|s| s.parse::<f32>().ok())
+        .map(|v| v.clamp(220.0, 680.0))
+        .unwrap_or(288.0);
+    let (left_drawer_w, set_left_drawer_w) = signal::<f32>(init_left_w);
+    let (right_drawer_w, set_right_drawer_w) = signal::<f32>(init_right_w);
+    let (resizing_left, set_resizing_left) = signal(false);
+    let (resizing_right, set_resizing_right) = signal(false);
+    let resize_anchor = StoredValue::new_local(None::<(f32, f32)>);
+
     // Editable Document Properties (Ctrl+D)
     let (meta_title, set_meta_title) = signal(initial_tab.meta.title.clone().unwrap_or_default());
     let (meta_author, set_meta_author) =
@@ -734,12 +749,18 @@ pub fn DocumentStudio(
             }
             if ctrl && (key == "=" || key == "+") {
                 e.prevent_default();
-                set_zoom.update(|z| *z = (*z + 0.2).min(3.5));
+                set_zoom.update(|z| {
+                    let snapped = (*z * 10.0).round() / 10.0;
+                    *z = (snapped + 0.10).clamp(0.3, 4.0);
+                });
                 return;
             }
             if ctrl && key == "-" {
                 e.prevent_default();
-                set_zoom.update(|z| *z = (*z - 0.2).max(0.4));
+                set_zoom.update(|z| {
+                    let snapped = (*z * 10.0).round() / 10.0;
+                    *z = (snapped - 0.10).clamp(0.3, 4.0);
+                });
                 return;
             }
             if key == "F11" || (ctrl && key.eq_ignore_ascii_case("l")) {
@@ -991,7 +1012,7 @@ pub fn DocumentStudio(
 
     // Smooth 60 FPS visual pinch-zoom with 130ms debounced crisp hayro re-render
     let schedule_pinch_zoom = move |target: f32| {
-        let clamped = target.clamp(0.4, 3.5);
+        let clamped = target.clamp(0.3, 4.0);
         set_visual_zoom.set(clamped);
         if let Some(win) = web_sys::window() {
             if let Some(old_id) = zoom_debounce_id.get_value() {
@@ -1009,7 +1030,7 @@ pub fn DocumentStudio(
         }
     };
 
-    // Windows Precision Touchpad / macOS Trackpad pinch-to-zoom + Ctrl+MouseWheel
+    // Windows Precision Touchpad / macOS Trackpad pinch-to-zoom + exact ±10% Ctrl+MouseWheel
     // AND smooth slide-deck wheel navigation when scrolling past the edge of a page (PowerPoint PDFs).
     if let Some(win) = web_sys::window() {
         let wheel_cb = wasm_bindgen::closure::Closure::<dyn FnMut(web_sys::WheelEvent)>::new(
@@ -1017,14 +1038,23 @@ pub fn DocumentStudio(
                 let dy = e.delta_y() as f32;
                 if e.ctrl_key() || e.meta_key() {
                     e.prevent_default();
-                    let norm_dy = match e.delta_mode() {
-                        1 => dy * 16.0,
-                        2 => dy * 100.0,
-                        _ => dy,
-                    }
-                    .clamp(-120.0, 120.0);
-                    let factor = (-norm_dy * 0.0085).exp();
-                    let next = visual_zoom.get_untracked() * factor;
+                    let cur = visual_zoom.get_untracked();
+                    // Discrete mouse wheel notches (deltaMode != 0 or |deltaY| >= 48) step by exact ±10%.
+                    // Fine continuous deltas from precision touchpad pinch zoom smoothly.
+                    let is_discrete_wheel = e.delta_mode() != 0 || dy.abs() >= 48.0;
+                    let next = if is_discrete_wheel {
+                        let snapped = (cur * 10.0).round() / 10.0;
+                        if dy < 0.0 {
+                            snapped + 0.10
+                        } else if dy > 0.0 {
+                            snapped - 0.10
+                        } else {
+                            cur
+                        }
+                    } else {
+                        let factor = (-dy * 0.0045).exp();
+                        cur * factor
+                    };
                     schedule_pinch_zoom(next);
                     return;
                 }
@@ -2106,9 +2136,12 @@ pub fn DocumentStudio(
 
             // Main 4-Zone Document Studio
             <div class="studio-body">
-                // 2. Left All Tools Drawer
+                // 2. Left All Tools Drawer (resizable)
                 <Show when=move || left_open.get()>
-                    <aside class="all-tools-drawer">
+                    <aside
+                        class="all-tools-drawer"
+                        style=move || format!("width:{}px", left_drawer_w.get().round() as i32)
+                    >
                         <div class="drawer-header">
                             <span>"All tools"</span>
                             <button
@@ -2647,6 +2680,42 @@ pub fn DocumentStudio(
                             _ => ().into_any(),
                         }}
                     </aside>
+                    <div
+                        class=move || if resizing_left.get() { "sidebar-resizer dragging" } else { "sidebar-resizer" }
+                        title="Drag to resize sidebar · Double-click to reset"
+                        on:dblclick=move |_| {
+                            set_left_drawer_w.set(252.0);
+                            tauri_api::storage_set("paperbat.studio.left_w", "252");
+                        }
+                        on:pointerdown=move |ev: leptos::ev::PointerEvent| {
+                            ev.prevent_default();
+                            if let Some(el) = ev.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
+                                let _ = el.set_pointer_capture(ev.pointer_id());
+                            }
+                            set_resizing_left.set(true);
+                            resize_anchor.set_value(Some((ev.client_x() as f32, left_drawer_w.get_untracked())));
+                        }
+                        on:pointermove=move |ev: leptos::ev::PointerEvent| {
+                            if !resizing_left.get_untracked() {
+                                return;
+                            }
+                            if let Some((start_x, start_w)) = resize_anchor.get_value() {
+                                let next = (start_w + (ev.client_x() as f32 - start_x)).clamp(180.0, 480.0);
+                                set_left_drawer_w.set(next);
+                            }
+                        }
+                        on:pointerup=move |_| {
+                            if resizing_left.get_untracked() {
+                                set_resizing_left.set(false);
+                                resize_anchor.set_value(None);
+                                tauri_api::storage_set("paperbat.studio.left_w", &(left_drawer_w.get_untracked().round() as i32).to_string());
+                            }
+                        }
+                        on:pointercancel=move |_| {
+                            set_resizing_left.set(false);
+                            resize_anchor.set_value(None);
+                        }
+                    />
                 </Show>
 
                 // 3 & 4. Center Document Canvas + Floating Quick Action Rail
@@ -3405,9 +3474,48 @@ pub fn DocumentStudio(
                     </div>
                 </section>
 
-                // 5. Right Expandable Inspector Drawer
+                // 5. Right Expandable Inspector Drawer (resizable)
                 <Show when=move || right_tab.with(Option::is_some)>
-                    <aside class="right-drawer">
+                    <div
+                        class=move || if resizing_right.get() { "sidebar-resizer dragging" } else { "sidebar-resizer" }
+                        title="Drag to resize panel · Double-click to reset"
+                        on:dblclick=move |_| {
+                            set_right_drawer_w.set(288.0);
+                            tauri_api::storage_set("paperbat.studio.right_w", "288");
+                        }
+                        on:pointerdown=move |ev: leptos::ev::PointerEvent| {
+                            ev.prevent_default();
+                            if let Some(el) = ev.current_target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
+                                let _ = el.set_pointer_capture(ev.pointer_id());
+                            }
+                            set_resizing_right.set(true);
+                            resize_anchor.set_value(Some((ev.client_x() as f32, right_drawer_w.get_untracked())));
+                        }
+                        on:pointermove=move |ev: leptos::ev::PointerEvent| {
+                            if !resizing_right.get_untracked() {
+                                return;
+                            }
+                            if let Some((start_x, start_w)) = resize_anchor.get_value() {
+                                let next = (start_w + (start_x - ev.client_x() as f32)).clamp(220.0, 680.0);
+                                set_right_drawer_w.set(next);
+                            }
+                        }
+                        on:pointerup=move |_| {
+                            if resizing_right.get_untracked() {
+                                set_resizing_right.set(false);
+                                resize_anchor.set_value(None);
+                                tauri_api::storage_set("paperbat.studio.right_w", &(right_drawer_w.get_untracked().round() as i32).to_string());
+                            }
+                        }
+                        on:pointercancel=move |_| {
+                            set_resizing_right.set(false);
+                            resize_anchor.set_value(None);
+                        }
+                    />
+                    <aside
+                        class="right-drawer"
+                        style=move || format!("width:{}px", right_drawer_w.get().round() as i32)
+                    >
                         <div class="drawer-header">
                             <span>
                                 {move || match right_tab.get() {
@@ -3948,8 +4056,11 @@ pub fn DocumentStudio(
                         <button
                             type="button"
                             class="rail-btn"
-                            on:click=move |_| set_zoom.update(|z| *z = (*z + 0.2).min(3.5))
-                            title="Zoom in (Ctrl+= or Pinch Out)"
+                            on:click=move |_| set_zoom.update(|z| {
+                                let snapped = (*z * 10.0).round() / 10.0;
+                                *z = (snapped + 0.10).clamp(0.3, 4.0);
+                            })
+                            title="Zoom in +10% (Ctrl+= or Ctrl+Scroll Up)"
                         >
                             {svg_icon(IC_ZOOM_IN, 16, "currentColor")}
                         </button>
@@ -3965,8 +4076,11 @@ pub fn DocumentStudio(
                         <button
                             type="button"
                             class="rail-btn"
-                            on:click=move |_| set_zoom.update(|z| *z = (*z - 0.2).max(0.4))
-                            title="Zoom out (Ctrl+- or Pinch In)"
+                            on:click=move |_| set_zoom.update(|z| {
+                                let snapped = (*z * 10.0).round() / 10.0;
+                                *z = (snapped - 0.10).clamp(0.3, 4.0);
+                            })
+                            title="Zoom out -10% (Ctrl+- or Ctrl+Scroll Down)"
                         >
                             {svg_icon(IC_ZOOM_OUT, 16, "currentColor")}
                         </button>
