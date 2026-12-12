@@ -177,7 +177,7 @@ Paperbat is engineered for sensitive documents — contracts, tax filings, medic
 
 - **Workspace-wide `#![forbid(unsafe_code)]`**: enforced at compile time across `pdf-core`, `paperbat-cli`, and `paperbat-desktop`, with zero C/C++ PDFium or Poppler DLLs.
 - **Hardened release builds**: compiled with `overflow-checks = true`, `lto = "fat"`, `strip = true`, `panic = "abort"`, and `--remap-path-prefix` so local build paths, debug symbols, and unwind tables are stripped from shipped binaries.
-- **Zero-network Desktop CSP &amp; session hygiene**: strict Tauri 2 Content Security Policy (`connect-src 'none'`, `script-src 'self'`, `object-src 'none'`), pure-Rust WebAssembly UI (zero npm/JS dependencies), atomic `.pdf` saves (write temp + rename), and automatic cleanup of per-PID session temp directories on exit.
+- **Zero-network Desktop CSP &amp; session hygiene**: strict offline Tauri 2 Content Security Policy (`connect-src 'self' ipc: http://ipc.localhost`, `script-src 'self' 'wasm-unsafe-eval'`, `object-src 'none'` — blocks 100% of external network hosts while loading the local bundled WASM UI), pure-Rust WebAssembly UI (zero npm/JS dependencies), atomic `.pdf` saves (write temp + rename), and automatic cleanup of per-PID session temp directories on exit.
 - **Opt-in MCP Access Gating**: `paperbat mcp` opens zero network ports and supports strict agent containment:
 
 | Flag | Default | Purpose |
