@@ -1,7 +1,8 @@
 use lopdf::{Document, Object, Stream, content::Content, content::Operation, dictionary};
 use pdf_core::{
-    PdfRenderCache, create_sample_pdf, inspect_pdf, protect_pdf, render_page_png,
-    requires_password, search_text, unlock_pdf,
+    PdfRenderCache, create_sample_pdf, edit_text_block_in_place, find_and_replace_text,
+    inspect_page_elements, inspect_pdf, protect_pdf, render_page_png, requires_password,
+    search_text, unlock_pdf,
 };
 use std::path::PathBuf;
 use std::time::Instant;
@@ -147,6 +148,129 @@ fn search_handles_unicode_case_expansion_without_panic() {
     let hits2 = search_text(&eszett_path, "straße").expect("search eszett");
     assert_eq!(hits2.len(), 1);
     assert!(hits2[0].snippet.contains("Straße"));
+}
+
+#[test]
+fn arabic_text_edits_keep_the_original_font_encoding_and_arabic_indic_digits() {
+    let input = temp_path("arabic_edit.pdf");
+    let edited = temp_path("arabic_edited.pdf");
+    write_unicode_pdf(&input, "مرحبا ١٢٣");
+
+    let block = inspect_page_elements(&input, 1)
+        .expect("inspect Arabic PDF")
+        .text_blocks
+        .into_iter()
+        .next()
+        .expect("Arabic text block");
+    assert_eq!(block.text, "مرحبا ١٢٣");
+
+    edit_text_block_in_place(
+        &input,
+        1,
+        block.op_index,
+        "مرحبا ٢٣١",
+        None,
+        None,
+        None,
+        None,
+        false,
+        &edited,
+    )
+    .expect("edit Arabic text");
+
+    let edited_text = pdf_core::extract_text(&edited, None).expect("extract edited Arabic text");
+    assert!(edited_text.contains("مرحبا ٢٣١"), "{edited_text:?}");
+
+    let doc = Document::load(&edited).expect("load edited PDF");
+    let page_id = doc.get_pages()[&1];
+    let content = doc
+        .get_and_decode_page_content(page_id)
+        .expect("decode edited content");
+    let selected_font = content
+        .operations
+        .iter()
+        .rev()
+        .find(|op| op.operator == "Tf")
+        .and_then(|op| op.operands.first())
+        .and_then(|obj| obj.as_name().ok())
+        .expect("edited font selection");
+    assert_eq!(selected_font, b"F1");
+
+    let replaced = temp_path("arabic_digits_replaced.pdf");
+    let count = find_and_replace_text(&input, "١٢٣", "٣٢١", Some(1), &replaced)
+        .expect("replace Arabic-Indic digits");
+    assert_eq!(count, 1);
+    let replaced_text = pdf_core::extract_text(&replaced, None).expect("extract replacement");
+    assert!(replaced_text.contains("مرحبا ٣٢١"), "{replaced_text:?}");
+}
+
+#[test]
+fn arabic_replacements_use_an_embedded_system_font_when_the_source_font_lacks_glyphs() {
+    let input = temp_path("arabic_fallback_input.pdf");
+    let edited = temp_path("arabic_fallback_edited.pdf");
+    write_unicode_pdf(&input, "مرحبا ١٢٣");
+
+    let block = inspect_page_elements(&input, 1)
+        .expect("inspect Arabic PDF")
+        .text_blocks
+        .into_iter()
+        .next()
+        .expect("Arabic text block");
+    edit_text_block_in_place(
+        &input,
+        1,
+        block.op_index,
+        "مرحبا ١٢٣ پ",
+        None,
+        None,
+        None,
+        None,
+        false,
+        &edited,
+    )
+    .expect("edit Arabic text with fallback glyph");
+
+    let edited_text = pdf_core::extract_text(&edited, None).expect("extract edited text");
+    assert!(edited_text.contains("مرحبا ١٢٣ پ"), "{edited_text:?}");
+    let rendered = render_page_png(&edited, 1, 1.0).expect("render fallback PDF");
+    let image = image::load_from_memory_with_format(&rendered.png_bytes, image::ImageFormat::Png)
+        .expect("decode fallback render")
+        .to_rgba8();
+    assert!(
+        image
+            .pixels()
+            .any(|pixel| pixel[3] > 0 && (pixel[0] < 240 || pixel[1] < 240 || pixel[2] < 240)),
+        "fallback text should render visible pixels"
+    );
+
+    let doc = Document::load(&edited).expect("load fallback PDF");
+    let page_id = doc.get_pages()[&1];
+    let content = doc
+        .get_and_decode_page_content(page_id)
+        .expect("decode fallback content");
+    let selected_font = content
+        .operations
+        .iter()
+        .rev()
+        .find(|op| op.operator == "Tf")
+        .and_then(|op| op.operands.first())
+        .and_then(|obj| obj.as_name().ok())
+        .expect("fallback font selection");
+    assert!(selected_font.starts_with(b"PBArabicFallback"));
+    assert!(doc.objects.values().any(|object| {
+        object
+            .as_dict()
+            .is_ok_and(|dict| dict.get(b"FontFile2").is_ok())
+    }));
+
+    let replaced = temp_path("arabic_fallback_replaced.pdf");
+    assert_eq!(
+        find_and_replace_text(&input, "١٢٣", "٣٢١ پ", Some(1), &replaced)
+            .expect("find and replace Arabic text with fallback glyph"),
+        1
+    );
+    let replaced_text = pdf_core::extract_text(&replaced, None).expect("extract replaced text");
+    assert!(replaced_text.contains("مرحبا ٣٢١ پ"), "{replaced_text:?}");
 }
 
 #[test]

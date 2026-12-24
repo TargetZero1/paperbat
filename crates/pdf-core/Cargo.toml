@@ -14,5 +14,8 @@ thiserror.workspace = true
 base64.workspace = true
 rayon.workspace = true
 flate2.workspace = true
+fontdb = "0.23"
+rustybuzz = "0.20"
+unicode-bidi = "0.3"
 getrandom = "0.4"
 zip = { version = "9", default-features = false, features = ["deflate"] }

@@ -6,7 +6,8 @@ use lopdf::{
     dictionary,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -852,6 +853,7 @@ struct RawTextRun {
     descent: f32,
     eff_size: f32,
     angle_deg: f32,
+    font_key: Vec<u8>,
     font_name: String,
     font_family: String,
     is_bold: bool,
@@ -870,6 +872,7 @@ struct MergedLineBlock {
     ascent: f32,
     descent: f32,
     eff_size: f32,
+    font_key: Vec<u8>,
     font_name: String,
     font_family: String,
     is_bold: bool,
@@ -1135,6 +1138,7 @@ fn inspect_page_internal(
                         descent: eff_size * metrics.descent_em,
                         eff_size,
                         angle_deg,
+                        font_key: gs.font_key.clone(),
                         font_name: metrics.base_name.clone(),
                         font_family: metrics.family.clone(),
                         is_bold: metrics.is_bold,
@@ -1267,6 +1271,7 @@ fn inspect_page_internal(
                     if run_chars > cur.dominant_chars {
                         cur.dominant_chars = run_chars;
                         cur.eff_size = run.eff_size;
+                        cur.font_key = run.font_key;
                         cur.font_name = run.font_name;
                         cur.font_family = run.font_family;
                         cur.is_bold = run.is_bold;
@@ -1287,6 +1292,7 @@ fn inspect_page_internal(
                 ascent: run.ascent,
                 descent: run.descent,
                 eff_size: run.eff_size,
+                font_key: run.font_key,
                 font_name: run.font_name,
                 font_family: run.font_family,
                 is_bold: run.is_bold,
@@ -1412,27 +1418,418 @@ fn ensure_edit_standard_font(
     Ok(key.to_string())
 }
 
+/// Encode text through a page font's existing encoding, but only when it round-trips exactly.
+fn encode_pdf_font_lines(
+    doc: &Document,
+    page_id: ObjectId,
+    font_key: &[u8],
+    text: &str,
+) -> Option<Vec<Vec<u8>>> {
+    let fonts = doc.get_page_fonts(page_id).ok()?;
+    let font = fonts.get(font_key)?;
+    let encoding = font.get_font_encoding(doc).ok()?;
+
+    text.split('\n')
+        .map(|line| {
+            let line = line.trim_end_matches('\r');
+            let mut bytes = Vec::new();
+            encoding.write_to_bytes(line, &mut bytes);
+            let mut decoded = String::new();
+            encoding.write_to_string(&bytes, &mut decoded).ok()?;
+            (decoded == line).then_some(bytes)
+        })
+        .collect()
+}
+
 /// Encode UTF-8 text cleanly into WinAnsi (Windows-1252) bytes for Standard-14 Type1 fonts.
+fn encode_winansi_lines(text: &str) -> Option<Vec<Vec<u8>>> {
+    text.split('\n')
+        .map(|line| encode_winansi_bytes_strict(line.trim_end_matches('\r')))
+        .collect()
+}
+
+fn winansi_char_byte(ch: char) -> Option<u8> {
+    Some(match ch {
+        '\u{0020}'..='\u{007E}' | '\u{00A0}'..='\u{00FF}' => ch as u8,
+        '\u{20AC}' => 0x80, // €
+        '\u{2018}' => 0x91, // ‘
+        '\u{2019}' => 0x92, // ’
+        '\u{201C}' => 0x93, // “
+        '\u{201D}' => 0x94, // ”
+        '\u{2022}' => 0x95, // •
+        '\u{2013}' => 0x96, // –
+        '\u{2014}' => 0x97, // —
+        '\u{2122}' => 0x99, // ™
+        '\t' => b' ',
+        _ => return None,
+    })
+}
+
+fn encode_winansi_bytes_strict(text: &str) -> Option<Vec<u8>> {
+    text.chars().map(winansi_char_byte).collect()
+}
+
 pub(crate) fn encode_winansi_bytes(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
     for ch in text.chars() {
-        let b = match ch {
-            '\u{0020}'..='\u{007E}' | '\u{00A0}'..='\u{00FF}' => ch as u8,
-            '\u{20AC}' => 0x80, // €
-            '\u{2018}' => 0x91, // ‘
-            '\u{2019}' => 0x92, // ’
-            '\u{201C}' => 0x93, // “
-            '\u{201D}' => 0x94, // ”
-            '\u{2022}' => 0x95, // •
-            '\u{2013}' => 0x96, // –
-            '\u{2014}' => 0x97, // —
-            '\u{2122}' => 0x99, // ™
-            '\t' => b' ',
-            _ => b'?',
-        };
-        out.push(b);
+        out.push(winansi_char_byte(ch).unwrap_or(b'?'));
     }
     out
+}
+
+struct FallbackGlyph {
+    glyph_id: u16,
+    cid: u16,
+    cluster: usize,
+    shape_order: usize,
+    unicode: String,
+    x: f32,
+    y: f32,
+    width: i64,
+}
+
+struct SystemFontFallback {
+    font_key: Vec<u8>,
+    lines: Vec<Vec<FallbackGlyph>>,
+}
+
+fn shape_system_font_text(
+    face: &rustybuzz::Face<'_>,
+    text: &str,
+    size: f32,
+) -> Option<Vec<Vec<FallbackGlyph>>> {
+    let units_per_em = face.units_per_em() as f32;
+    if units_per_em <= 0.0 {
+        return None;
+    }
+    let scale = size / units_per_em;
+    let mut lines = Vec::new();
+
+    for line in text.split('\n') {
+        let line = line.trim_end_matches('\r');
+        let bidi = unicode_bidi::BidiInfo::new(line, None);
+        let mut glyphs = Vec::new();
+        let mut cursor = 0.0f32;
+
+        for paragraph in &bidi.paragraphs {
+            let (levels, visual_runs) = bidi.visual_runs(paragraph, paragraph.range.clone());
+            for run in visual_runs {
+                let run_text = line.get(run.clone())?;
+                let rtl = levels.get(run.start)?.is_rtl();
+                let mut buffer = rustybuzz::UnicodeBuffer::new();
+                buffer.push_str(run_text);
+                buffer.guess_segment_properties();
+                buffer.set_direction(if rtl {
+                    rustybuzz::Direction::RightToLeft
+                } else {
+                    rustybuzz::Direction::LeftToRight
+                });
+                let shaped = rustybuzz::shape(face, &[], buffer);
+                let infos = shaped.glyph_infos();
+                let positions = shaped.glyph_positions();
+                if infos.len() != positions.len() || infos.iter().any(|info| info.glyph_id == 0) {
+                    return None;
+                }
+
+                let mut cluster_starts: Vec<usize> =
+                    infos.iter().map(|info| info.cluster as usize).collect();
+                cluster_starts.sort_unstable();
+                cluster_starts.dedup();
+                let mut mapped_clusters = HashSet::new();
+                let run_width: f32 = positions
+                    .iter()
+                    .map(|position| position.x_advance.unsigned_abs() as f32)
+                    .sum();
+                let mut pen = if rtl { cursor + run_width } else { cursor };
+
+                for (shape_order, (info, position)) in infos.iter().zip(positions).enumerate() {
+                    let advance = position.x_advance.unsigned_abs() as f32;
+                    let x = if rtl {
+                        let x = pen + position.x_offset as f32;
+                        pen -= advance;
+                        x
+                    } else {
+                        let x = pen + position.x_offset as f32;
+                        pen += advance;
+                        x
+                    };
+                    let cluster = info.cluster as usize;
+                    let next_cluster = cluster_starts
+                        .iter()
+                        .copied()
+                        .find(|next| *next > cluster)
+                        .unwrap_or(run_text.len());
+                    let unicode = if mapped_clusters.insert(cluster) {
+                        run_text.get(cluster..next_cluster)?.to_string()
+                    } else {
+                        "\u{200B}".to_string()
+                    };
+                    glyphs.push(FallbackGlyph {
+                        glyph_id: info.glyph_id as u16,
+                        cid: 0,
+                        cluster: run.start + cluster,
+                        shape_order,
+                        unicode,
+                        x: x * scale,
+                        y: position.y_offset as f32 * scale,
+                        width: (advance * 1000.0 / units_per_em).round() as i64,
+                    });
+                }
+                cursor += run_width;
+            }
+        }
+
+        glyphs.sort_by_key(|glyph| (glyph.cluster, glyph.shape_order));
+        lines.push(glyphs);
+    }
+
+    Some(lines)
+}
+
+fn system_font_fallback(
+    doc: &mut Document,
+    page_id: ObjectId,
+    text: &str,
+    size: f32,
+) -> Result<SystemFontFallback> {
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+
+    let preferred_families = [
+        "Arial",
+        "Tahoma",
+        "Noto Sans Arabic",
+        "Noto Naskh Arabic",
+        "Arabic Typesetting",
+        "DejaVu Sans",
+        "Liberation Sans",
+    ];
+    let mut candidates: Vec<(usize, fontdb::ID)> = db
+        .faces()
+        .map(|face| {
+            let priority = face
+                .families
+                .iter()
+                .filter_map(|(family, _)| {
+                    preferred_families
+                        .iter()
+                        .position(|preferred| family.eq_ignore_ascii_case(preferred))
+                })
+                .min()
+                .unwrap_or(preferred_families.len());
+            (priority, face.id)
+        })
+        .collect();
+    candidates.sort_by_key(|(priority, _)| *priority);
+
+    for (_, id) in candidates {
+        let Some((font_data, face_index)) =
+            db.with_face_data(id, |data, index| (data.to_vec(), index))
+        else {
+            continue;
+        };
+        if !font_data.starts_with(b"\x00\x01\x00\x00") && !font_data.starts_with(b"true") {
+            continue;
+        }
+        let Some(face) = rustybuzz::Face::from_slice(&font_data, face_index) else {
+            continue;
+        };
+        if face
+            .tables()
+            .os2
+            .is_some_and(|os2| !os2.is_outline_embedding_allowed())
+        {
+            continue;
+        }
+        let Some(mut lines) = shape_system_font_text(&face, text, size) else {
+            continue;
+        };
+        let glyph_count: usize = lines.iter().map(Vec::len).sum();
+        if glyph_count == 0 || glyph_count >= u16::MAX as usize {
+            continue;
+        }
+        let bbox = face.global_bounding_box();
+        let units_per_em = face.units_per_em() as f32;
+        let ascender = face.ascender();
+        let descender = face.descender();
+        drop(face);
+
+        let mut cid = 1u16;
+        let mut cid_to_gid = Vec::with_capacity(glyph_count);
+        let mut cmap_entries = Vec::with_capacity(glyph_count);
+        for line in &mut lines {
+            for glyph in line {
+                glyph.cid = cid;
+                cid_to_gid.push(glyph.glyph_id);
+                cmap_entries.push((cid, glyph.unicode.clone()));
+                cid += 1;
+            }
+        }
+
+        let mut resources = page_resources(doc, page_id);
+        let mut fonts = match resources.get(b"Font") {
+            Ok(Object::Dictionary(fonts)) => fonts.clone(),
+            Ok(Object::Reference(id)) => doc
+                .get_object(*id)
+                .ok()
+                .and_then(|object| object.as_dict().ok())
+                .cloned()
+                .unwrap_or_default(),
+            _ => lopdf::Dictionary::new(),
+        };
+        let mut suffix = 0usize;
+        let font_key = loop {
+            let key = format!("PBArabicFallback{suffix}");
+            if fonts.get(key.as_bytes()).is_err() {
+                break key;
+            }
+            suffix += 1;
+        };
+
+        let font_name = font_key.clone();
+        let font_file_id = doc.add_object(Stream::new(
+            dictionary! { "Length1" => font_data.len() as i64 },
+            font_data,
+        ));
+        let metric = |value: i16| (value as f32 * 1000.0 / units_per_em).round() as i64;
+        let descriptor_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => font_name.as_str(),
+            "Flags" => 32,
+            "FontBBox" => vec![
+                metric(bbox.x_min).into(),
+                metric(bbox.y_min).into(),
+                metric(bbox.x_max).into(),
+                metric(bbox.y_max).into(),
+            ],
+            "ItalicAngle" => 0,
+            "Ascent" => metric(ascender),
+            "Descent" => metric(descender),
+            "CapHeight" => metric(ascender),
+            "StemV" => 80,
+            "FontFile2" => font_file_id,
+        });
+
+        let mut cid_to_gid_data = vec![0, 0];
+        for glyph_id in cid_to_gid {
+            cid_to_gid_data.extend_from_slice(&glyph_id.to_be_bytes());
+        }
+        let cid_to_gid_id = doc.add_object(Stream::new(lopdf::Dictionary::new(), cid_to_gid_data));
+        let widths = lines
+            .iter()
+            .flatten()
+            .map(|glyph| Object::Integer(glyph.width))
+            .collect::<Vec<_>>();
+        let descendant_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "CIDFontType2",
+            "BaseFont" => font_name.as_str(),
+            "CIDSystemInfo" => dictionary! {
+                "Registry" => Object::string_literal("Adobe"),
+                "Ordering" => Object::string_literal("Identity"),
+                "Supplement" => 0,
+            },
+            "FontDescriptor" => descriptor_id,
+            "DW" => 1000,
+            "W" => vec![1.into(), Object::Array(widths)],
+            "CIDToGIDMap" => cid_to_gid_id,
+        });
+        let to_unicode = build_to_unicode_cmap(&cmap_entries);
+        let to_unicode_id = doc.add_object(Stream::new(
+            dictionary! { "Type" => "CMap", "CMapName" => font_name.as_str(), "CMapType" => 2 },
+            to_unicode.into_bytes(),
+        ));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "BaseFont" => font_name.as_str(),
+            "Encoding" => "Identity-H",
+            "DescendantFonts" => vec![Object::Reference(descendant_id)],
+            "ToUnicode" => to_unicode_id,
+        });
+        fonts.set(font_key.as_bytes(), Object::Reference(font_id));
+        resources.set("Font", Object::Dictionary(fonts));
+        if let Ok(page) = doc.get_object_mut(page_id).and_then(Object::as_dict_mut) {
+            page.set("Resources", Object::Dictionary(resources));
+        }
+
+        return Ok(SystemFontFallback {
+            font_key: font_key.into_bytes(),
+            lines,
+        });
+    }
+
+    Err(PdfError::InvalidInput(
+        "No installed, embeddable TrueType font supports the replacement text.".into(),
+    ))
+}
+
+fn build_to_unicode_cmap(entries: &[(u16, String)]) -> String {
+    let mut cmap = String::from(
+        "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+         /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+         /CMapName /PBArabicFallback def\n/CMapType 2 def\n\
+         1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
+    );
+    for chunk in entries.chunks(100) {
+        let _ = writeln!(cmap, "{} beginbfchar", chunk.len());
+        for (cid, unicode) in chunk {
+            let encoded = unicode
+                .encode_utf16()
+                .map(|unit| format!("{unit:04X}"))
+                .collect::<String>();
+            let _ = writeln!(cmap, "<{cid:04X}> <{encoded}>");
+        }
+        cmap.push_str("endbfchar\n");
+    }
+    cmap.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    cmap
+}
+
+fn append_system_font_text_ops(
+    ops: &mut Vec<Operation>,
+    fallback: &SystemFontFallback,
+    size: f32,
+    px: f32,
+    py: f32,
+    color: RgbColor,
+) {
+    let line_leading = size * 1.2;
+    ops.push(Operation::new("q", vec![]));
+    ops.push(Operation::new("BT", vec![]));
+    ops.push(Operation::new(
+        "rg",
+        vec![color.r.into(), color.g.into(), color.b.into()],
+    ));
+    ops.push(Operation::new(
+        "Tf",
+        vec![Object::Name(fallback.font_key.clone()), size.into()],
+    ));
+    for (line_idx, line) in fallback.lines.iter().enumerate() {
+        let baseline = py - line_idx as f32 * line_leading;
+        for glyph in line {
+            ops.push(Operation::new(
+                "Tm",
+                vec![
+                    1.into(),
+                    0.into(),
+                    0.into(),
+                    1.into(),
+                    (px + glyph.x).into(),
+                    (baseline + glyph.y).into(),
+                ],
+            ));
+            ops.push(Operation::new(
+                "Tj",
+                vec![Object::String(
+                    glyph.cid.to_be_bytes().to_vec(),
+                    lopdf::StringFormat::Hexadecimal,
+                )],
+            ));
+        }
+    }
+    ops.push(Operation::new("ET", vec![]));
+    ops.push(Operation::new("Q", vec![]));
 }
 
 fn blank_text_operations(ops: &mut [Operation], op_indices: &[usize]) -> Result<()> {
@@ -1463,14 +1860,13 @@ fn blank_text_operations(ops: &mut [Operation], op_indices: &[usize]) -> Result<
 
 fn append_replacement_text_ops(
     ops: &mut Vec<Operation>,
-    font_key: &str,
+    font_key: &[u8],
     size: f32,
     px: f32,
     py: f32,
     color: RgbColor,
-    new_text: &str,
+    encoded_lines: &[Vec<u8>],
 ) {
-    let lines: Vec<&str> = new_text.split('\n').collect();
     let line_leading = size * 1.2;
 
     ops.push(Operation::new("q", vec![]));
@@ -1481,23 +1877,51 @@ fn append_replacement_text_ops(
     ));
     ops.push(Operation::new(
         "Tf",
-        vec![Object::Name(font_key.as_bytes().to_vec()), size.into()],
+        vec![Object::Name(font_key.to_vec()), size.into()],
     ));
     ops.push(Operation::new("TL", vec![line_leading.into()]));
     ops.push(Operation::new("Td", vec![px.into(), py.into()]));
 
-    for (line_idx, line) in lines.iter().enumerate() {
+    for (line_idx, encoded) in encoded_lines.iter().enumerate() {
         if line_idx > 0 {
             ops.push(Operation::new("T*", vec![]));
         }
-        let encoded = encode_winansi_bytes(line.trim_end_matches('\r'));
         ops.push(Operation::new(
             "Tj",
-            vec![Object::String(encoded, lopdf::StringFormat::Literal)],
+            vec![Object::String(
+                encoded.clone(),
+                lopdf::StringFormat::Literal,
+            )],
         ));
     }
     ops.push(Operation::new("ET", vec![]));
     ops.push(Operation::new("Q", vec![]));
+}
+
+fn append_text_with_font_fallback(
+    doc: &mut Document,
+    page_id: ObjectId,
+    ops: &mut Vec<Operation>,
+    original_font_key: &[u8],
+    font_family: &str,
+    bold: bool,
+    italic: bool,
+    size: f32,
+    px: f32,
+    py: f32,
+    color: RgbColor,
+    text: &str,
+) -> Result<()> {
+    if let Some(encoded) = encode_pdf_font_lines(doc, page_id, original_font_key, text) {
+        append_replacement_text_ops(ops, original_font_key, size, px, py, color, &encoded);
+    } else if let Some(encoded) = encode_winansi_lines(text) {
+        let font_key = ensure_edit_standard_font(doc, page_id, font_family, bold, italic)?;
+        append_replacement_text_ops(ops, font_key.as_bytes(), size, px, py, color, &encoded);
+    } else {
+        let fallback = system_font_fallback(doc, page_id, text, size)?;
+        append_system_font_text_ops(ops, &fallback, size, px, py, color);
+    }
+    Ok(())
 }
 
 /// Edit or delete an EXISTING (merged) text line directly inside the PDF page content stream.
@@ -1505,7 +1929,8 @@ fn append_replacement_text_ops(
 ///   no leftover kerning fragments remain behind!
 /// - If `new_text` is empty, the entire line is cleanly removed from the PDF.
 /// - Otherwise, the line is rewritten in-place at the exact original (or moved) coordinates
-///   using a Standard-14 font matching the original font family (Times / Helvetica / Courier).
+///   using the original PDF font when it can encode the replacement, or a Standard-14 font for
+///   WinAnsi-compatible replacements, with an embedded system-font fallback for other text.
 #[allow(clippy::too_many_arguments)]
 pub fn edit_text_block_in_place(
     input: &Path,
@@ -1545,13 +1970,6 @@ pub fn edit_text_block_in_place(
     blank_text_operations(&mut content.operations, &target_block.op_indices)?;
 
     if !new_text.trim().is_empty() {
-        let font_key = ensure_edit_standard_font(
-            &mut doc,
-            page_id,
-            &target_block.font_family,
-            bold,
-            target_block.is_italic,
-        )?;
         let size = new_font_size
             .unwrap_or(target_block.eff_size)
             .clamp(4.0, 144.0);
@@ -1565,15 +1983,20 @@ pub fn edit_text_block_in_place(
         };
         let color = new_color.map(RgbColor::clamp).unwrap_or(target_block.color);
 
-        append_replacement_text_ops(
+        append_text_with_font_fallback(
+            &mut doc,
+            page_id,
             &mut content.operations,
-            &font_key,
+            &target_block.font_key,
+            &target_block.font_family,
+            bold,
+            target_block.is_italic,
             size,
             px,
             py,
             color,
             new_text,
-        );
+        )?;
     }
 
     doc.change_page_content(page_id, content.encode()?)?;
@@ -1614,14 +2037,29 @@ pub fn find_and_replace_text(
             continue;
         };
 
-        let before_occ: usize = inspect_page_internal(&doc, page_id, p)
+        let initial_lines = inspect_page_internal(&doc, page_id, p).ok();
+        let before_occ: usize = initial_lines
+            .as_ref()
             .map(|(_, lines)| lines.iter().map(|lb| lb.text.matches(find).count()).sum())
             .unwrap_or(0);
+        let requires_font_fallback = initial_lines
+            .as_ref()
+            .map(|(_, lines)| {
+                lines.iter().filter(|lb| lb.text.contains(find)).any(|lb| {
+                    let updated = lb.text.replace(find, replace);
+                    encode_pdf_font_lines(&doc, page_id, &lb.font_key, &updated).is_none()
+                        && encode_winansi_lines(&updated).is_none()
+                })
+            })
+            .unwrap_or(false);
 
-        // First try strict native replacement (None fallback -> never writes corrupted '?' glyphs).
-        let native_hits = doc
-            .replace_partial_text(p, find, replace, None)
-            .unwrap_or(0);
+        // Avoid the native path when the replacement cannot be encoded by the original font.
+        let native_hits = if requires_font_fallback {
+            0
+        } else {
+            doc.replace_partial_text(p, find, replace, None)
+                .unwrap_or(0)
+        };
         if native_hits > 0 {
             replaced += native_hits;
             if native_hits >= before_occ || replace.contains(find) {
@@ -1654,22 +2092,20 @@ pub fn find_and_replace_text(
                 continue;
             }
             if !updated.trim().is_empty() {
-                let font_key = ensure_edit_standard_font(
+                append_text_with_font_fallback(
                     &mut doc,
                     page_id,
+                    &mut content.operations,
+                    &lb.font_key,
                     &lb.font_family,
                     lb.is_bold,
                     lb.is_italic,
-                )?;
-                append_replacement_text_ops(
-                    &mut content.operations,
-                    &font_key,
                     lb.eff_size.clamp(4.0, 144.0),
                     lb.x0,
                     lb.y_baseline,
                     lb.color,
                     &updated,
-                );
+                )?;
             }
             page_hits += occ;
         }
