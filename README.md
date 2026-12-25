@@ -28,16 +28,11 @@
   <a href="#architecture">Architecture</a>
 </p>
 
-```powershell
-# Windows (Winget, PR submitted to microsoft/winget-pkgs)
-winget install TargetZero1.Paperbat
-
-# Windows (Scoop, live right now)
-scoop bucket add paperbat https://github.com/TargetZero1/paperbat
-scoop install paperbat/paperbat
-```
-
-<p align="center">Direct downloads: <a href="https://github.com/TargetZero1/paperbat/releases/latest"><b>Latest GitHub Release</b></a> (Windows `.exe` / `.msi` / Portable, Linux `.AppImage` / `.deb`, CLI + MCP)</p>
+<p align="center">
+  <b>Windows (Scoop, live):</b> <code>scoop bucket add paperbat https://github.com/TargetZero1/paperbat &amp;&amp; scoop install paperbat/paperbat</code><br>
+  <b>Windows (Winget, PR open):</b> <code>winget install TargetZero1.Paperbat</code><br>
+  Direct downloads: <a href="https://github.com/TargetZero1/paperbat/releases/latest"><b>Latest GitHub Release</b></a> (Windows `.exe` / `.msi` / Portable, Linux `.AppImage` / `.deb`, CLI + MCP)
+</p>
 
 <br>
 
