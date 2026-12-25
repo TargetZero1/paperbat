@@ -157,8 +157,23 @@ pub fn extract_text(path: &Path, pages: Option<&[u32]>) -> Result<String> {
         }
         _ => (1..=total).collect(),
     };
-    let text = doc.extract_text(&selected)?;
-    Ok(text)
+    let page_map = doc.get_pages();
+    let mut pages_text = Vec::new();
+    for p in &selected {
+        let positioned = page_map
+            .get(p)
+            .map(|id| crate::layout::extract_page_text(&doc, *id))
+            .unwrap_or_default();
+        if positioned.trim().is_empty() {
+            // Fall back to stream-order extraction (e.g. text inside form
+            // XObjects) with RTL repair applied per line.
+            let raw = doc.extract_text(&[*p]).unwrap_or_default();
+            pages_text.push(crate::rtl::fix_rtl_text(&raw));
+        } else {
+            pages_text.push(positioned);
+        }
+    }
+    Ok(pages_text.join("\n"))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,8 +192,18 @@ pub fn search_text(path: &Path, query: &str) -> Result<Vec<SearchHit>> {
     let total = doc.get_pages().len() as u32;
     let mut hits = Vec::new();
     for p in 1..=total {
-        let Ok(page_text) = doc.extract_text(&[p]) else {
-            continue;
+        let positioned = doc
+            .get_pages()
+            .get(&p)
+            .map(|id| crate::layout::extract_page_text(&doc, *id))
+            .unwrap_or_default();
+        let page_text = if positioned.trim().is_empty() {
+            match doc.extract_text(&[p]) {
+                Ok(raw) => crate::rtl::fix_rtl_text(&raw),
+                Err(_) => continue,
+            }
+        } else {
+            positioned
         };
         let (lower, byte_map) = lowercase_with_byte_map(&page_text);
         let count = lower.matches(&q).count();

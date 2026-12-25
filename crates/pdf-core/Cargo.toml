@@ -17,3 +17,5 @@ flate2.workspace = true
 getrandom = "0.4"
 sha2 = "0.11"
 zip = { version = "9", default-features = false, features = ["deflate"] }
+unicode-bidi.workspace = true
+unicode-normalization.workspace = true

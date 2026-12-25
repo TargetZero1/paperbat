@@ -8,12 +8,14 @@ pub mod export_docs;
 pub mod fonts;
 pub mod forms_bookmarks;
 pub mod inspect;
+pub mod layout;
 pub mod organize;
 mod page;
 pub mod pro_tools;
 pub mod protect;
 pub mod redact;
 pub mod render;
+pub mod rtl;
 pub mod sign;
 
 use thiserror::Error;
