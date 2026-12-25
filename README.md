@@ -28,6 +28,17 @@
   <a href="#architecture">Architecture</a>
 </p>
 
+```powershell
+# Windows (Winget, PR submitted to microsoft/winget-pkgs)
+winget install TargetZero1.Paperbat
+
+# Windows (Scoop, live right now)
+scoop bucket add paperbat https://github.com/TargetZero1/paperbat
+scoop install paperbat/paperbat
+```
+
+<p align="center">Direct downloads: <a href="https://github.com/TargetZero1/paperbat/releases/latest"><b>Latest GitHub Release</b></a> (Windows `.exe` / `.msi` / Portable, Linux `.AppImage` / `.deb`, CLI + MCP)</p>
+
 <br>
 
 <p align="center">
@@ -124,6 +135,16 @@ Measured end-to-end (full CLI process launch + PDF parse + output write, median 
 ---
 
 ## Install
+
+### Package Managers
+
+- **Winget (Windows):** `winget install TargetZero1.Paperbat` (manifest submitted to `microsoft/winget-pkgs`; local copy in [`packaging/winget/`](packaging/winget/))
+- **Scoop (Windows, live bucket):**
+  ```powershell
+  scoop bucket add paperbat https://github.com/TargetZero1/paperbat
+  scoop install paperbat/paperbat
+  ```
+- **Chocolatey / AUR / Flatpak / AppImageHub:** ready-to-submit manifests live under [`packaging/`](packaging/) (`chocolatey/`, `aur/`, `flatpak/`), and AppImage `X-AppImage-*` + `.zsync` delta update packaging is built into [`scripts/package-appimage.sh`](scripts/package-appimage.sh).
 
 ### Desktop App &amp; CLI (Windows x64)
 

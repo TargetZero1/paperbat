@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>paperbat</id>
+    <version>1.1.4</version>
+    <title>Paperbat</title>
+    <authors>TargetZero1</authors>
+    <owners>TargetZero1</owners>
+    <projectUrl>https://github.com/TargetZero1/paperbat</projectUrl>
+    <projectSourceUrl>https://github.com/TargetZero1/paperbat</projectSourceUrl>
+    <bugTrackerUrl>https://github.com/TargetZero1/paperbat/issues</bugTrackerUrl>
+    <docsUrl>https://github.com/TargetZero1/paperbat#readme</docsUrl>
+    <iconUrl>https://raw.githubusercontent.com/TargetZero1/paperbat/main/apps/desktop/src-tauri/icons/icon.png</iconUrl>
+    <licenseUrl>https://github.com/TargetZero1/paperbat/blob/main/LICENSE</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <releaseNotes>https://github.com/TargetZero1/paperbat/releases/tag/v1.1.4</releaseNotes>
+    <tags>paperbat pdf pdf-editor offline rust ocr redaction mcp</tags>
+    <summary>Free, 100% offline Adobe Acrobat alternative built in pure Rust.</summary>
+    <description>Paperbat is a lightweight, 100% offline PDF editor, CLI, and 22-tool stdio MCP server written in pure Rust (#![forbid(unsafe_code)]). Edit text and images in place, merge, split, compress, sign, redact content streams permanently, fill forms, encrypt with AES-256, print natively, scan via Windows WIA, compare revisions visually, and export to Word (.docx), Markdown, HTML, or images.</description>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

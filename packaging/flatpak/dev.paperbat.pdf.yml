@@ -1,0 +1,34 @@
+id: dev.paperbat.pdf
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.freedesktop.Sdk
+command: paperbat-desktop
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri
+  - --filesystem=home
+  - --talk-name=org.freedesktop.Notifications
+modules:
+  - name: paperbat
+    buildsystem: simple
+    build-commands:
+      - bsdtar -O -xf Paperbat_amd64.deb 'data.tar.*' | bsdtar -C /app --strip-components=2 -xJf - usr/
+      - install -Dm755 paperbat /app/bin/paperbat
+      - install -Dm644 dev.paperbat.pdf.metainfo.xml /app/share/metainfo/dev.paperbat.pdf.metainfo.xml
+    sources:
+      - type: file
+        dest-filename: Paperbat_amd64.deb
+        url: https://github.com/TargetZero1/paperbat/releases/download/v1.1.4/Paperbat_1.1.4_amd64.deb
+        sha256: 5245e0eca823ccf2e208c4e80921c4e69af74799665c78949048d08e262190f7
+        only-arches:
+          - x86_64
+      - type: archive
+        url: https://github.com/TargetZero1/paperbat/releases/download/v1.1.4/paperbat-cli-x86_64-unknown-linux-gnu.tar.gz
+        sha256: 85e8748daee067021104e009c636b208a57cce1bff2ced9ba33355f89321ed0c
+        strip-components: 0
+        only-arches:
+          - x86_64
+      - type: file
+        path: dev.paperbat.pdf.metainfo.xml

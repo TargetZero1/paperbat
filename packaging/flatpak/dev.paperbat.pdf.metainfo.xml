@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.paperbat.pdf</id>
+  <name>Paperbat</name>
+  <summary>Free, 100% offline Adobe Acrobat alternative built in pure Rust</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>Paperbat is a lightweight, 100% offline PDF editor, CLI, and 22-tool stdio MCP server written in pure Rust (#![forbid(unsafe_code)]).</p>
+    <p>Edit existing text and images in place, organize and merge pages, compress, sign, redact content streams permanently, fill AcroForms, encrypt with AES-256, print natively, scan via SANE, compare revisions visually, and export to Word (.docx), Markdown, HTML, or images.</p>
+  </description>
+  <launchable type="desktop-id">Paperbat.desktop</launchable>
+  <url type="homepage">https://github.com/TargetZero1/paperbat</url>
+  <url type="bugtracker">https://github.com/TargetZero1/paperbat/issues</url>
+  <url type="vcs-browser">https://github.com/TargetZero1/paperbat</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Paperbat Home Dashboard</caption>
+      <image>https://raw.githubusercontent.com/TargetZero1/paperbat/main/docs/images/paperbat-home.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Paperbat Document Studio</caption>
+      <image>https://raw.githubusercontent.com/TargetZero1/paperbat/main/docs/images/paperbat-studio.png</image>
+    </screenshot>
+  </screenshots>
+  <categories>
+    <category>Office</category>
+    <category>Utility</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="1.1.4" date="2026-12-25">
+      <url>https://github.com/TargetZero1/paperbat/releases/tag/v1.1.4</url>
+    </release>
+  </releases>
+</component>

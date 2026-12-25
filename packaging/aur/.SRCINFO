@@ -1,0 +1,23 @@
+pkgbase = paperbat-bin
+	pkgdesc = Free, 100% offline Adobe Acrobat alternative built in pure Rust (Desktop Studio, CLI and MCP server)
+	pkgver = 1.1.4
+	pkgrel = 1
+	url = https://github.com/TargetZero1/paperbat
+	arch = x86_64
+	license = MIT
+	depends = webkit2gtk-4.1
+	depends = gtk3
+	depends = libayatana-appindicator
+	depends = hicolor-icon-theme
+	provides = paperbat
+	conflicts = paperbat
+	noextract = Paperbat_1.1.4_amd64.deb
+	options = !strip
+	source = Paperbat_1.1.4_amd64.deb::https://github.com/TargetZero1/paperbat/releases/download/v1.1.4/Paperbat_1.1.4_amd64.deb
+	source = paperbat-cli-1.1.4-x86_64-unknown-linux-gnu.tar.gz::https://github.com/TargetZero1/paperbat/releases/download/v1.1.4/paperbat-cli-x86_64-unknown-linux-gnu.tar.gz
+	source = LICENSE-1.1.4::https://raw.githubusercontent.com/TargetZero1/paperbat/v1.1.4/LICENSE
+	sha256sums = 5245e0eca823ccf2e208c4e80921c4e69af74799665c78949048d08e262190f7
+	sha256sums = 85e8748daee067021104e009c636b208a57cce1bff2ced9ba33355f89321ed0c
+	sha256sums = SKIP
+
+pkgname = paperbat-bin

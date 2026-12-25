@@ -2,6 +2,22 @@
 
 All notable changes to Paperbat are documented in this file.
 
+## 1.1.5 (Unreleased)
+
+### Offline OCR, certificate signing, image signatures, RTL extraction, comments panel, and packaging
+- **Triple-backend 100% offline OCR (`crates/pdf-core/src/ocr.rs`, `apps/cli`, Desktop UI, MCP `pdf_ocr`)**: Added an optional pure-Rust `ocrs`/`rten` backend enabled only in `paperbat-cli` (`--models`, `--force`, `--engine ocrs`, keeping the desktop installer compact) from `@cbhat5` (#30), alongside Tesseract CLI and native Windows OCR with an invisible `3 Tr` searchable PDF text layer and encrypted PDF rejection.
+- **PKCS#12 certificate signing and appearance modes (`crates/pdf-core/src/cert_sign.rs`, `cert_sign_modal.rs`, `document_studio.rs`)**: Added `.p12`/`.pfx` signing (RSA, P-256, P-384), self-signed digital ID creation, RSA/ECDSA verification, incremental updates, document locking, and Full / Signature-only / Invisible appearance choices (contributed by `@nhimc0n`, #26).
+- **Image signatures and clipboard paste (`crates/pdf-core/src/signature_image.rs`, `signature_image_tab.rs`, `clipboard.rs`)**: Added photo/scan signature extraction (background removal, crop, sensitivity, ink color, optional local save, and CLI `paperbat cut-signature`) plus `Ctrl+V` / `Cmd+V` clipboard image placement at the visible page center (contributed by `@nhimc0n`, #25, for `@bentigovai`, #23).
+- **RTL text-order repair and positional extraction (`crates/pdf-core/src/rtl.rs`, `layout.rs`, `export_docs.rs`, `inspect.rs`)**: Fixed visual-order Arabic/Hebrew extraction and search, added XY-cut column and table row extraction, and added RTL markup in DOCX/HTML exports (contributed by `@ahmdze`, #21; also covers `@Gussaay`, #28).
+- **2D hand pan and document comments review panel (#20)**: Fixed diagonal hand panning when zoomed and collapsed the left All Tools menu to 10% while expanding a document-wide comments and drawings panel to 90%, with saved font size, box size, blink toggle, Mark Done / Copy / Delete actions, and bidirectional page focus (requested by `@deser7gmail`).
+- **Recent files cleanup (#29)**: Added per-file remove buttons in both list and grid views plus a Clear recent button that keeps starred files when unstarred ones exist (requested by `@ameer1raheem33-hub`).
+- **macOS and Android support (`macos.rs`, `scripts/build-macos.sh`, `android_file_import.rs`, `PaperbatFileImportPlugin.kt`)**: Fixed the macOS compile error, added native menu bar, Dock reopen, `icon.icns`, updater `.dmg` arch selection, and Apple Silicon build script (`@nhimc0n`, #24 for #15). Added Android target gating and SAF `content://` document import (`@h94687820`, for `@sgs2ofameer`, #27).
+- **Linux AppImage updates and package managers (#22)**: Added `X-AppImage-*` desktop metadata and `.AppImage.zsync` generation in `scripts/package-appimage.sh` and `release.yml` (`@xmha97`), plus Winget, Scoop bucket (`bucket/paperbat.json`), Chocolatey, AUR, and Flatpak manifests under `packaging/`.
+- **Community standards**: Added `CODE_OF_CONDUCT.md`, `.github/ISSUE_TEMPLATE/` forms, and `.github/PULL_REQUEST_TEMPLATE.md`.
+
+### Contributors and community thanks
+Special thanks to `@ahmdze`, `@nhimc0n`, `@cbhat5`, `@Gussaay`, `@h94687820`, `@xmha97`, `@deser7gmail`, `@ameer1raheem33-hub`, `@bentigovai`, and `@sgs2ofameer`.
+
 ## 1.1.4
 
 ### Redaction fix, file open, text editor, signing, updates, and localization
