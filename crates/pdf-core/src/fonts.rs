@@ -112,7 +112,9 @@ fn decode_name_bytes(platform_id: u16, encoding_id: u16, bytes: &[u8]) -> Option
             return None;
         }
         let units: Vec<u16> = bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         let s = String::from_utf16_lossy(&units).trim().to_string();
@@ -1504,6 +1506,71 @@ fn encode_utf16be_hex(s: &str) -> String {
     hex
 }
 
+/// Zero the outlines of every glyph not in `used` (or referenced by a composite in it), which
+/// makes the embedded file compress to a fraction of its size. Offsets stay as they are; on any
+/// surprise in the font tables the data is returned unchanged.
+fn blank_unused_glyphs(raw: &[u8], used: &[u16]) -> Vec<u8> {
+    let blank = || -> Option<Vec<u8>> {
+        let tables = parse_tables(raw)?;
+        let (glyf, loca, head) = (
+            tables.get(b"glyf")?,
+            tables.get(b"loca")?,
+            tables.get(b"head")?,
+        );
+        let long = read_u16_be(raw, head.offset + 50)? != 0;
+        let count = loca.length / if long { 4 } else { 2 };
+        let glyph_range = |gid: usize| -> Option<(usize, usize)> {
+            let at = |i: usize| {
+                if long {
+                    read_u32_be(raw, loca.offset + i * 4).map(|v| v as usize)
+                } else {
+                    read_u16_be(raw, loca.offset + i * 2).map(|v| v as usize * 2)
+                }
+            };
+            let (start, end) = (at(gid)?, at(gid + 1)?);
+            (start <= end && end <= glyf.length).then_some((glyf.offset + start, glyf.offset + end))
+        };
+
+        let mut keep = std::collections::BTreeSet::new();
+        let mut queue: Vec<u16> = used.to_vec();
+        queue.push(0);
+        while let Some(gid) = queue.pop() {
+            if gid as usize + 1 >= count || !keep.insert(gid) {
+                continue;
+            }
+            let (start, end) = glyph_range(gid as usize)?;
+            if start == end || read_i16_be(raw, start)? >= 0 {
+                continue;
+            }
+            // Composite glyph: follow its component records.
+            let mut at = start + 10;
+            loop {
+                let flags = read_u16_be(raw, at)?;
+                queue.push(read_u16_be(raw, at + 2)?);
+                at += 4 + if flags & 0x0001 != 0 { 4 } else { 2 };
+                at += match flags {
+                    f if f & 0x0008 != 0 => 2,
+                    f if f & 0x0040 != 0 => 4,
+                    f if f & 0x0080 != 0 => 8,
+                    _ => 0,
+                };
+                if flags & 0x0020 == 0 || at >= end {
+                    break;
+                }
+            }
+        }
+
+        let mut out = raw.to_vec();
+        out.get_mut(glyf.offset..glyf.offset + glyf.length)?.fill(0);
+        for gid in keep {
+            let (start, end) = glyph_range(gid as usize)?;
+            out[start..end].copy_from_slice(raw.get(start..end)?);
+        }
+        Some(out)
+    };
+    blank().unwrap_or_else(|| raw.to_vec())
+}
+
 /// Embed an installed OS TrueType font as a Type0 `Identity-H` font with an explicit `/CIDToGIDMap`,
 /// `/W` widths table, and logical `/ToUnicode` CMap so Arabic/Unicode edits display connected
 /// glyphs visually while extracting back in exact logical order.
@@ -1744,7 +1811,7 @@ pub(crate) fn embed_unicode_fallback_text(
     };
 
     let mut font_enc = ZlibEncoder::new(Vec::new(), Compression::default());
-    font_enc.write_all(&raw)?;
+    font_enc.write_all(&blank_unused_glyphs(&raw, &cid_to_gid))?;
     let font_file_id = doc.add_object(Stream::new(
         dictionary! {
             "Length1" => raw.len() as i64,

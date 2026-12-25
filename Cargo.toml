@@ -8,7 +8,7 @@ members = [
 exclude = ["apps/desktop/src-ui"]
 
 [workspace.package]
-version = "1.1.4"
+version = "1.1.5"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/TargetZero1/paperbat"
@@ -28,6 +28,8 @@ base64 = "0.23"
 clap = { version = "4.6", features = ["derive"] }
 rayon = "1.10"
 flate2 = "1"
+unicode-bidi = "0.3"
+unicode-normalization = "0.1"
 
 [profile.release]
 opt-level = "s"

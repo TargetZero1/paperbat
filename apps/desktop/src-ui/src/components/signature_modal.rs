@@ -1,5 +1,7 @@
+use crate::components::signature_image_tab::{SignatureImage, SignatureImageTab};
 use crate::i18n::use_i18n;
 use crate::icons::*;
+use crate::tauri_api::{storage_get, storage_set};
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
@@ -7,6 +9,7 @@ use wasm_bindgen::JsCast;
 enum SigMode {
     Draw,
     Type,
+    Image,
 }
 
 #[derive(Clone, Copy)]
@@ -96,6 +99,22 @@ const TYPE_STYLES: &[TypeStyleDef] = &[
 const CANVAS_W: u32 = 960;
 const CANVAS_H: u32 = 360;
 
+const SAVED_KEY: &str = "paperbat.signatures";
+/// Browser storage holds a few megabytes, enough for this many signatures.
+const MAX_SAVED: usize = 5;
+
+fn load_saved() -> Vec<SignatureImage> {
+    storage_get(SAVED_KEY)
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn store_saved(list: &[SignatureImage]) {
+    if let Ok(raw) = serde_json::to_string(list) {
+        storage_set(SAVED_KEY, &raw);
+    }
+}
+
 fn get_2d_ctx(canvas: &web_sys::HtmlCanvasElement) -> Option<web_sys::CanvasRenderingContext2d> {
     canvas
         .get_context("2d")
@@ -175,7 +194,12 @@ fn export_trimmed_canvas_png(canvas: &web_sys::HtmlCanvasElement) -> Option<(Str
     if w == 0 || h == 0 {
         return None;
     }
-    let fallback = || canvas.to_data_url_with_type("image/png").ok().map(|u| (u, w, h));
+    let fallback = || {
+        canvas
+            .to_data_url_with_type("image/png")
+            .ok()
+            .map(|u| (u, w, h))
+    };
     let Some(ctx) = get_2d_ctx(canvas) else {
         return fallback();
     };
@@ -231,7 +255,8 @@ fn export_trimmed_canvas_png(canvas: &web_sys::HtmlCanvasElement) -> Option<(Str
     let ch = cy1.saturating_sub(cy0).max(1);
 
     let doc = web_sys::window()?.document()?;
-    let out_canvas: web_sys::HtmlCanvasElement = doc.create_element("canvas").ok()?.dyn_into().ok()?;
+    let out_canvas: web_sys::HtmlCanvasElement =
+        doc.create_element("canvas").ok()?.dyn_into().ok()?;
     out_canvas.set_width(cw);
     out_canvas.set_height(ch);
     let out_ctx = get_2d_ctx(&out_canvas)?;
@@ -261,8 +286,26 @@ fn export_trimmed_canvas_png(canvas: &web_sys::HtmlCanvasElement) -> Option<(Str
 pub fn SignatureModal(
     on_apply: Callback<(String, u32, u32)>,
     on_close: Callback<()>,
+    /// Label of the confirm button when the signature is not placed on a page right away.
+    #[prop(into)]
+    confirm_label: Signal<String>,
 ) -> impl IntoView {
     let i18n = use_i18n();
+    let saved = RwSignal::new(load_saved());
+    let remember = RwSignal::new(false);
+    let image_result = RwSignal::new(None::<SignatureImage>);
+    let finish = move |signature: SignatureImage| {
+        if remember.get_untracked() {
+            saved.update(|list| {
+                list.retain(|s| *s != signature);
+                list.insert(0, signature.clone());
+                list.truncate(MAX_SAVED);
+            });
+            store_saved(&saved.get_untracked());
+        }
+        on_apply.run(signature);
+        on_close.run(());
+    };
     let draw_canvas_ref = NodeRef::<leptos::html::Canvas>::new();
     let type_canvas_ref = NodeRef::<leptos::html::Canvas>::new();
 
@@ -306,6 +349,7 @@ pub fn SignatureModal(
     let can_confirm = Signal::derive(move || match mode.get() {
         SigMode::Draw => stroke_count.get() > 0,
         SigMode::Type => !typed_name.get().trim().is_empty(),
+        SigMode::Image => image_result.with(Option::is_some),
     });
 
     let on_pointer_down = move |ev: web_sys::PointerEvent| {
@@ -372,6 +416,7 @@ pub fn SignatureModal(
         SigMode::Type => {
             set_typed_name.set(String::new());
         }
+        SigMode::Image => {}
     };
 
     let render_typed_data_url = move || -> Option<(String, u32, u32)> {
@@ -416,14 +461,17 @@ pub fn SignatureModal(
                     return;
                 };
                 if let Some(trimmed) = export_trimmed_canvas_png(&canvas) {
-                    on_apply.run(trimmed);
-                    on_close.run(());
+                    finish(trimmed);
                 }
             }
             SigMode::Type => {
                 if let Some(trimmed) = render_typed_data_url() {
-                    on_apply.run(trimmed);
-                    on_close.run(());
+                    finish(trimmed);
+                }
+            }
+            SigMode::Image => {
+                if let Some(image) = image_result.get_untracked() {
+                    finish(image);
                 }
             }
         }
@@ -451,8 +499,46 @@ pub fn SignatureModal(
                 </div>
 
                 <p style="color:var(--text-muted);font-size:12px;line-height:1.45">
-                    {move || i18n.t("sig.subtitle", "Draw with a mouse or stylus, or type your name. Transparent background preserved.")}
+                    {move || i18n.t("sig.subtitle", "Draw it, type your name, or use a photo of your signature. The background stays transparent.")}
                 </p>
+
+                <Show when=move || !saved.with(Vec::is_empty)>
+                    <div class="sig-saved" role="list" aria-label=move || i18n.t("sig.saved", "Saved signatures")>
+                        {move || saved.get().into_iter().enumerate().map(|(idx, signature)| {
+                            let src = signature.0.clone();
+                            view! {
+                                <div class="sig-saved-item" role="listitem">
+                                    <button
+                                        type="button"
+                                        class="sig-saved-use"
+                                        title=i18n.t("sig.use_saved", "Use this signature")
+                                        aria-label=i18n.t("sig.use_saved", "Use this signature")
+                                        on:click=move |_| {
+                                            on_apply.run(signature.clone());
+                                            on_close.run(());
+                                        }
+                                    >
+                                        <img src=src alt="" />
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="sig-saved-remove"
+                                        title=i18n.t("sig.delete_saved", "Delete saved signature")
+                                        aria-label=i18n.t("sig.delete_saved", "Delete saved signature")
+                                        on:click=move |_| {
+                                            saved.update(|list| {
+                                                list.remove(idx);
+                                            });
+                                            store_saved(&saved.get_untracked());
+                                        }
+                                    >
+                                        {svg_icon(IC_X, 11, "currentColor")}
+                                    </button>
+                                </div>
+                            }
+                        }).collect_view()}
+                    </div>
+                </Show>
 
                 <div class="sig-controls-row">
                     <div class="sig-tabs" role="tablist" aria-label=move || i18n.t("sig.input_mode", "Signature input mode")>
@@ -476,9 +562,22 @@ pub fn SignatureModal(
                             {svg_icon(IC_TYPE, 13, "currentColor")}
                             <span>{move || i18n.t("sig.type", "Type")}</span>
                         </button>
+                        <button
+                            type="button"
+                            role="tab"
+                            aria-selected=move || if mode.get() == SigMode::Image { "true" } else { "false" }
+                            class=move || if mode.get() == SigMode::Image { "sig-tab active" } else { "sig-tab" }
+                            on:click=move |_| {
+                                image_result.set(None);
+                                set_mode.set(SigMode::Image);
+                            }
+                        >
+                            {svg_icon(IC_IMAGE, 13, "currentColor")}
+                            <span>{move || i18n.t("sig.image", "Image")}</span>
+                        </button>
                     </div>
 
-                    <div class="sig-swatch-group">
+                    <div class="sig-swatch-group" hidden=move || mode.get() == SigMode::Image>
                         <span style="font-size:12px;color:var(--text-muted)">{move || i18n.t("sig.ink", "Ink:")}</span>
                         {INK_COLORS
                             .iter()
@@ -662,9 +761,24 @@ pub fn SignatureModal(
                         />
                     }
                     .into_any(),
+                    SigMode::Image => view! {
+                        <SignatureImageTab
+                            result=image_result
+                            inks=INK_COLORS.iter().map(|c| (c.key, c.name, c.hex)).collect()
+                        />
+                    }
+                    .into_any(),
                 }}
 
                 <div class="modal-actions">
+                    <label class="sig-check" style="margin-inline-end:auto">
+                        <input
+                            type="checkbox"
+                            prop:checked=move || remember.get()
+                            on:change=move |ev| remember.set(event_target_checked(&ev))
+                        />
+                        <span>{move || i18n.t("sig.remember", "Save on this computer")}</span>
+                    </label>
                     <Show when=move || mode.get() == SigMode::Type>
                         <button
                             type="button"
@@ -688,7 +802,7 @@ pub fn SignatureModal(
                         disabled=move || !can_confirm.get()
                         on:click=move |_| confirm_action()
                     >
-                        {move || i18n.t("sig.place", "Place on Page")}
+                        {move || confirm_label.get()}
                     </button>
                 </div>
             </div>

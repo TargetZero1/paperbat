@@ -1,12 +1,13 @@
+use crate::components::cert_sign_modal::{CertSignChoice, CertSignModal};
 use crate::components::organize_grid_view::OrganizeGridView;
 use crate::components::signature_modal::SignatureModal;
 use crate::i18n::use_i18n;
 use crate::icons::*;
 use crate::tauri_api::{
-    self, BookmarkItem, CompareReport, CropMargins, EditableImageBlock, EditableTextBlock,
-    FormFieldInfo, HeaderFooterConfig, NormPoint, NormalizedRect, PageEditableContent,
-    PageTransform, PdfSummary, PreflightReport, RenderedPage, RgbColor, SearchHit, SignatureInfo,
-    SystemFontFamily, format_bytes, hex_to_rgb, rgb_to_hex,
+    self, BookmarkItem, CompareReport, CropMargins, DocumentAnnotation, EditableImageBlock,
+    EditableTextBlock, FormFieldInfo, HeaderFooterConfig, NormPoint, NormalizedRect,
+    PageEditableContent, PageTransform, PdfSummary, PreflightReport, RenderedPage, RgbColor,
+    SearchHit, SignatureInfo, SystemFontFamily, format_bytes, hex_to_rgb, rgb_to_hex,
 };
 use crate::types::{OpenTab, OrganizeGridItem, StatusKind};
 use leptos::prelude::*;
@@ -27,12 +28,14 @@ enum StudioToolId {
     Highlight,
     Draw,
     Sign,
+    CertSign,
     Forms,
     Compress,
     Crop,
     InsertBlank,
     InsertFromFile,
     ScanPage,
+    Ocr,
     Bates,
     Watermark,
     Stamp,
@@ -63,12 +66,14 @@ impl StudioToolId {
             "highlight" => Some(Self::Highlight),
             "draw" => Some(Self::Draw),
             "sign" => Some(Self::Sign),
+            "cert_sign" => Some(Self::CertSign),
             "forms" => Some(Self::Forms),
             "compress" => Some(Self::Compress),
             "crop" => Some(Self::Crop),
             "insert_blank" => Some(Self::InsertBlank),
             "insert_from_file" => Some(Self::InsertFromFile),
             "scan_page" => Some(Self::ScanPage),
+            "ocr" => Some(Self::Ocr),
             "bates" => Some(Self::Bates),
             "watermark" => Some(Self::Watermark),
             "stamp" => Some(Self::Stamp),
@@ -96,6 +101,7 @@ enum QuickMode {
     Text,
     InsertImage,
     Sign,
+    CertSign,
     Stamp,
     Redact,
 }
@@ -112,6 +118,7 @@ impl QuickMode {
             Self::Text => "text",
             Self::InsertImage => "insert_image",
             Self::Sign => "sign",
+            Self::CertSign => "cert_sign",
             Self::Stamp => "stamp",
             Self::Redact => "redact",
         }
@@ -239,10 +246,7 @@ fn toggle_bullet_lines(text: &str) -> String {
             if l.trim().is_empty() {
                 String::new()
             } else if all_bulleted {
-                l.trim_start()
-                    .strip_prefix("• ")
-                    .unwrap_or(l)
-                    .to_string()
+                l.trim_start().strip_prefix("• ").unwrap_or(l).to_string()
             } else {
                 format!("• {}", l.trim_start().trim_start_matches("• "))
             }
@@ -581,6 +585,19 @@ fn measure_text_width_at_100px(
     })
 }
 
+/// Suggested location for the signed copy: next to the original, never the original itself.
+fn signed_copy_path(original: &str) -> String {
+    let stem = original
+        .strip_suffix(".pdf")
+        .or_else(|| original.strip_suffix(".PDF"))
+        .unwrap_or(original);
+    if stem.ends_with("_signed") {
+        format!("{stem}_2.pdf")
+    } else {
+        format!("{stem}_signed.pdf")
+    }
+}
+
 fn copy_to_clipboard(text: &str) -> bool {
     let Some(win) = web_sys::window() else {
         return false;
@@ -602,6 +619,8 @@ fn copy_to_clipboard(text: &str) -> bool {
 pub fn DocumentStudio(
     tab: Signal<OpenTab>,
     on_apply_edit: Callback<(String, String)>,
+    /// A signed revision (working file) and where the user saved it, if they did.
+    on_signed: Callback<(String, Option<String>)>,
     on_undo: Callback<()>,
     on_redo: Callback<()>,
     on_save: Callback<()>,
@@ -679,6 +698,14 @@ pub fn DocumentStudio(
     let (sig_modal_open, set_sig_modal_open) = signal(false);
     let (pending_sig, set_pending_sig) = signal::<Option<String>>(None);
     let (pending_sig_aspect, set_pending_sig_aspect) = signal::<Option<f32>>(None);
+    // Certificate signing
+    let cert_modal_open = RwSignal::new(false);
+    let cert_error = RwSignal::new(None::<String>);
+    let cert_image = RwSignal::new(None::<String>);
+    // The signature dialog was opened from the certificate dialog.
+    let picking_cert_image = RwSignal::new(false);
+    // Existing empty signature field to fill; `None` signs in the box drawn on the page.
+    let cert_field = RwSignal::new(None::<String>);
     let (pending_insert_image, set_pending_insert_image) = signal::<Option<String>>(None);
     let (pending_insert_image_preview, set_pending_insert_image_preview) =
         signal::<Option<String>>(None);
@@ -786,8 +813,279 @@ pub fn DocumentStudio(
     let viewer_ref = NodeRef::<leptos::html::Div>::new();
     let drag_interaction = StoredValue::new(None::<DragInteraction>);
     let hand_pan_origin = StoredValue::new(None::<(i32, i32, i32, i32)>);
+    let (hand_panning, set_hand_panning) = signal(false);
     let last_wheel_flip_ms = StoredValue::new(0.0_f64);
     let programmatic_scroll_until = StoredValue::new(0.0_f64);
+
+    // Document-wide Comments & Drawings review panel (Issue #20)
+    let init_comment_font = tauri_api::storage_get("paperbat.comments.font_size")
+        .and_then(|s| s.parse::<u32>().ok())
+        .map(|v| v.clamp(10, 24))
+        .unwrap_or(12);
+    let init_comment_box = tauri_api::storage_get("paperbat.comments.box_size")
+        .and_then(|s| s.parse::<u32>().ok())
+        .map(|v| v.clamp(14, 48))
+        .unwrap_or(22);
+    let init_comment_blink = tauri_api::storage_get("paperbat.comments.blink")
+        .map(|s| s == "1" || s == "true")
+        .unwrap_or(false);
+    let (annotations, set_annotations) = signal::<Vec<DocumentAnnotation>>(Vec::new());
+    let (comments_panel_open, set_comments_panel_open) = signal(false);
+    let (focused_annot_id, set_focused_annot_id) = signal::<Option<String>>(None);
+    let (comment_drafts, set_comment_drafts) = signal::<HashMap<String, String>>(HashMap::new());
+    let (comment_font_size, set_comment_font_size) = signal::<u32>(init_comment_font);
+    let (comment_box_size, set_comment_box_size) = signal::<u32>(init_comment_box);
+    let (comment_blink, set_comment_blink) = signal::<bool>(init_comment_blink);
+
+    // Offline OCR state (Tesseract + native Windows OCR)
+    let (ocr_status_info, set_ocr_status_info) = signal::<Option<tauri_api::OcrStatus>>(None);
+    let (ocr_lang, set_ocr_lang) = signal("auto".to_string());
+    let (ocr_scope, set_ocr_scope) = signal("current".to_string());
+    let (ocr_range, set_ocr_range) = signal("1".to_string());
+    let (ocr_dpi, set_ocr_dpi) = signal::<u32>(220);
+
+    Effect::new(move |_| {
+        if active_tool.get() == Some(StudioToolId::Ocr) && ocr_status_info.with_untracked(Option::is_none) {
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Ok(st) = tauri_api::ocr_status().await {
+                    set_ocr_status_info.try_set(Some(st));
+                }
+            });
+        }
+    });
+
+    let handle_run_ocr = move |_| {
+        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let total = pages.with_untracked(Vec::len).max(1) as u32;
+        let cur = pages
+            .with_untracked(|list| {
+                list.get(active_index.get_untracked())
+                    .map(|p| p.source_page)
+            })
+            .unwrap_or(1)
+            .clamp(1, total);
+        let scope = ocr_scope.get_untracked();
+        let range = ocr_range.get_untracked();
+        let target_pages: Option<Vec<u32>> = match scope.as_str() {
+            "all" => None,
+            "range" => match parse_sig_pages("range", &range, cur, total) {
+                Ok(list) => Some(list),
+                Err(err) => {
+                    on_status.run((StatusKind::Err, err));
+                    return;
+                }
+            },
+            _ => Some(vec![cur]),
+        };
+        let lang = ocr_lang.get_untracked();
+        let dpi = ocr_dpi.get_untracked();
+        set_busy.set(true);
+        on_status.run((
+            StatusKind::Idle,
+            i18n.t("studio.ocr.running", "Running offline OCR..."),
+        ));
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::create_temp_output("ocr").await {
+                Ok(out) => match tauri_api::ocr_pdf(
+                    &path,
+                    Some(&out),
+                    target_pages.as_deref(),
+                    &lang,
+                    dpi,
+                    "auto",
+                )
+                .await
+                {
+                    Ok(res) => {
+                        let engine = res.engine_used.clone();
+                        let words = res.total_words;
+                        let pages_n = res.pages_processed;
+                        set_extracted_text.try_set(Some(res.text));
+                        set_right_tab.try_set(Some(RightDrawerTab::Text));
+                        on_apply_edit.run((
+                            out,
+                            format!("OCR ({engine}): {words} word(s) across {pages_n} page(s)"),
+                        ));
+                    }
+                    Err(err) => on_status.run((StatusKind::Err, err)),
+                },
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.try_set(false);
+        });
+    };
+
+    Effect::new(move |_| {
+        let path = tab.with(|t| t.meta.file_path.clone());
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::list_annotations(&path).await {
+                Ok(list) => {
+                    if tab.with_untracked(|t| t.meta.file_path == path) {
+                        let mut drafts = HashMap::with_capacity(list.len());
+                        for a in &list {
+                            if a.kind == "comment" {
+                                drafts.insert(a.id.clone(), a.contents.clone());
+                            }
+                        }
+                        set_comment_drafts.try_set(drafts);
+                        set_annotations.try_set(list);
+                    }
+                }
+                Err(_) => {
+                    if tab.with_untracked(|t| t.meta.file_path == path) {
+                        set_annotations.try_set(Vec::new());
+                    }
+                }
+            }
+        });
+    });
+
+    let focus_annotation = move |annot: DocumentAnnotation, from_page: bool| {
+        let id = annot.id.clone();
+        set_focused_annot_id.set(Some(id.clone()));
+        if from_page {
+            set_left_open.set(true);
+            set_comments_panel_open.set(true);
+            let card_id = format!("comment-card-{id}");
+            let input_id = format!("comment-input-{id}");
+            let is_comment = annot.kind == "comment";
+            wasm_bindgen_futures::spawn_local(async move {
+                // Allow Leptos to flush DOM when opening the panel before scrolling/focusing.
+                let promise = js_sys::Promise::resolve(&JsValue::UNDEFINED);
+                let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+                if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                    if let Some(card) = doc.get_element_by_id(&card_id) {
+                        card.scroll_into_view();
+                    }
+                    if is_comment
+                        && let Some(input) = doc
+                            .get_element_by_id(&input_id)
+                            .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok())
+                    {
+                        let _ = input.focus();
+                    }
+                }
+            });
+        } else {
+            let target_page = annot.page;
+            let found_idx = pages.with_untracked(|list| {
+                list.iter().position(|p| p.source_page == target_page)
+            });
+            if let Some(idx) = found_idx {
+                programmatic_scroll_until.set_value(js_sys::Date::now() + 450.0);
+                set_active_index.set(idx);
+            }
+            let marker_id = format!("pdf-annot-{id}");
+            let fallback_idx = found_idx;
+            wasm_bindgen_futures::spawn_local(async move {
+                let promise = js_sys::Promise::resolve(&JsValue::UNDEFINED);
+                let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+                if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                    if let Some(marker) = doc.get_element_by_id(&marker_id) {
+                        marker.scroll_into_view();
+                    } else if let Some(idx) = fallback_idx
+                        && let Some(stage) = active_stage_el(idx)
+                    {
+                        stage.scroll_into_view();
+                    }
+                }
+            });
+        }
+    };
+
+    let save_comment_text = move |annot: DocumentAnnotation, next_text: String| {
+        if next_text == annot.contents {
+            return;
+        }
+        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let page = annot.page;
+        let annot_index = annot.annot_index;
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::create_temp_output("annot_edit").await {
+                Ok(out) => match tauri_api::update_annotation(
+                    &path,
+                    page,
+                    annot_index,
+                    Some(&next_text),
+                    None,
+                    &out,
+                )
+                .await
+                {
+                    Ok(()) => on_apply_edit.run((
+                        out,
+                        i18n.t("studio.comments.updated", "Updated comment"),
+                    )),
+                    Err(err) => on_status.run((StatusKind::Err, err)),
+                },
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.try_set(false);
+        });
+    };
+
+    let toggle_comment_done = move |annot: DocumentAnnotation| {
+        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let page = annot.page;
+        let annot_index = annot.annot_index;
+        let next_done = !annot.done;
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::create_temp_output("annot_done").await {
+                Ok(out) => match tauri_api::update_annotation(
+                    &path,
+                    page,
+                    annot_index,
+                    None,
+                    Some(next_done),
+                    &out,
+                )
+                .await
+                {
+                    Ok(()) => on_apply_edit.run((
+                        out,
+                        if next_done {
+                            i18n.t("studio.comments.marked_done", "Marked comment done")
+                        } else {
+                            i18n.t("studio.comments.reopened", "Reopened comment")
+                        },
+                    )),
+                    Err(err) => on_status.run((StatusKind::Err, err)),
+                },
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.try_set(false);
+        });
+    };
+
+    let delete_annot_item = move |annot: DocumentAnnotation| {
+        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let page = annot.page;
+        let annot_index = annot.annot_index;
+        let id = annot.id.clone();
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::create_temp_output("annot_del").await {
+                Ok(out) => {
+                    match tauri_api::delete_annotation(&path, page, annot_index, &out).await {
+                        Ok(()) => {
+                            if focused_annot_id.get_untracked().as_deref() == Some(id.as_str()) {
+                                set_focused_annot_id.try_set(None);
+                            }
+                            on_apply_edit.run((
+                                out,
+                                i18n.t("studio.comments.deleted", "Deleted comment"),
+                            ));
+                        }
+                        Err(err) => on_status.run((StatusKind::Err, err)),
+                    }
+                }
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.try_set(false);
+        });
+    };
 
     let set_dock_mode = move |next: EditDock| {
         set_edit_dock.set(next);
@@ -975,13 +1273,45 @@ pub fn DocumentStudio(
         refresh_printers();
     };
 
+    let load_signatures = move || {
+        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::inspect_signatures(&path).await {
+                Ok(list) => {
+                    // Ignore the answer if the document changed meanwhile.
+                    if tab.try_with_untracked(|t| t.meta.file_path == path) == Some(true) {
+                        set_signatures_info.try_set(Some(list));
+                    }
+                }
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+        });
+    };
+
+    let start_cert_sign = move || {
+        cert_field.set(None);
+        cert_error.set(None);
+        set_overlay_rect.set(NormalizedRect {
+            x: 0.54,
+            y: 0.76,
+            width: 0.38,
+            height: 0.09,
+        });
+        load_signatures();
+    };
+
     // Helper: activate interactive quick mode
     let activate_mode = move |mode: QuickMode| {
         set_quick_mode.set(mode);
         set_selected_text_block.set(None);
         set_selected_image_block.set(None);
         match mode {
+            QuickMode::Comment => {
+                set_left_open.set(true);
+                set_comments_panel_open.set(true);
+            }
             QuickMode::Sign => set_sig_modal_open.set(true),
+            QuickMode::CertSign => start_cert_sign(),
             QuickMode::Highlight => set_overlay_rect.set(NormalizedRect {
                 x: 0.14,
                 y: 0.25,
@@ -1118,6 +1448,10 @@ pub fn DocumentStudio(
                         set_quick_mode.set(QuickMode::Sign);
                         set_sig_modal_open.set(true);
                     }
+                    StudioToolId::CertSign => {
+                        set_quick_mode.set(QuickMode::CertSign);
+                        start_cert_sign();
+                    }
                     StudioToolId::Edit => set_quick_mode.set(QuickMode::EditContent),
                     StudioToolId::AddText => set_quick_mode.set(QuickMode::Text),
                     StudioToolId::Comment => set_quick_mode.set(QuickMode::Comment),
@@ -1189,8 +1523,10 @@ pub fn DocumentStudio(
                             set_busy.try_set(true);
                             match tauri_api::create_temp_output("insert_file").await {
                                 Ok(out) => {
-                                    match tauri_api::insert_file_pages(&path, &src_file, after, &out)
-                                        .await
+                                    match tauri_api::insert_file_pages(
+                                        &path, &src_file, after, &out,
+                                    )
+                                    .await
                                     {
                                         Ok(count) => on_apply_edit.run((
                                             out,
@@ -1250,40 +1586,42 @@ pub fn DocumentStudio(
                             let Some(img_path) = tauri_api::pick_single_image().await else {
                                 return;
                             };
-                            let (preview_url, rect, aspect) = match tauri_api::read_image_preview(&img_path).await {
-                                Ok(dto) => {
-                                    let aspect = (dto.width as f32 / dto.height.max(1) as f32).clamp(0.15, 8.0);
-                                    let mut w_pt = (page_w * 0.36).clamp(80.0, 260.0);
-                                    let mut h_pt = w_pt / aspect;
-                                    let max_h_pt = (page_h * 0.30).clamp(60.0, 240.0);
-                                    if h_pt > max_h_pt {
-                                        h_pt = max_h_pt;
-                                        w_pt = h_pt * aspect;
+                            let (preview_url, rect, aspect) =
+                                match tauri_api::read_image_preview(&img_path).await {
+                                    Ok(dto) => {
+                                        let aspect = (dto.width as f32 / dto.height.max(1) as f32)
+                                            .clamp(0.15, 8.0);
+                                        let mut w_pt = (page_w * 0.36).clamp(80.0, 260.0);
+                                        let mut h_pt = w_pt / aspect;
+                                        let max_h_pt = (page_h * 0.30).clamp(60.0, 240.0);
+                                        if h_pt > max_h_pt {
+                                            h_pt = max_h_pt;
+                                            w_pt = h_pt * aspect;
+                                        }
+                                        let wn = (w_pt / page_w).clamp(0.04, 0.72);
+                                        let hn = (h_pt / page_h).clamp(0.03, 0.72);
+                                        (
+                                            Some(dto.data_url),
+                                            NormalizedRect {
+                                                x: ((1.0 - wn) * 0.5).max(0.0),
+                                                y: ((1.0 - hn) * 0.5).max(0.0),
+                                                width: wn,
+                                                height: hn,
+                                            },
+                                            Some(aspect),
+                                        )
                                     }
-                                    let wn = (w_pt / page_w).clamp(0.04, 0.72);
-                                    let hn = (h_pt / page_h).clamp(0.03, 0.72);
-                                    (
-                                        Some(dto.data_url),
+                                    Err(_) => (
+                                        None,
                                         NormalizedRect {
-                                            x: ((1.0 - wn) * 0.5).max(0.0),
-                                            y: ((1.0 - hn) * 0.5).max(0.0),
-                                            width: wn,
-                                            height: hn,
+                                            x: 0.25,
+                                            y: 0.25,
+                                            width: 0.35,
+                                            height: 0.25,
                                         },
-                                        Some(aspect),
-                                    )
-                                }
-                                Err(_) => (
-                                    None,
-                                    NormalizedRect {
-                                        x: 0.25,
-                                        y: 0.25,
-                                        width: 0.35,
-                                        height: 0.25,
-                                    },
-                                    None,
-                                ),
-                            };
+                                        None,
+                                    ),
+                                };
                             set_pending_insert_image.try_set(Some(img_path));
                             set_pending_insert_image_preview.try_set(preview_url);
                             set_pending_insert_image_aspect.try_set(aspect);
@@ -1546,14 +1884,7 @@ pub fn DocumentStudio(
                 });
             }
             Some(RightDrawerTab::Signatures) if signatures_info.with_untracked(Option::is_none) => {
-                wasm_bindgen_futures::spawn_local(async move {
-                    match tauri_api::inspect_signatures(&path).await {
-                        Ok(list) => {
-                            set_signatures_info.try_set(Some(list));
-                        }
-                        Err(err) => on_status.run((StatusKind::Err, err)),
-                    }
-                });
+                load_signatures();
             }
             Some(RightDrawerTab::Preflight) if preflight.with_untracked(Option::is_none) => {
                 wasm_bindgen_futures::spawn_local(async move {
@@ -1725,6 +2056,10 @@ pub fn DocumentStudio(
                 return;
             }
             if key == "Escape" {
+                // The certificate dialog closes itself and keeps the placed box.
+                if cert_modal_open.get_untracked() {
+                    return;
+                }
                 if presentation_mode.get_untracked() {
                     set_presentation_mode.set(false);
                     set_left_open.set(true);
@@ -1902,7 +2237,10 @@ pub fn DocumentStudio(
                 }
                 // Non-Ctrl scroll: only flip slides at page edges in Presentation Mode;
                 // normal reading uses continuous vertical scrolling across all pages.
-                if !presentation_mode.get_untracked() || dy.abs() < 12.0 || organize_grid_open.get_untracked() {
+                if !presentation_mode.get_untracked()
+                    || dy.abs() < 12.0
+                    || organize_grid_open.get_untracked()
+                {
                     return;
                 }
                 if let Some(el) = viewer_ref.get_untracked() {
@@ -2048,7 +2386,9 @@ pub fn DocumentStudio(
                 if let Some(na) = locked_norm_aspect {
                     let (max_w, max_h) = match corner {
                         DragKind::ResizeSE => ((1.0 - o.x).max(min_w), (1.0 - o.y).max(min_h)),
-                        DragKind::ResizeNW => ((o.x + o.width).max(min_w), (o.y + o.height).max(min_h)),
+                        DragKind::ResizeNW => {
+                            ((o.x + o.width).max(min_w), (o.y + o.height).max(min_h))
+                        }
                         DragKind::ResizeNE => ((1.0 - o.x).max(min_w), (o.y + o.height).max(min_h)),
                         DragKind::ResizeSW => ((o.x + o.width).max(min_w), (1.0 - o.y).max(min_h)),
                         DragKind::Move => (1.0, 1.0),
@@ -2100,6 +2440,9 @@ pub fn DocumentStudio(
         drag_interaction.set_value(None);
     };
 
+    // Point where a new certificate box was started, and the box it replaces.
+    let drawing_box = StoredValue::new(None::<(NormPoint, NormalizedRect)>);
+
     let on_stage_pointer_down = move |ev: leptos::ev::PointerEvent| {
         let Some(pt) = get_norm_point(ev.client_x(), ev.client_y()) else {
             return;
@@ -2131,11 +2474,32 @@ pub fn DocumentStudio(
                     r.y = (pt.y - r.height * 0.5).clamp(0.0, (1.0 - r.height).max(0.0));
                 });
             }
-            QuickMode::Select | QuickMode::Hand => {}
+            // Drag out a new box from the pressed point.
+            QuickMode::CertSign if cert_field.with_untracked(Option::is_none) => {
+                if let Some(el) = ev
+                    .current_target()
+                    .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                {
+                    let _ = el.set_pointer_capture(ev.pointer_id());
+                }
+                drawing_box.set_value(Some((pt, overlay_rect.get_untracked())));
+            }
+            QuickMode::CertSign | QuickMode::Select | QuickMode::Hand => {}
         }
     };
 
     let on_stage_pointer_move = move |ev: leptos::ev::PointerEvent| {
+        if let Some((from, _)) = drawing_box.get_value() {
+            if let Some(pt) = get_norm_point(ev.client_x(), ev.client_y()) {
+                set_overlay_rect.set(NormalizedRect {
+                    x: from.x.min(pt.x),
+                    y: from.y.min(pt.y),
+                    width: (from.x - pt.x).abs(),
+                    height: (from.y - pt.y).abs(),
+                });
+            }
+            return;
+        }
         if quick_mode.get_untracked() != QuickMode::Draw || !drawing_ink.get_value() {
             return;
         }
@@ -2152,6 +2516,14 @@ pub fn DocumentStudio(
     };
 
     let on_stage_pointer_up = move |_: leptos::ev::PointerEvent| {
+        if let Some((_, previous)) = drawing_box.get_value() {
+            drawing_box.set_value(None);
+            // A click without a real drag keeps the box that was there.
+            let r = overlay_rect.get_untracked();
+            if r.width < 0.05 || r.height < 0.02 {
+                set_overlay_rect.set(previous);
+            }
+        }
         drawing_ink.set_value(false);
     };
 
@@ -3039,7 +3411,10 @@ pub fn DocumentStudio(
                             )
                             .await
                         }
-                        QuickMode::Select | QuickMode::Hand | QuickMode::EditContent => Ok(()),
+                        QuickMode::Select
+                        | QuickMode::Hand
+                        | QuickMode::EditContent
+                        | QuickMode::CertSign => Ok(()),
                     };
                     match res {
                         Ok(()) => {
@@ -3065,6 +3440,54 @@ pub fn DocumentStudio(
                 Err(err) => on_status.run((StatusKind::Err, err)),
             }
             set_busy.try_set(false);
+        });
+    };
+
+    let handle_cert_sign = move |choice: CertSignChoice| {
+        let (path, original) =
+            tab.with_untracked(|t| (t.meta.file_path.clone(), t.original_path.clone()));
+        let field_name = cert_field.get_untracked();
+        let request = tauri_api::CertSignRequest {
+            page: current_source_page.get_untracked(),
+            rect: field_name.is_none().then(|| overlay_rect.get_untracked()),
+            field_name,
+            reason: choice.reason,
+            location: choice.location,
+            contact: choice.contact,
+            image_base64: cert_image.get_untracked(),
+            labels: choice.labels,
+            lock_document: choice.lock_document,
+            // JavaScript counts minutes behind UTC, PDF counts minutes ahead of it.
+            utc_offset_minutes: -(js_sys::Date::new_0().get_timezone_offset() as i32),
+        };
+        set_busy.set(true);
+        cert_error.set(None);
+        wasm_bindgen_futures::spawn_local(async move {
+            let signed = match tauri_api::create_temp_output("signed").await {
+                Ok(out) => tauri_api::sign_with_certificate(
+                    &path,
+                    &choice.id_path,
+                    &choice.password,
+                    &request,
+                    &out,
+                )
+                .await
+                .map(|_| out),
+                Err(err) => Err(err),
+            };
+            set_busy.try_set(false);
+            match signed {
+                Ok(out) => {
+                    cert_modal_open.try_set(false);
+                    set_quick_mode.try_set(QuickMode::Select);
+                    let dest = tauri_api::pick_save_pdf(&signed_copy_path(&original)).await;
+                    on_signed.run((out, dest));
+                    set_right_tab.try_set(Some(RightDrawerTab::Signatures));
+                }
+                Err(err) => {
+                    cert_error.try_set(Some(err));
+                }
+            }
         });
     };
 
@@ -3232,7 +3655,11 @@ pub fn DocumentStudio(
         let left_pct = (tb.x * 100.0).clamp(2.0, 48.0);
         let top_pct = ((tb.y + tb.height) * 100.0 + 2.0).clamp(2.0, 62.0);
         let tb_reset = tb.clone();
-        let orig_font_label = format!("{} ({})", i18n.t("editor.font_original", "Original"), tb.font_name);
+        let orig_font_label = format!(
+            "{} ({})",
+            i18n.t("editor.font_original", "Original"),
+            tb.font_name
+        );
         let root_class = if is_floating {
             "inline-edit-popover word-editor-floating"
         } else {
@@ -3846,20 +4273,42 @@ pub fn DocumentStudio(
                 // 2. Left All Tools Drawer (resizable)
                 <Show when=move || left_open.get()>
                     <aside
-                        class="all-tools-drawer"
+                        class=move || {
+                            if comments_panel_open.get() {
+                                "all-tools-drawer comments-mode"
+                            } else {
+                                "all-tools-drawer"
+                            }
+                        }
                         style=move || format!("width:{}px", left_drawer_w.get().round() as i32)
                     >
                         <div class="drawer-header">
                             <span>{move || i18n.t("nav.all_tools", "All tools")}</span>
-                            <button
-                                type="button"
-                                class="mini-btn"
-                                on:click=move |_| set_left_open.set(false)
-                            >
-                                {svg_icon(IC_X, 15, "currentColor")}
-                            </button>
+                            <div style="display:flex;align-items:center;gap:6px">
+                                <button
+                                    type="button"
+                                    class=move || if comments_panel_open.get() { "btn btn-sm btn-primary" } else { "btn btn-sm" }
+                                    style="font-size:11px;padding:2px 7px;height:22px"
+                                    title=move || i18n.t("studio.comments.toggle_title", "Toggle document comments & drawings list")
+                                    on:click=move |_| set_comments_panel_open.update(|v| *v = !*v)
+                                >
+                                    {move || format!(
+                                        "{} ({})",
+                                        i18n.t("studio.comments.title", "Comments"),
+                                        annotations.with(Vec::len)
+                                    )}
+                                </button>
+                                <button
+                                    type="button"
+                                    class="mini-btn"
+                                    on:click=move |_| set_left_open.set(false)
+                                >
+                                    {svg_icon(IC_X, 15, "currentColor")}
+                                </button>
+                            </div>
                         </div>
 
+                        <div class="drawer-tools-pane">
                         <div class="drawer-scroll">
                             {move || {
                                 if edit_dock.get() == EditDock::Left {
@@ -3962,6 +4411,14 @@ pub fn DocumentStudio(
                                     {svg_icon(IC_SCANNER, 16, "#06b6d4")}
                                     " " {move || i18n.t("studio.tool_scan_page", "Scan Page into PDF")}
                                 </button>
+                                <button
+                                    type="button"
+                                    class=move || if active_tool.get() == Some(StudioToolId::Ocr) { "tool-row active" } else { "tool-row" }
+                                    on:click=move |_| set_active_tool.set(Some(StudioToolId::Ocr))
+                                >
+                                    {svg_icon(IC_SEARCH, 16, "#0ea5e9")}
+                                    " " {move || i18n.t("studio.tool_ocr", "Recognize Text (Offline OCR)")}
+                                </button>
                             </>
 
                             // Group B: Split/Burst, Comment, Draw, Sign, Forms, Compress, Crop, Bates
@@ -4000,6 +4457,17 @@ pub fn DocumentStudio(
                                 >
                                     {svg_icon(IC_PEN, 16, "#a78bfa")}
                                     " " {move || i18n.t("tools.sign.label", "Fill & Sign")}
+                                </button>
+                                <button
+                                    type="button"
+                                    class=move || if quick_mode.get() == QuickMode::CertSign { "tool-row active" } else { "tool-row" }
+                                    on:click=move |_| {
+                                        set_active_tool.set(Some(StudioToolId::CertSign));
+                                        activate_mode(QuickMode::CertSign);
+                                    }
+                                >
+                                    {svg_icon(IC_SHIELD, 16, "#22c55e")}
+                                    " " {move || i18n.t("tools.cert_sign.label", "Sign with Certificate")}
                                 </button>
                                 <button
                                     type="button"
@@ -4385,6 +4853,79 @@ pub fn DocumentStudio(
                                 </div>
                             }.into_any(),
 
+                            Some(StudioToolId::Ocr) => view! {
+                                <div class="tool-config-box">
+                                    <div style="font-size:12px;color:var(--blue);font-weight:600">
+                                        {move || i18n.t("studio.ocr.title", "Offline OCR (Searchable PDF)")}
+                                    </div>
+                                    <div style="font-size:11.5px;color:var(--text-muted);line-height:1.35">
+                                        {move || match ocr_status_info.get() {
+                                            Some(st) if st.available => format!(
+                                                "Engine: {} ({})",
+                                                st.default_engine,
+                                                st.engines.join(", ")
+                                            ),
+                                            Some(_) => "No offline OCR engine detected. Install Tesseract OCR.".to_string(),
+                                            None => "Detecting offline OCR engines...".to_string(),
+                                        }}
+                                    </div>
+                                    <div>
+                                        <label>{move || i18n.t("studio.ocr.lang", "Language (auto, eng, ara, fra, ind, vie...)")}</label>
+                                        <input
+                                            class="input"
+                                            prop:value=move || ocr_lang.get()
+                                            on:input=move |ev| set_ocr_lang.set(event_target_value(&ev))
+                                            placeholder="auto"
+                                        />
+                                    </div>
+                                    <div>
+                                        <label>{move || i18n.t("studio.ocr.scope", "Pages")}</label>
+                                        <select
+                                            class="select"
+                                            prop:value=move || ocr_scope.get()
+                                            on:change=move |ev| set_ocr_scope.set(event_target_value(&ev))
+                                        >
+                                            <option value="current">{move || i18n.t("studio.ocr.scope_current", "Current page")}</option>
+                                            <option value="all">{move || i18n.t("studio.ocr.scope_all", "All pages")}</option>
+                                            <option value="range">{move || i18n.t("studio.ocr.scope_range", "Page range")}</option>
+                                        </select>
+                                    </div>
+                                    <Show when=move || ocr_scope.get() == "range">
+                                        <input
+                                            class="input"
+                                            prop:value=move || ocr_range.get()
+                                            on:input=move |ev| set_ocr_range.set(event_target_value(&ev))
+                                            placeholder="1-3, 5"
+                                        />
+                                    </Show>
+                                    <div>
+                                        <label>{move || i18n.t("studio.ocr.dpi", "Render DPI")}</label>
+                                        <select
+                                            class="select"
+                                            prop:value=move || ocr_dpi.get().to_string()
+                                            on:change=move |ev| {
+                                                if let Ok(v) = event_target_value(&ev).parse::<u32>() {
+                                                    set_ocr_dpi.set(v);
+                                                }
+                                            }
+                                        >
+                                            <option value="200">"200 DPI (Fast)"</option>
+                                            <option value="220">"220 DPI (Balanced)"</option>
+                                            <option value="300">"300 DPI (Sharp)"</option>
+                                        </select>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        class="btn btn-primary"
+                                        disabled=move || busy.get()
+                                        on:click=handle_run_ocr
+                                    >
+                                        {svg_icon(IC_SEARCH, 13, "currentColor")}
+                                        " " {move || i18n.t("studio.ocr.action", "Make Searchable PDF (OCR)")}
+                                    </button>
+                                </div>
+                            }.into_any(),
+
                             Some(StudioToolId::Protect) | Some(StudioToolId::Unlock) => view! {
                                 <div class="tool-config-box">
                                     <div>
@@ -4420,6 +4961,240 @@ pub fn DocumentStudio(
 
                             _ => ().into_any(),
                         }}
+                        </div>
+
+                        <Show when=move || comments_panel_open.get()>
+                            <div class="comments-pane">
+                                <div class="comments-controls">
+                                    <div class="comments-stepper" title=move || i18n.t("studio.comments.font_size", "Comment text size")>
+                                        <span style="min-width:auto;padding:0 2px">"A"</span>
+                                        <button
+                                            type="button"
+                                            on:click=move |_| {
+                                                set_comment_font_size.update(|s| *s = (*s).saturating_sub(1).max(10));
+                                                tauri_api::storage_set("paperbat.comments.font_size", &comment_font_size.get_untracked().to_string());
+                                            }
+                                        >"-"</button>
+                                        <span>{move || format!("{}px", comment_font_size.get())}</span>
+                                        <button
+                                            type="button"
+                                            on:click=move |_| {
+                                                set_comment_font_size.update(|s| *s = (*s + 1).min(24));
+                                                tauri_api::storage_set("paperbat.comments.font_size", &comment_font_size.get_untracked().to_string());
+                                            }
+                                        >"+"</button>
+                                    </div>
+                                    <div class="comments-stepper" title=move || i18n.t("studio.comments.box_size", "Comment marker size on page")>
+                                        <span style="min-width:auto;padding:0 2px">"[]"</span>
+                                        <button
+                                            type="button"
+                                            on:click=move |_| {
+                                                set_comment_box_size.update(|s| *s = (*s).saturating_sub(2).max(14));
+                                                tauri_api::storage_set("paperbat.comments.box_size", &comment_box_size.get_untracked().to_string());
+                                            }
+                                        >"-"</button>
+                                        <span>{move || format!("{}px", comment_box_size.get())}</span>
+                                        <button
+                                            type="button"
+                                            on:click=move |_| {
+                                                set_comment_box_size.update(|s| *s = (*s + 2).min(48));
+                                                tauri_api::storage_set("paperbat.comments.box_size", &comment_box_size.get_untracked().to_string());
+                                            }
+                                        >"+"</button>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        class=move || if comment_blink.get() { "btn btn-sm btn-primary" } else { "btn btn-sm" }
+                                        style="font-size:11px;padding:2px 7px;height:22px"
+                                        title=move || i18n.t("studio.comments.blink_title", "Blink comment markers on the page for visibility")
+                                        on:click=move |_| {
+                                            set_comment_blink.update(|b| *b = !*b);
+                                            tauri_api::storage_set("paperbat.comments.blink", if comment_blink.get_untracked() { "1" } else { "0" });
+                                        }
+                                    >
+                                        {move || i18n.t("studio.comments.blink", "Blink")}
+                                    </button>
+                                </div>
+
+                                <div class="comments-list-scroll">
+                                    {move || {
+                                        let list = annotations.get();
+                                        if list.is_empty() {
+                                            return view! {
+                                                <div style="font-size:12px;color:var(--text-muted);padding:12px 6px;text-align:center">
+                                                    {move || i18n.t("studio.comments.empty", "No comments or drawings in this document yet.")}
+                                                </div>
+                                            }.into_any();
+                                        }
+                                        list.into_iter().map(|annot| {
+                                            let id = annot.id.clone();
+                                            let id_cls = id.clone();
+                                            let id_card = format!("comment-card-{id}");
+                                            let page_num = annot.page;
+                                            let is_comment = annot.kind == "comment";
+                                            if is_comment {
+                                                let is_done = annot.done;
+                                                let author = if annot.author.trim().is_empty() {
+                                                    i18n.t("studio.comments.default_author", "Comment")
+                                                } else {
+                                                    annot.author.clone()
+                                                };
+                                                let id_input = format!("comment-input-{id}");
+                                                let id_val = id.clone();
+                                                let id_in = id.clone();
+                                                let id_copy = id.clone();
+                                                let id_copy_dom = id_input.clone();
+                                                let fallback_contents = annot.contents.clone();
+                                                let annot_focus = annot.clone();
+                                                let annot_blur = annot.clone();
+                                                let annot_done = annot.clone();
+                                                let annot_del = annot.clone();
+                                                view! {
+                                                    <div
+                                                        id=id_card
+                                                        class=move || {
+                                                            let mut c = String::from("comment-card");
+                                                            if focused_annot_id.get().as_deref() == Some(id_cls.as_str()) {
+                                                                c.push_str(" focused");
+                                                            }
+                                                            if is_done {
+                                                                c.push_str(" done");
+                                                            }
+                                                            c
+                                                        }
+                                                        on:click=move |_| focus_annotation(annot_focus.clone(), false)
+                                                    >
+                                                        <div class="comment-card-meta">
+                                                            <span style="font-weight:600;color:var(--text)">{author}</span>
+                                                            <span>{format!("p.{page_num}")}</span>
+                                                        </div>
+                                                        <div class="comment-card-body">
+                                                            <textarea
+                                                                id=id_input
+                                                                class="comment-card-input"
+                                                                style=move || format!("font-size:{}px", comment_font_size.get())
+                                                                prop:value=move || {
+                                                                    comment_drafts
+                                                                        .with(|m| m.get(&id_val).cloned())
+                                                                        .unwrap_or_default()
+                                                                }
+                                                                on:input=move |ev| {
+                                                                    let val = event_target_value(&ev);
+                                                                    set_comment_drafts.update(|m| {
+                                                                        m.insert(id_in.clone(), val);
+                                                                    });
+                                                                }
+                                                                on:blur=move |ev| {
+                                                                    let val = event_target_value(&ev);
+                                                                    save_comment_text(annot_blur.clone(), val);
+                                                                }
+                                                            />
+                                                            <div class="comment-card-actions">
+                                                                <button
+                                                                    type="button"
+                                                                    class=if is_done { "comment-icon-btn active" } else { "comment-icon-btn" }
+                                                                    title=move || if is_done {
+                                                                        i18n.t("studio.comments.reopen", "Reopen comment")
+                                                                    } else {
+                                                                        i18n.t("studio.comments.mark_done", "Mark done")
+                                                                    }
+                                                                    disabled=move || busy.get()
+                                                                    on:click=move |ev: leptos::ev::MouseEvent| {
+                                                                        ev.stop_propagation();
+                                                                        toggle_comment_done(annot_done.clone());
+                                                                    }
+                                                                >
+                                                                    {svg_icon(IC_CHECK, 12, "currentColor")}
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    class="comment-icon-btn"
+                                                                    title=move || i18n.t("studio.comments.copy", "Copy selected text (or full comment)")
+                                                                    on:click=move |ev: leptos::ev::MouseEvent| {
+                                                                        ev.stop_propagation();
+                                                                        let ta = web_sys::window()
+                                                                            .and_then(|w| w.document())
+                                                                            .and_then(|d| d.get_element_by_id(&id_copy_dom))
+                                                                            .and_then(|e| e.dyn_into::<web_sys::HtmlTextAreaElement>().ok());
+                                                                        let copied_text = if let Some(ta) = ta {
+                                                                            let val = ta.value();
+                                                                            let start = ta.selection_start().ok().flatten().unwrap_or(0) as usize;
+                                                                            let end = ta.selection_end().ok().flatten().unwrap_or(0) as usize;
+                                                                            if start < end {
+                                                                                let units: Vec<u16> = val.encode_utf16().collect();
+                                                                                let s = start.min(units.len());
+                                                                                let e = end.min(units.len());
+                                                                                if s < e {
+                                                                                    String::from_utf16_lossy(&units[s..e])
+                                                                                } else {
+                                                                                    val
+                                                                                }
+                                                                            } else {
+                                                                                val
+                                                                            }
+                                                                        } else {
+                                                                            comment_drafts
+                                                                                .with_untracked(|m| m.get(&id_copy).cloned())
+                                                                                .unwrap_or_else(|| fallback_contents.clone())
+                                                                        };
+                                                                        if copy_to_clipboard(&copied_text) {
+                                                                            on_status.run((StatusKind::Ok, i18n.t("studio.comments.copied", "Copied comment text.")));
+                                                                        } else {
+                                                                            on_status.run((StatusKind::Idle, i18n.t("studio.status.clipboard_unavail", "Clipboard API unavailable in this view.")));
+                                                                        }
+                                                                    }
+                                                                >
+                                                                    {svg_icon(IC_COPY, 12, "currentColor")}
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    class="comment-icon-btn danger"
+                                                                    title=move || i18n.t("studio.comments.delete", "Delete comment")
+                                                                    disabled=move || busy.get()
+                                                                    on:click=move |ev: leptos::ev::MouseEvent| {
+                                                                        ev.stop_propagation();
+                                                                        delete_annot_item(annot_del.clone());
+                                                                    }
+                                                                >
+                                                                    {svg_icon(IC_TRASH, 12, "currentColor")}
+                                                                </button>
+                                                            </div>
+                                                        </div>
+                                                    </div>
+                                                }.into_any()
+                                            } else {
+                                                let subtype = if annot.subtype.is_empty() {
+                                                    "Drawing".to_string()
+                                                } else {
+                                                    annot.subtype.clone()
+                                                };
+                                                let hex = rgb_to_hex(annot.color);
+                                                let annot_focus = annot.clone();
+                                                view! {
+                                                    <div
+                                                        id=id_card
+                                                        class=move || {
+                                                            if focused_annot_id.get().as_deref() == Some(id_cls.as_str()) {
+                                                                "drawing-card focused"
+                                                            } else {
+                                                                "drawing-card"
+                                                            }
+                                                        }
+                                                        on:click=move |_| focus_annotation(annot_focus.clone(), false)
+                                                    >
+                                                        <div style="display:flex;align-items:center;gap:7px;min-width:0">
+                                                            <span class="drawing-swatch" style=format!("background:{hex}") />
+                                                            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{subtype}</span>
+                                                        </div>
+                                                        <span style="font-size:11px;color:var(--text-muted);flex-shrink:0">{format!("p.{page_num}")}</span>
+                                                    </div>
+                                                }.into_any()
+                                            }
+                                        }).collect_view().into_any()
+                                    }}
+                                </div>
+                            </div>
+                        </Show>
                     </aside>
                     <div
                         class=move || if resizing_left.get() { "sidebar-resizer dragging" } else { "sidebar-resizer" }
@@ -4528,6 +5303,14 @@ pub fn DocumentStudio(
                         </button>
                         <button
                             type="button"
+                            class=move || if quick_mode.get() == QuickMode::CertSign { "quick-tool-btn active" } else { "quick-tool-btn" }
+                            title=move || i18n.t("tools.cert_sign.label", "Sign with Certificate")
+                            on:click=move |_| activate_mode(QuickMode::CertSign)
+                        >
+                            {svg_icon(IC_SHIELD, 16, "#22c55e")}
+                        </button>
+                        <button
+                            type="button"
                             class=move || if quick_mode.get() == QuickMode::Stamp { "quick-tool-btn active" } else { "quick-tool-btn" }
                             title=move || i18n.t("tools.stamp.label", "Add Stamp")
                             on:click=move |_| activate_mode(QuickMode::Stamp)
@@ -4580,7 +5363,7 @@ pub fn DocumentStudio(
                                             <span>
                                                 <strong>{move || i18n.t("studio.inplace_mode_title", "In-Place Edit Mode:")}</strong>
                                                 " " {move || i18n.t("studio.inplace_mode_body", "Click any blue text box or violet image box on the page to edit live (edits are instant & undoable with")}
-                                                " " <kbd>"Ctrl+Z"</kbd> ")."
+                                                " " <kbd>{crate::i18n::shortcut("Ctrl+Z")}</kbd> ")."
                                             </span>
                                         }.into_any()
                                     }
@@ -4774,7 +5557,7 @@ pub fn DocumentStudio(
                                             {move || if pending_sig.with(Option::is_some) {
                                                 i18n.t("sig.drag_hint", "Drag or resize signature, choose pages, then Apply.")
                                             } else {
-                                                i18n.t("sig.create_first", "Draw or type your signature first.")
+                                                i18n.t("sig.create_first", "Create your signature first.")
                                             }}
                                         </span>
                                         <Show when=move || pending_sig.with(Option::is_some)>
@@ -4800,6 +5583,59 @@ pub fn DocumentStudio(
                                         </Show>
                                     </>
                                 }.into_any(),
+                                QuickMode::CertSign => {
+                                    let empty_fields: Vec<String> = signatures_info
+                                        .get()
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .filter(|s| !s.signed)
+                                        .map(|s| s.field_name)
+                                        .collect();
+                                    view! {
+                                        <>
+                                            <span>{move || if cert_field.with(Option::is_some) {
+                                                i18n.t("certsign.field_hint", "The signature goes into the field prepared in this document.")
+                                            } else {
+                                                i18n.t("certsign.box_hint", "Drag a box where the signature should appear, then continue.")
+                                            }}</span>
+                                            {(!empty_fields.is_empty()).then(|| view! {
+                                                <select
+                                                    class="select"
+                                                    style="width:170px"
+                                                    aria-label=move || i18n.t("certsign.where", "Where to sign")
+                                                    prop:value=move || cert_field.get().unwrap_or_default()
+                                                    on:change=move |ev| {
+                                                        cert_field.set(Some(event_target_value(&ev)).filter(|v| !v.is_empty()));
+                                                    }
+                                                >
+                                                    <option value="">{move || i18n.t("certsign.new_box", "Box on this page")}</option>
+                                                    {empty_fields.into_iter().map(|name| view! {
+                                                        <option value=name.clone()>{name.clone()}</option>
+                                                    }).collect_view()}
+                                                </select>
+                                            })}
+                                            <button
+                                                type="button"
+                                                class="btn btn-primary"
+                                                disabled=move || busy.get()
+                                                on:click=move |_| {
+                                                    if dirty_order.get_untracked() {
+                                                        on_status.run((
+                                                            StatusKind::Err,
+                                                            i18n.t("certsign.apply_pages", "Apply or undo the page changes before signing."),
+                                                        ));
+                                                        return;
+                                                    }
+                                                    cert_error.set(None);
+                                                    cert_modal_open.set(true);
+                                                }
+                                            >
+                                                {svg_icon(IC_SHIELD, 13, "currentColor")}
+                                                " " {move || i18n.t("certsign.continue", "Continue…")}
+                                            </button>
+                                        </>
+                                    }.into_any()
+                                }
                                 QuickMode::Hand => view! {
                                     <span>
                                         <strong>{move || i18n.t("studio.hand_title", "Hand Pan Tool (H):")}</strong>
@@ -4813,6 +5649,7 @@ pub fn DocumentStudio(
                                 let m = quick_mode.get();
                                 m != QuickMode::EditContent
                                     && m != QuickMode::Hand
+                                    && m != QuickMode::CertSign
                                     && (m != QuickMode::Sign || pending_sig.with(Option::is_some))
                                     && (m != QuickMode::Draw || !ink_strokes.with(Vec::is_empty))
                             }>
@@ -4850,7 +5687,16 @@ pub fn DocumentStudio(
                     // Scrollable PDF Page Viewport (continuous multi-page scroll + eager preloading + Presentation Mode)
                     <div
                         node_ref=viewer_ref
-                        class="viewer-scroll"
+                        class=move || {
+                            let mut c = String::from("viewer-scroll");
+                            if quick_mode.get() == QuickMode::Hand {
+                                c.push_str(" hand-mode");
+                            }
+                            if hand_panning.get() {
+                                c.push_str(" hand-panning");
+                            }
+                            c
+                        }
                         on:scroll=move |_| {
                             if presentation_mode.get_untracked()
                                 || js_sys::Date::now() < programmatic_scroll_until.get_value()
@@ -4886,14 +5732,18 @@ pub fn DocumentStudio(
                         }
                         on:pointerdown=move |ev: web_sys::PointerEvent| {
                             if quick_mode.get_untracked() == QuickMode::Hand
+                                && ev.button() == 0
                                 && let Some(el) = viewer_ref.get_untracked()
                             {
+                                ev.prevent_default();
+                                let _ = el.set_pointer_capture(ev.pointer_id());
                                 hand_pan_origin.set_value(Some((
                                     ev.client_x(),
                                     ev.client_y(),
                                     el.scroll_left(),
                                     el.scroll_top(),
                                 )));
+                                set_hand_panning.set(true);
                             }
                         }
                         on:pointermove=move |ev: web_sys::PointerEvent| {
@@ -4901,12 +5751,22 @@ pub fn DocumentStudio(
                                 && let Some((sx, sy, sl, st)) = hand_pan_origin.get_value()
                                 && let Some(el) = viewer_ref.get_untracked()
                             {
+                                ev.prevent_default();
                                 el.set_scroll_left(sl - (ev.client_x() - sx));
                                 el.set_scroll_top(st - (ev.client_y() - sy));
                             }
                         }
                         on:pointerup=move |_: web_sys::PointerEvent| {
                             hand_pan_origin.set_value(None);
+                            set_hand_panning.set(false);
+                        }
+                        on:pointercancel=move |_: web_sys::PointerEvent| {
+                            hand_pan_origin.set_value(None);
+                            set_hand_panning.set(false);
+                        }
+                        on:lostpointercapture=move |_: web_sys::PointerEvent| {
+                            hand_pan_origin.set_value(None);
+                            set_hand_panning.set(false);
                         }
                         on:touchstart=move |ev: web_sys::TouchEvent| {
                             let touches = ev.touches();
@@ -5463,6 +6323,7 @@ pub fn DocumentStudio(
                                                     <Show when=move || {
                                                         let m = quick_mode.get();
                                                         (m == QuickMode::Sign && pending_sig.with(Option::is_some))
+                                                            || (m == QuickMode::CertSign && cert_field.with(Option::is_none))
                                                             || m == QuickMode::Highlight
                                                             || m == QuickMode::Redact
                                                             || m == QuickMode::Stamp
@@ -5471,6 +6332,7 @@ pub fn DocumentStudio(
                                                         <div
                                                             class=move || match quick_mode.get() {
                                                                 QuickMode::Sign | QuickMode::InsertImage => "overlay-box selected overlay-sig",
+                                                                QuickMode::CertSign => "overlay-box selected overlay-sig overlay-cert",
                                                                 QuickMode::Highlight => "overlay-box selected overlay-highlight",
                                                                 QuickMode::Redact => "overlay-box selected overlay-redact",
                                                                 _ => "overlay-box selected overlay-stamp",
@@ -5498,6 +6360,9 @@ pub fn DocumentStudio(
                                                                 QuickMode::Sign => pending_sig.get().map(|src| {
                                                                     view! { <img src=src alt="Signature" /> }
                                                                 }).into_any(),
+                                                                QuickMode::CertSign => view! {
+                                                                    <span>{move || i18n.t("certsign.box", "Digital signature")}</span>
+                                                                }.into_any(),
                                                                 QuickMode::Stamp => {
                                                                     let preset = STAMP_PRESETS[stamp_index.get().min(STAMP_PRESETS.len() - 1)];
                                                                     let r = overlay_rect.get();
@@ -5548,6 +6413,101 @@ pub fn DocumentStudio(
                                                         </div>
                                                     </Show>
                                                 </Show>
+
+                                                // Document-wide comment & drawing markers with bidirectional focus
+                                                <div class="pdf-annot-layer">
+                                                    {move || {
+                                                        let page_annots: Vec<DocumentAnnotation> = annotations
+                                                            .get()
+                                                            .into_iter()
+                                                            .filter(|a| a.page == src_page)
+                                                            .collect();
+                                                        let box_sz = comment_box_size.get();
+                                                        let blink = comment_blink.get();
+                                                        page_annots.into_iter().map(|annot| {
+                                                            let id = annot.id.clone();
+                                                            let id_cls = id.clone();
+                                                            let marker_id = format!("pdf-annot-{id}");
+                                                            let annot_click = annot.clone();
+                                                            if annot.kind == "comment" {
+                                                                let is_done = annot.done;
+                                                                let title_txt = if annot.contents.trim().is_empty() {
+                                                                    "Comment".to_string()
+                                                                } else {
+                                                                    annot.contents.clone()
+                                                                };
+                                                                let font_px = ((box_sz as f32) * 0.55).round().max(10.0) as u32;
+                                                                let style_str = format!(
+                                                                    "left:{:.3}%;top:{:.3}%;width:{box_sz}px;height:{box_sz}px;font-size:{font_px}px;",
+                                                                    annot.rect.x * 100.0,
+                                                                    annot.rect.y * 100.0,
+                                                                );
+                                                                view! {
+                                                                    <button
+                                                                        type="button"
+                                                                        id=marker_id
+                                                                        class=move || {
+                                                                            let mut c = String::from("pdf-annot-marker");
+                                                                            if is_done {
+                                                                                c.push_str(" done");
+                                                                            }
+                                                                            if focused_annot_id.get().as_deref() == Some(id_cls.as_str()) {
+                                                                                c.push_str(" pdf-annot-focused");
+                                                                            }
+                                                                            if blink {
+                                                                                c.push_str(" pdf-annot-blink");
+                                                                            }
+                                                                            c
+                                                                        }
+                                                                        style=style_str
+                                                                        title=title_txt
+                                                                        on:click=move |ev: leptos::ev::MouseEvent| {
+                                                                            ev.stop_propagation();
+                                                                            focus_annotation(annot_click.clone(), true);
+                                                                        }
+                                                                    >
+                                                                        {if is_done { "v" } else { "!" }}
+                                                                    </button>
+                                                                }.into_any()
+                                                            } else {
+                                                                let title_txt = if annot.subtype.is_empty() {
+                                                                    "Drawing".to_string()
+                                                                } else {
+                                                                    annot.subtype.clone()
+                                                                };
+                                                                let style_str = format!(
+                                                                    "left:{:.3}%;top:{:.3}%;width:{:.3}%;height:{:.3}%;",
+                                                                    annot.rect.x * 100.0,
+                                                                    annot.rect.y * 100.0,
+                                                                    annot.rect.width * 100.0,
+                                                                    annot.rect.height * 100.0,
+                                                                );
+                                                                view! {
+                                                                    <div
+                                                                        id=marker_id
+                                                                        class=move || {
+                                                                            let is_focused = focused_annot_id.get().as_deref() == Some(id_cls.as_str());
+                                                                            let mut c = String::from("pdf-annot-drawing");
+                                                                            if is_focused {
+                                                                                c.push_str(" pdf-annot-focused");
+                                                                                if blink {
+                                                                                    c.push_str(" pdf-annot-blink");
+                                                                                }
+                                                                            }
+                                                                            c
+                                                                        }
+                                                                        style=style_str
+                                                                        title=title_txt
+                                                                        on:click=move |ev: leptos::ev::MouseEvent| {
+                                                                            ev.stop_propagation();
+                                                                            focus_annotation(annot_click.clone(), true);
+                                                                        }
+                                                                    />
+                                                                }.into_any()
+                                                            }
+                                                        }).collect_view()
+                                                    }}
+                                                </div>
                                             </div>
                                         }
                                     }).collect_view()}
@@ -5871,12 +6831,14 @@ pub fn DocumentStudio(
                                             <>
                                                 {list.into_iter().map(|s| {
                                                     let badge_cls = match s.integrity_status.as_str() {
-                                                        "valid_digest" => "sig-badge ok",
-                                                        "modified_after_signing" | "corrupt" => "sig-badge warn",
+                                                        "valid_digest" | "valid_revision" => "sig-badge ok",
+                                                        "modified_after_signing" | "signature_invalid" | "corrupt" => "sig-badge warn",
                                                         _ => "sig-badge muted",
                                                     };
                                                     let status_label = match s.integrity_status.as_str() {
                                                         "valid_digest" => i18n.t("sig.status_valid", "Digest Valid"),
+                                                        "valid_revision" => i18n.t("sig.status_revision", "Intact, Signed Again Later"),
+                                                        "signature_invalid" => i18n.t("sig.status_invalid", "Signature Does Not Match"),
                                                         "modified_after_signing" => i18n.t("sig.status_modified", "Modified After Signing"),
                                                         "corrupt" => i18n.t("sig.status_corrupt", "Invalid Structure"),
                                                         "unsigned" => i18n.t("sig.status_unsigned", "Unsigned"),
@@ -6370,9 +7332,36 @@ pub fn DocumentStudio(
             </Show>
 
             // Signature Modal (Draw or Type trimmed transparent PNG)
+            <Show when=move || cert_modal_open.get()>
+                <CertSignModal
+                    image=cert_image
+                    on_pick_image=Callback::new(move |_| {
+                        picking_cert_image.set(true);
+                        set_sig_modal_open.set(true);
+                    })
+                    on_clear_image=Callback::new(move |_| cert_image.set(None))
+                    covered=sig_modal_open
+                    can_lock=Signal::derive(move || {
+                        !signatures_info.with(|l| l.as_ref().is_some_and(|l| l.iter().any(|s| s.signed)))
+                    })
+                    busy=busy
+                    sign_error=cert_error
+                    on_sign=Callback::new(handle_cert_sign)
+                    on_close=Callback::new(move |_| cert_modal_open.set(false))
+                />
+            </Show>
             <Show when=move || sig_modal_open.get()>
                 <SignatureModal
+                    confirm_label=Signal::derive(move || if picking_cert_image.get() {
+                        i18n.t("sig.use", "Use This Signature")
+                    } else {
+                        i18n.t("sig.place", "Place on Page")
+                    })
                     on_apply=Callback::new(move |(png, px_w, px_h): (String, u32, u32)| {
+                        if picking_cert_image.get_untracked() {
+                            cert_image.set(Some(png));
+                            return;
+                        }
                         let aspect = (px_w as f32 / px_h.max(1) as f32).clamp(0.25, 12.0);
                         let (page_w, page_h) = active_page_dims_pt();
                         let mut w_pt = (page_w * 0.22).clamp(90.0, 148.0);
@@ -6395,7 +7384,10 @@ pub fn DocumentStudio(
                         set_quick_mode.set(QuickMode::Sign);
                         set_sig_modal_open.set(false);
                     })
-                    on_close=Callback::new(move |_| set_sig_modal_open.set(false))
+                    on_close=Callback::new(move |_| {
+                        set_sig_modal_open.set(false);
+                        picking_cert_image.set(false);
+                    })
                 />
             </Show>
 

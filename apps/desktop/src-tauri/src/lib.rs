@@ -1,27 +1,36 @@
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "macos")]
+mod macos;
 mod printing;
 mod scanner;
 mod updater;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pdf_core::{
-    AddTextOptions, BookmarkItem, CompressOptions, CompressPreset, CompressionReport, CropMargins,
-    FormFieldInfo, HeaderFooterConfig, ImageExportFormat, NormPoint, NormalizedRect,
-    PageEditableContent, PageTransform, PdfError, PdfMetadata, PdfRenderCache, PdfSummary,
-    PreflightReport, RgbColor, SearchHit, SignatureInfo, SystemFontFamily, TemplateKind,
-    TextEditStyle, add_freehand_ink, add_header_footer_bates, add_highlight_rect, add_redact_rect,
-    add_stamp, add_sticky_note, add_text_annotation_rich, add_watermark, burst_pdf, compare_pdfs,
-    compress_pdf, create_sample_pdf, create_template_pdf, crop_pages, delete_pdf_image,
-    docx_to_pdf, edit_text_block_styled, export_pages_to_images, export_to_docx, export_to_html,
-    export_to_markdown, extract_text, fill_form_fields, find_and_replace_text, images_to_pdf,
+    AddTextOptions, AppearanceLabels, BookmarkItem, CertSignOptions, CompressOptions,
+    CompressPreset, CompressionReport, CropMargins, DocumentAnnotation, FormFieldInfo,
+    HeaderFooterConfig, ImageExportFormat, NewIdentity, NormPoint, NormalizedRect, OcrResult,
+    OcrStatus, PageEditableContent, PageTransform, PdfError, PdfMetadata, PdfRenderCache,
+    PdfSummary,
+    PreflightReport, RgbColor, SearchHit, SignatureExtractOptions, SignatureInfo, SigningIdentity,
+    SigningIdentityInfo, SigningTime, SystemFontFamily, TemplateKind, TextEditStyle,
+    add_freehand_ink, add_header_footer_bates, add_highlight_rect, add_redact_rect, add_stamp,
+    add_sticky_note, add_text_annotation_rich, add_watermark, burst_pdf, compare_pdfs,
+    compress_pdf, create_identity_pkcs12, create_sample_pdf, create_template_pdf, crop_pages,
+    delete_annotation, delete_pdf_image, docx_to_pdf, edit_text_block_styled,
+    export_pages_to_images, export_to_docx, export_to_html, export_to_markdown,
+    extract_signature_image, extract_text, fill_form_fields, find_and_replace_text, images_to_pdf,
     insert_blank_page, insert_file_pages_after, insert_image_on_page, inspect_page_elements,
-    inspect_pdf, inspect_signatures, list_bookmarks, list_form_fields, list_system_fonts,
-    merge_pdfs, parse_page_ranges, preflight_audit, protect_pdf, read_image_preview_png,
-    reorder_and_transform, replace_pdf_image, requires_password, sanitize_metadata, search_text,
-    split_pdf, stamp_signature_png_pages, summarize_pdf, unlock_pdf, update_metadata,
+    inspect_pdf, inspect_signatures, list_annotations, list_bookmarks, list_form_fields,
+    list_system_fonts, merge_pdfs, ocr_pdf, ocr_status, parse_page_ranges, preflight_audit,
+    protect_pdf,
+    read_image_preview_png, reorder_and_transform, replace_pdf_image, requires_password,
+    sanitize_metadata, search_text, sign_pdf_with_certificate, split_pdf,
+    stamp_signature_png_pages, summarize_pdf, unlock_pdf, update_annotation, update_metadata,
+    write_identity_file,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -385,6 +394,14 @@ async fn cmd_compress_pdf(
     .map_err(|e| e.to_string())
 }
 
+/// Decode an image passed by the UI as a data URL or plain base64.
+fn decode_data_url(data: &str) -> Result<Vec<u8>, PdfError> {
+    let raw = data.split_once(',').map_or(data, |(_, b)| b);
+    STANDARD
+        .decode(raw)
+        .map_err(|e| PdfError::InvalidInput(format!("Invalid image data: {e}")))
+}
+
 #[tauri::command]
 async fn cmd_stamp_signature(
     input: String,
@@ -395,13 +412,7 @@ async fn cmd_stamp_signature(
     output: String,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let raw_b64 = signature_png_base64
-            .split_once(',')
-            .map(|(_, b)| b)
-            .unwrap_or(&signature_png_base64);
-        let png_bytes = STANDARD
-            .decode(raw_b64)
-            .map_err(|e| pdf_core::PdfError::InvalidInput(format!("Invalid PNG base64: {e}")))?;
+        let png_bytes = decode_data_url(&signature_png_base64)?;
         let target_pages = pages
             .filter(|p| !p.is_empty())
             .unwrap_or_else(|| vec![page]);
@@ -424,6 +435,108 @@ async fn cmd_inspect_signatures(path: String) -> Result<Vec<SignatureInfo>, Stri
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
+}
+
+/// Lift a signature off a photo or scan; returns a trimmed transparent PNG.
+#[tauri::command]
+async fn cmd_extract_signature_image(
+    image_base64: String,
+    options: SignatureExtractOptions,
+) -> Result<ImagePreviewDto, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cut = extract_signature_image(&decode_data_url(&image_base64)?, &options)?;
+        Ok::<_, PdfError>(ImagePreviewDto {
+            data_url: format!("data:image/png;base64,{}", STANDARD.encode(cut.png_bytes)),
+            width: cut.width,
+            height: cut.height,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_inspect_digital_id(
+    path: String,
+    password: String,
+) -> Result<SigningIdentityInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        SigningIdentity::from_pkcs12_file(&PathBuf::from(path), &password)?.info()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+/// Create a self-signed digital ID at the location picked in the save dialog.
+#[tauri::command]
+async fn cmd_create_digital_id(
+    details: NewIdentity,
+    password: String,
+    output: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let id = create_identity_pkcs12(&details, &password)?;
+        write_identity_file(&PathBuf::from(output), &id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CertSignRequest {
+    page: u32,
+    rect: Option<NormalizedRect>,
+    field_name: Option<String>,
+    reason: Option<String>,
+    location: Option<String>,
+    contact: Option<String>,
+    image_base64: Option<String>,
+    labels: AppearanceLabels,
+    lock_document: bool,
+    utc_offset_minutes: i32,
+}
+
+#[tauri::command]
+async fn cmd_sign_with_certificate(
+    input: String,
+    id_path: String,
+    password: String,
+    request: CertSignRequest,
+    output: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let identity = SigningIdentity::from_pkcs12_file(&PathBuf::from(id_path), &password)?;
+        let options = CertSignOptions {
+            page: request.page,
+            rect: request.rect,
+            field_name: request.field_name,
+            reason: request.reason,
+            location: request.location,
+            contact: request.contact,
+            image_png: request
+                .image_base64
+                .as_deref()
+                .map(decode_data_url)
+                .transpose()?,
+            show_details: true,
+            labels: request.labels,
+            lock_document: request.lock_document,
+            time: Some(SigningTime::now(request.utc_offset_minutes)),
+        };
+        sign_pdf_with_certificate(
+            &PathBuf::from(input),
+            &identity,
+            &options,
+            &PathBuf::from(output),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -579,6 +692,90 @@ async fn cmd_add_sticky_note(
             &comment,
             x,
             y,
+            &PathBuf::from(output),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_ocr_status() -> Result<OcrStatus, String> {
+    tauri::async_runtime::spawn_blocking(ocr_status)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_ocr_pdf(
+    input: String,
+    output: Option<String>,
+    pages: Option<Vec<u32>>,
+    lang: String,
+    dpi: u32,
+    engine: String,
+) -> Result<OcrResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let out_pb = output.map(PathBuf::from);
+        ocr_pdf(
+            &PathBuf::from(input),
+            out_pb.as_deref(),
+            pages.as_deref(),
+            &lang,
+            dpi,
+            &engine,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_list_annotations(path: String) -> Result<Vec<DocumentAnnotation>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_annotations(&PathBuf::from(path)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_update_annotation(
+    input: String,
+    page: u32,
+    annot_index: usize,
+    contents: Option<String>,
+    done: Option<bool>,
+    output: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        update_annotation(
+            &PathBuf::from(input),
+            page,
+            annot_index,
+            contents.as_deref(),
+            done,
+            &PathBuf::from(output),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_delete_annotation(
+    input: String,
+    page: u32,
+    annot_index: usize,
+    output: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        delete_annotation(
+            &PathBuf::from(input),
+            page,
+            annot_index,
             &PathBuf::from(output),
         )
     })
@@ -1285,6 +1482,8 @@ pub fn run() {
 
     builder
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            macos::install_menu(app.handle())?;
             #[cfg(not(target_os = "android"))]
             {
                 let show_item =
@@ -1383,8 +1582,22 @@ pub fn run() {
                     let _ = window.hide();
                     return;
                 }
-                let _ = (window, api);
-                cleanup_session_temp();
+                // Mac apps stay open without windows; the Dock icon brings the window back with
+                // its documents. A hidden full-screen window would leave an empty space behind.
+                #[cfg(target_os = "macos")]
+                {
+                    api.prevent_close();
+                    if window.is_fullscreen().unwrap_or(false) {
+                        let _ = window.set_fullscreen(false);
+                    } else {
+                        let _ = window.hide();
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (window, api);
+                    cleanup_session_temp();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1404,12 +1617,21 @@ pub fn run() {
             cmd_compress_pdf,
             cmd_stamp_signature,
             cmd_inspect_signatures,
+            cmd_extract_signature_image,
+            cmd_inspect_digital_id,
+            cmd_create_digital_id,
+            cmd_sign_with_certificate,
             cmd_add_text,
             cmd_add_highlight,
             cmd_add_redact,
             cmd_add_stamp,
             cmd_add_watermark,
             cmd_add_sticky_note,
+            cmd_ocr_status,
+            cmd_ocr_pdf,
+            cmd_list_annotations,
+            cmd_update_annotation,
+            cmd_delete_annotation,
             cmd_add_freehand_ink,
             cmd_crop_pages,
             cmd_add_header_footer_bates,
@@ -1453,14 +1675,20 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building Paperbat desktop application")
-        .run(|app, event| {
+        .run(|app, event| match event {
+            tauri::RunEvent::Exit => cleanup_session_temp(),
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } => show_main_window(app),
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            if let tauri::RunEvent::Opened { urls } = event {
+            tauri::RunEvent::Opened { urls } => {
                 let files: Vec<String> = urls
                     .into_iter()
                     .filter_map(|u| {
                         let s = u.as_str();
-                        s.strip_prefix("file://").map(|p| percent_decode(p))
+                        s.strip_prefix("file://").map(percent_decode)
                     })
                     .filter(|p| {
                         let lo = p.to_ascii_lowercase();
@@ -1478,6 +1706,8 @@ pub fn run() {
                     }
                 }
             }
-            let _ = (app, event);
+            _ => {
+                let _ = app;
+            }
         });
 }

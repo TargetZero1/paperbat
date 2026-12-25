@@ -322,6 +322,42 @@ pub fn add_highlight_rect(
     content.operations.push(Operation::new("Q", vec![]));
 
     doc.change_page_content(page_id, content.encode()?)?;
+
+    // Register a lightweight /Highlight annotation entry so the document Comments list can focus it.
+    let to_user = crate::page::displayed_to_user(&doc, page_id);
+    let (ux0, uy0) = crate::edit_in_place::mat_point(to_user, x_pt, y_pt);
+    let (ux1, uy1) = crate::edit_in_place::mat_point(to_user, x_pt + w_pt, y_pt + h_pt);
+    let annot_id = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Highlight",
+        "Rect" => vec![ux0.min(ux1).into(), uy0.min(uy1).into(), ux0.max(ux1).into(), uy0.max(uy1).into()],
+        "C" => vec![c.r.into(), c.g.into(), c.b.into()],
+        "F" => 4i64,
+    });
+    let (mut annots, annots_ref) = match doc
+        .get_object(page_id)
+        .ok()
+        .and_then(|o| o.as_dict().ok())
+        .and_then(|d| d.get(b"Annots").ok())
+    {
+        Some(Object::Array(arr)) => (arr.clone(), None),
+        Some(Object::Reference(r)) => (
+            doc.get_object(*r)
+                .ok()
+                .and_then(|o| o.as_array().ok())
+                .cloned()
+                .unwrap_or_default(),
+            Some(*r),
+        ),
+        _ => (Vec::new(), None),
+    };
+    annots.push(Object::Reference(annot_id));
+    if let Some(r) = annots_ref {
+        doc.objects.insert(r, Object::Array(annots));
+    } else if let Ok(pd) = doc.get_object_mut(page_id).and_then(Object::as_dict_mut) {
+        pd.set("Annots", Object::Array(annots));
+    }
+
     crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
 }

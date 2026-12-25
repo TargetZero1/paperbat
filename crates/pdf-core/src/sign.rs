@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::Path;
 
 /// Placement box expressed in normalized top-left coordinates (0.0..=1.0).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct NormalizedRect {
     /// Distance from left edge of page (0.0 = left, 1.0 = right)
     pub x: f32,
@@ -49,11 +49,19 @@ pub struct SignatureInfo {
     pub sub_filter: Option<String>,
     pub byte_range: Option<[u64; 4]>,
     pub covers_whole_document: bool,
-    /// "valid_digest" | "modified_after_signing" | "unsigned" | "unverifiable" | "corrupt"
+    /// "valid_digest" | "valid_revision" (intact, then updated and signed again) |
+    /// "modified_after_signing" | "signature_invalid" | "unsigned" | "unverifiable" | "corrupt"
     pub integrity_status: String,
     pub integrity_detail: String,
+    /// Whether the RSA/ECDSA signature matches the signer certificate; `None` if it cannot be
+    /// checked offline (unsupported algorithm or malformed certificate).
+    pub signature_verified: Option<bool>,
     pub certificate: Option<SignatureCertInfo>,
 }
+
+/// Digest matches but the file grew afterwards.
+const REVISION_INTACT: &str =
+    "Signed revision digest matches, but bytes were appended after the signature.";
 
 fn zlib_compress(data: &[u8]) -> Result<Vec<u8>> {
     let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
@@ -61,38 +69,9 @@ fn zlib_compress(data: &[u8]) -> Result<Vec<u8>> {
     Ok(enc.finish()?)
 }
 
-/// Stamp a transparent RGBA PNG signature onto one or more PDF pages, sharing one embedded
-/// `/SMask` + RGB `Image` XObject across all target pages.
-pub fn stamp_signature_png_pages(
-    input: &Path,
-    pages_1based: &[u32],
-    png_bytes: &[u8],
-    rect: NormalizedRect,
-    output: &Path,
-) -> Result<()> {
-    if pages_1based.is_empty() {
-        return Err(PdfError::InvalidInput(
-            "Select at least one page to sign".into(),
-        ));
-    }
-
-    let mut doc = Document::load(input)?;
-    let pages = doc.get_pages();
-    let total = pages.len() as u32;
-
-    let mut seen = HashSet::new();
-    let mut targets = Vec::with_capacity(pages_1based.len());
-    for &p in pages_1based {
-        if !seen.insert(p) {
-            continue;
-        }
-        let Some(&page_id) = pages.get(&p) else {
-            return Err(PdfError::PageOutOfRange { page: p, total });
-        };
-        targets.push(page_id);
-    }
-
-    let rgba = image::load_from_memory(png_bytes)?.to_rgba8();
+/// Embed an image as an RGB XObject with its alpha channel as `/SMask`. Returns id and pixel size.
+pub(crate) fn embed_rgba_image(doc: &mut Document, bytes: &[u8]) -> Result<(ObjectId, u32, u32)> {
+    let rgba = image::load_from_memory(bytes)?.to_rgba8();
     let img_w = rgba.width();
     let img_h = rgba.height();
     if img_w == 0 || img_h == 0 {
@@ -131,6 +110,41 @@ pub fn stamp_signature_png_pages(
         "SMask" => smask_id,
     };
     let img_id = doc.add_object(Stream::new(img_dict, rgb_compressed));
+    Ok((img_id, img_w, img_h))
+}
+
+/// Stamp a transparent RGBA PNG signature onto one or more PDF pages, sharing one embedded
+/// `/SMask` + RGB `Image` XObject across all target pages.
+pub fn stamp_signature_png_pages(
+    input: &Path,
+    pages_1based: &[u32],
+    png_bytes: &[u8],
+    rect: NormalizedRect,
+    output: &Path,
+) -> Result<()> {
+    if pages_1based.is_empty() {
+        return Err(PdfError::InvalidInput(
+            "Select at least one page to sign".into(),
+        ));
+    }
+
+    let mut doc = Document::load(input)?;
+    let pages = doc.get_pages();
+    let total = pages.len() as u32;
+
+    let mut seen = HashSet::new();
+    let mut targets = Vec::with_capacity(pages_1based.len());
+    for &p in pages_1based {
+        if !seen.insert(p) {
+            continue;
+        }
+        let Some(&page_id) = pages.get(&p) else {
+            return Err(PdfError::PageOutOfRange { page: p, total });
+        };
+        targets.push(page_id);
+    }
+
+    let (img_id, img_w, img_h) = embed_rgba_image(&mut doc, png_bytes)?;
     let img_name = format!("Sig{}", img_id.0);
 
     for page_id in targets {
@@ -192,14 +206,14 @@ pub fn stamp_signature_png(
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-struct DerNode<'a> {
-    tag: u8,
-    raw: &'a [u8],
-    content: &'a [u8],
+pub(crate) struct DerNode<'a> {
+    pub(crate) tag: u8,
+    pub(crate) raw: &'a [u8],
+    pub(crate) content: &'a [u8],
     indefinite: bool,
 }
 
-fn parse_der_one(bytes: &[u8], offset: usize) -> Option<(DerNode<'_>, usize)> {
+pub(crate) fn parse_der_one(bytes: &[u8], offset: usize) -> Option<(DerNode<'_>, usize)> {
     let &tag = bytes.get(offset)?;
     let &first_len = bytes.get(offset + 1)?;
     let (content_start, content_end, next_offset, indefinite) = if first_len < 0x80 {
@@ -257,7 +271,7 @@ fn parse_der_one(bytes: &[u8], offset: usize) -> Option<(DerNode<'_>, usize)> {
     ))
 }
 
-fn der_children(node: DerNode<'_>) -> Vec<DerNode<'_>> {
+pub(crate) fn der_children(node: DerNode<'_>) -> Vec<DerNode<'_>> {
     let mut out = Vec::new();
     let mut cur = 0usize;
     while cur < node.content.len() {
@@ -313,6 +327,7 @@ fn oid_display_name(oid: &str) -> String {
         "1.2.840.113549.1.1.11" => "SHA256withRSA".to_string(),
         "1.2.840.113549.1.1.12" => "SHA384withRSA".to_string(),
         "1.2.840.113549.1.1.13" => "SHA512withRSA".to_string(),
+        "1.2.840.10045.2.1" => "ECDSA".to_string(),
         "1.2.840.10045.4.3.2" => "SHA256withECDSA".to_string(),
         "1.2.840.10045.4.3.3" => "SHA384withECDSA".to_string(),
         "1.2.840.10045.4.3.4" => "SHA512withECDSA".to_string(),
@@ -335,7 +350,9 @@ fn decode_asn1_string(node: DerNode<'_>) -> String {
             // BMPString (UTF-16BE)
             let units: Vec<u16> = node
                 .content
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| u16::from_be_bytes([c[0], c[1]]))
                 .collect();
             String::from_utf16_lossy(&units)
@@ -423,7 +440,71 @@ fn extract_alg_oid(seq_node: DerNode<'_>) -> Option<String> {
     }
 }
 
+/// Details of a DER certificate, with the algorithms it was itself signed with.
+pub(crate) fn certificate_info(der: &[u8]) -> Option<SignatureCertInfo> {
+    let (node, _) = parse_der_one(der, 0)?;
+    parse_x509_cert(node, "", "")
+}
+
+/// `SubjectPublicKeyInfo` of a DER certificate.
+pub(crate) fn certificate_public_key(der: &[u8]) -> Option<Vec<u8>> {
+    let (node, _) = parse_der_one(der, 0)?;
+    let tbs = der_children(*der_children(node).first()?);
+    let off = usize::from(tbs.first()?.tag == 0xA0);
+    Some(tbs.get(off + 5)?.raw.to_vec())
+}
+
+/// Check an RSA PKCS#1 v1.5 or ECDSA (P-256, P-384) signature over `message`. `None` when the key
+/// or algorithm is not supported.
+pub(crate) fn verify_with_spki(
+    spki: &[u8],
+    digest_oid: &str,
+    sig_alg_oid: &str,
+    message: &[u8],
+    signature: &[u8],
+) -> Option<bool> {
+    use pkcs8::DecodePublicKey;
+    use rsa::signature::hazmat::PrehashVerifier;
+
+    // A combined algorithm (e.g. sha384WithRSA) names its own hash.
+    let hash = match sig_alg_oid {
+        "1.2.840.113549.1.1.11" | "1.2.840.10045.4.3.2" => "2.16.840.1.101.3.4.2.1",
+        "1.2.840.113549.1.1.12" | "1.2.840.10045.4.3.3" => "2.16.840.1.101.3.4.2.2",
+        "1.2.840.113549.1.1.13" | "1.2.840.10045.4.3.4" => "2.16.840.1.101.3.4.2.3",
+        "1.2.840.113549.1.1.1" => digest_oid,
+        _ => return None,
+    };
+    let prehash = match hash {
+        "2.16.840.1.101.3.4.2.1" => Sha256::digest(message).to_vec(),
+        "2.16.840.1.101.3.4.2.2" => Sha384::digest(message).to_vec(),
+        "2.16.840.1.101.3.4.2.3" => Sha512::digest(message).to_vec(),
+        _ => return None,
+    };
+    if sig_alg_oid.starts_with("1.2.840.113549.") {
+        let key = rsa::PublicKey::from_public_key_der(spki).ok()?;
+        let scheme = match hash {
+            "2.16.840.1.101.3.4.2.1" => rsa::Pkcs1v15Sign::new::<Sha256>(),
+            "2.16.840.1.101.3.4.2.2" => rsa::Pkcs1v15Sign::new::<Sha384>(),
+            _ => rsa::Pkcs1v15Sign::new::<Sha512>(),
+        };
+        return Some(key.verify(scheme, &prehash, signature).is_ok());
+    }
+    if let Ok(key) = p256::ecdsa::VerifyingKey::from_public_key_der(spki) {
+        return Some(
+            p256::ecdsa::Signature::from_der(signature)
+                .is_ok_and(|sig| key.verify_prehash(&prehash, &sig).is_ok()),
+        );
+    }
+    let key = p384::ecdsa::VerifyingKey::from_public_key_der(spki).ok()?;
+    Some(
+        p384::ecdsa::Signature::from_der(signature)
+            .is_ok_and(|sig| key.verify_prehash(&prehash, &sig).is_ok()),
+    )
+}
+
 struct ParsedCms {
+    /// Result of checking the signature over the signed attributes.
+    signature_verified: Option<bool>,
     cert: Option<SignatureCertInfo>,
     digest_oid: Option<String>,
     message_digest: Option<Vec<u8>>,
@@ -504,9 +585,8 @@ fn parse_x509_cert(
 }
 
 fn parse_cms_signed_data(raw: &[u8]) -> Option<ParsedCms> {
-    let end = raw.iter().rposition(|&b| b != 0).map(|i| i + 1)?;
-    let trimmed = &raw[..end];
-    let (root, _) = parse_der_one(trimmed, 0)?;
+    // `/Contents` is zero padded; the outer DER length tells where the structure ends.
+    let (root, _) = parse_der_one(raw, 0)?;
     if root.tag != 0x30 {
         return None;
     }
@@ -539,6 +619,9 @@ fn parse_cms_signed_data(raw: &[u8]) -> Option<ParsedCms> {
     let mut sig_alg_oid = None;
     let mut message_digest = None;
     let mut signing_time = None;
+    let mut signer_id: Option<DerNode<'_>> = None;
+    let mut signed_attrs: Option<DerNode<'_>> = None;
+    let mut signature: Option<DerNode<'_>> = None;
 
     if let Some(si_set) = signer_infos_node
         && let Some(signer_info) = der_children(si_set).into_iter().next()
@@ -546,6 +629,7 @@ fn parse_cms_signed_data(raw: &[u8]) -> Option<ParsedCms> {
     {
         let si_kids = der_children(signer_info);
         // SignerInfo: version, sid, digestAlgorithm, [0] signedAttrs, signatureAlgorithm, ...
+        signer_id = si_kids.get(1).copied();
         if let Some(d_alg) = si_kids.get(2) {
             digest_oid = extract_alg_oid(*d_alg);
         }
@@ -554,6 +638,7 @@ fn parse_cms_signed_data(raw: &[u8]) -> Option<ParsedCms> {
             && attrs.tag == 0xA0
         {
             cursor += 1;
+            signed_attrs = Some(*attrs);
             for attr in der_children(*attrs) {
                 if attr.tag != 0x30 {
                     continue;
@@ -586,7 +671,38 @@ fn parse_cms_signed_data(raw: &[u8]) -> Option<ParsedCms> {
         if let Some(s_alg) = si_kids.get(cursor) {
             sig_alg_oid = extract_alg_oid(*s_alg);
         }
+        signature = si_kids.get(cursor + 1).filter(|n| n.tag == 0x04).copied();
     }
+
+    // The certificate set is unordered: put the one named by the signer (issuer + serial) first.
+    if let Some(id) = signer_id
+        && id.tag == 0x30
+        && let [issuer, serial] = der_children(id)[..]
+        && let Some(pos) = cert_nodes.iter().position(|c| {
+            let Some(tbs) = der_children(*c).first().map(|n| der_children(*n)) else {
+                return false;
+            };
+            let off = usize::from(tbs.first().is_some_and(|n| n.tag == 0xA0));
+            tbs.get(off).is_some_and(|n| n.raw == serial.raw)
+                && tbs.get(off + 2).is_some_and(|n| n.raw == issuer.raw)
+        })
+    {
+        cert_nodes.swap(0, pos);
+    }
+
+    let signature_verified = (|| {
+        let attrs = signed_attrs.filter(|a| !a.indefinite)?;
+        // Signed attributes are hashed as an explicit SET, not under their stored [0] tag.
+        let mut message = attrs.raw.to_vec();
+        message[0] = 0x31;
+        verify_with_spki(
+            &certificate_public_key(cert_nodes.first()?.raw)?,
+            digest_oid.as_deref()?,
+            sig_alg_oid.as_deref()?,
+            &message,
+            signature?.content,
+        )
+    })();
 
     let cert = cert_nodes.into_iter().find_map(|c| {
         parse_x509_cert(
@@ -597,6 +713,7 @@ fn parse_cms_signed_data(raw: &[u8]) -> Option<ParsedCms> {
     });
 
     Some(ParsedCms {
+        signature_verified,
         cert,
         digest_oid,
         message_digest,
@@ -604,12 +721,14 @@ fn parse_cms_signed_data(raw: &[u8]) -> Option<ParsedCms> {
     })
 }
 
-fn decode_pdf_text_string(obj: &Object) -> Option<String> {
+pub(crate) fn decode_pdf_text_string(obj: &Object) -> Option<String> {
     match obj {
         Object::String(bytes, _) => {
             if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
                 let units: Vec<u16> = bytes[2..]
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| u16::from_be_bytes([c[0], c[1]]))
                     .collect();
                 Some(String::from_utf16_lossy(&units))
@@ -772,8 +891,11 @@ fn collect_sig_fields(
 /// Inspect digital signature (`/FT /Sig`) fields inside a PDF, extracting metadata, certificate
 /// properties, and verifying the CMS `messageDigest` over `/ByteRange` completely offline.
 pub fn inspect_signatures(path: &Path) -> Result<Vec<SignatureInfo>> {
-    let raw_pdf = std::fs::read(path)?;
-    let doc = Document::load_mem(&raw_pdf)?;
+    inspect_signatures_bytes(&std::fs::read(path)?)
+}
+
+pub(crate) fn inspect_signatures_bytes(raw_pdf: &[u8]) -> Result<Vec<SignatureInfo>> {
+    let doc = Document::load_mem(raw_pdf)?;
     let pages = doc.get_pages();
 
     let mut page_id_to_num = BTreeMap::new();
@@ -848,6 +970,7 @@ pub fn inspect_signatures(path: &Path) -> Result<Vec<SignatureInfo>> {
                 covers_whole_document: false,
                 integrity_status: "unsigned".to_string(),
                 integrity_detail: "Signature field has not been signed yet.".to_string(),
+                signature_verified: None,
                 certificate: None,
             });
             continue;
@@ -921,6 +1044,7 @@ pub fn inspect_signatures(path: &Path) -> Result<Vec<SignatureInfo>> {
                 covers_whole_document: false,
                 integrity_status: "unsigned".to_string(),
                 integrity_detail: "Signature dictionary has empty /Contents.".to_string(),
+                signature_verified: None,
                 certificate: None,
             });
             continue;
@@ -949,6 +1073,7 @@ pub fn inspect_signatures(path: &Path) -> Result<Vec<SignatureInfo>> {
             })
         });
 
+        let signature_verified = parsed_cms.as_ref().and_then(|c| c.signature_verified);
         let (integrity_status, integrity_detail) = match (byte_range, &parsed_cms) {
             (None, _) => (
                 "corrupt".to_string(),
@@ -963,18 +1088,27 @@ pub fn inspect_signatures(path: &Path) -> Result<Vec<SignatureInfo>> {
                 } else if let (Some(d_oid), Some(md)) =
                     (cms.digest_oid.as_deref(), cms.message_digest.as_deref())
                 {
-                    match verify_digest_over_range(&raw_pdf, br, d_oid, md) {
+                    match verify_digest_over_range(raw_pdf, br, d_oid, md) {
+                        Some(true) if signature_verified == Some(false) => (
+                            "signature_invalid".to_string(),
+                            "The signature does not match the signer's certificate.".to_string(),
+                        ),
                         Some(true) if covers_whole => (
                             "valid_digest".to_string(),
-                            "Signed byte-range digest matches. Offline check does not verify CA root trust or RSA/ECDSA signature math.".to_string(),
+                            if signature_verified == Some(true) {
+                                "Document unchanged since signing and signature matches the certificate. Trust in the issuing CA and revocation are not checked offline.".to_string()
+                            } else {
+                                "Signed byte-range digest matches. This signature algorithm cannot be checked offline.".to_string()
+                            },
                         ),
                         Some(true) => (
                             "modified_after_signing".to_string(),
-                            "Signed revision digest matches, but bytes were appended after the signature.".to_string(),
+                            REVISION_INTACT.to_string(),
                         ),
                         Some(false) => (
                             "modified_after_signing".to_string(),
-                            "Bytes inside the signed /ByteRange do not match the signature digest.".to_string(),
+                            "Bytes inside the signed /ByteRange do not match the signature digest."
+                                .to_string(),
                         ),
                         None => (
                             "unverifiable".to_string(),
@@ -1013,8 +1147,21 @@ pub fn inspect_signatures(path: &Path) -> Result<Vec<SignatureInfo>> {
             covers_whole_document: covers_whole,
             integrity_status,
             integrity_detail,
+            signature_verified,
             certificate,
         });
+    }
+
+    // Bytes after a signature are expected when a later signature covers them up to the end.
+    let last_signature_intact = results.iter().any(|s| s.integrity_status == "valid_digest");
+    if last_signature_intact {
+        for s in &mut results {
+            let intact = s.integrity_detail == REVISION_INTACT;
+            if intact {
+                s.integrity_status = "valid_revision".to_string();
+                s.integrity_detail = "The signed revision is intact. The document was updated afterwards and signed again.".to_string();
+            }
+        }
     }
 
     Ok(results)

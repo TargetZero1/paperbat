@@ -1,6 +1,6 @@
 [package]
 name = "paperbat-ui"
-version = "1.1.4"
+version = "1.1.5"
 edition = "2024"
 license = "MIT"
 description = "Paperbat — 100% Pure-Rust WebAssembly (Leptos) frontend for the Tauri 2 Desktop PDF Studio"
@@ -28,6 +28,9 @@ web-sys = { version = "0.3", features = [
     "TextMetrics",
     "DomRect",
     "KeyboardEvent",
+    "KeyboardEventInit",
+    "Event",
+    "HtmlDocument",
     "MouseEvent",
     "PointerEvent",
     "WheelEvent",
@@ -44,6 +47,7 @@ web-sys = { version = "0.3", features = [
     "File",
     "FileList",
     "FileReader",
+    "HtmlImageElement",
 ] }
 
 [profile.release]

@@ -1827,3 +1827,173 @@ fn insert_file_pages_after_supports_pdf_image_and_docx() {
     assert_eq!(inspect_pdf(&out_append_docx).expect("m3").page_count, 6);
     render_page_png(&out_append_docx, 6, 0.4).expect("render appended docx page");
 }
+
+#[test]
+fn document_annotations_list_update_and_delete_roundtrip() {
+    let base = temp_path("annot_base.pdf");
+    let with_note = temp_path("annot_note.pdf");
+    let with_hl = temp_path("annot_hl.pdf");
+    let with_ink = temp_path("annot_ink.pdf");
+    let updated = temp_path("annot_updated.pdf");
+    let deleted = temp_path("annot_deleted.pdf");
+
+    create_sample_pdf(&base, 2).expect("sample 2p");
+
+    pdf_core::add_sticky_note(
+        &base,
+        1,
+        "Reviewer",
+        "Initial review note",
+        0.2,
+        0.3,
+        &with_note,
+    )
+    .expect("add sticky note");
+
+    pdf_core::add_highlight_rect(
+        &with_note,
+        1,
+        NormalizedRect {
+            x: 0.1,
+            y: 0.4,
+            width: 0.3,
+            height: 0.05,
+        },
+        RgbColor {
+            r: 1.0,
+            g: 0.9,
+            b: 0.2,
+        },
+        &with_hl,
+    )
+    .expect("add highlight");
+
+    let strokes = vec![vec![
+        pdf_core::NormPoint { x: 0.15, y: 0.55 },
+        pdf_core::NormPoint { x: 0.45, y: 0.60 },
+    ]];
+    pdf_core::add_freehand_ink(
+        &with_hl,
+        2,
+        &strokes,
+        2.5,
+        RgbColor {
+            r: 0.9,
+            g: 0.2,
+            b: 0.2,
+        },
+        &with_ink,
+    )
+    .expect("add ink");
+
+    let list = pdf_core::list_annotations(&with_ink).expect("list annotations");
+    assert_eq!(list.len(), 3, "expected 3 annotations, got {list:?}");
+
+    let comment = list
+        .iter()
+        .find(|a| a.kind == "comment")
+        .expect("comment entry");
+    assert_eq!(comment.page, 1);
+    assert_eq!(comment.contents, "Initial review note");
+    assert!(!comment.done);
+
+    let drawings: Vec<_> = list.iter().filter(|a| a.kind == "drawing").collect();
+    assert_eq!(drawings.len(), 2, "expected highlight + ink drawings");
+    assert!(drawings.iter().any(|d| d.page == 1 && d.subtype == "Highlight"));
+    assert!(drawings.iter().any(|d| d.page == 2 && d.subtype == "Ink"));
+
+    pdf_core::update_annotation(
+        &with_ink,
+        comment.page,
+        comment.annot_index,
+        Some("Updated note text"),
+        Some(true),
+        &updated,
+    )
+    .expect("update comment");
+
+    let list_after_update = pdf_core::list_annotations(&updated).expect("list updated");
+    let updated_comment = list_after_update
+        .iter()
+        .find(|a| a.kind == "comment")
+        .expect("updated comment entry");
+    assert_eq!(updated_comment.contents, "Updated note text");
+    assert!(updated_comment.done);
+
+    pdf_core::delete_annotation(
+        &updated,
+        updated_comment.page,
+        updated_comment.annot_index,
+        &deleted,
+    )
+    .expect("delete comment");
+
+    let list_after_delete = pdf_core::list_annotations(&deleted).expect("list deleted");
+    assert_eq!(list_after_delete.len(), 2);
+    assert!(list_after_delete.iter().all(|a| a.kind == "drawing"));
+}
+
+#[test]
+fn ocr_parsers_handle_tesseract_tsv_and_windows_json() {
+    let tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n\
+5\t1\t1\t1\t1\t1\t100\t200\t120\t40\t96.5\tPaperbat\n\
+5\t1\t1\t1\t1\t2\t240\t200\t80\t40\t94.0\tOCR\n\
+5\t1\t1\t1\t2\t1\t100\t260\t140\t36\t91.2\tTest\n";
+    let (txt, words) = pdf_core::parse_tesseract_tsv(tsv, 1000, 1000);
+    assert_eq!(txt, "Paperbat OCR\nTest");
+    assert_eq!(words.len(), 3);
+    assert!((words[0].x - 0.1).abs() < 0.001);
+    assert!((words[0].y - 0.2).abs() < 0.001);
+    assert!((words[0].width - 0.12).abs() < 0.001);
+    assert_eq!(words[0].confidence, Some(96.5));
+
+    let win_json = r#"{"lines":[{"text":"Hello Paperbat","words":[{"text":"Hello","x":50,"y":100,"w":90,"h":30},{"text":"Paperbat","x":150,"y":100,"w":140,"h":30}]}]}"#;
+    let (wtxt, wwords) = pdf_core::parse_windows_ocr_json(win_json, 1000, 1000);
+    assert_eq!(wtxt, "Hello Paperbat");
+    assert_eq!(wwords.len(), 2);
+    assert!((wwords[1].x - 0.15).abs() < 0.001);
+    assert!((wwords[1].width - 0.14).abs() < 0.001);
+}
+
+#[test]
+fn offline_ocr_makes_image_only_pdf_searchable() {
+    let status = pdf_core::ocr_status();
+    assert!(
+        status.available,
+        "expected an offline OCR engine (tesseract or Windows OCR) to be available"
+    );
+
+    let src_pdf = temp_path("ocr_src.pdf");
+    let png_path = temp_path("ocr_page1.png");
+    let img_pdf = temp_path("ocr_image_only.pdf");
+    let out_pdf = temp_path("ocr_searchable.pdf");
+
+    create_sample_pdf(&src_pdf, 1).expect("sample pdf");
+    let rendered = render_page_png(&src_pdf, 1, 2.5).expect("render page png");
+    std::fs::write(&png_path, &rendered.png_bytes).expect("write png");
+    pdf_core::images_to_pdf(&[png_path], &img_pdf).expect("build image-only pdf");
+
+    let before_txt = pdf_core::extract_text(&img_pdf, Some(&[1])).expect("extract before ocr");
+    assert!(
+        before_txt.trim().is_empty(),
+        "expected image-only PDF to have no text before OCR, got {before_txt:?}"
+    );
+
+    let res = pdf_core::ocr_pdf(&img_pdf, Some(&out_pdf), Some(&[1]), "eng", 200, "auto")
+        .expect("run offline ocr");
+    assert_eq!(res.pages_processed, 1);
+    assert!(res.total_words > 0, "expected OCR words > 0, got {res:?}");
+    assert!(
+        res.text.to_ascii_lowercase().contains("paperbat")
+            || res.text.to_ascii_lowercase().contains("page"),
+        "expected recognized text to include Paperbat or Page, got {:?}",
+        res.text
+    );
+
+    let hits = search_text(&out_pdf, "Paperbat").expect("search searchable pdf");
+    assert!(
+        !hits.is_empty(),
+        "expected search_text to find 'Paperbat' in OCR output PDF (text was {:?})",
+        pdf_core::extract_text(&out_pdf, Some(&[1]))
+    );
+}

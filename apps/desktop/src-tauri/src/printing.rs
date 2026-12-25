@@ -1,4 +1,6 @@
-use pdf_core::{ImageExportFormat, export_pages_to_images, inspect_pdf, parse_page_ranges};
+#[cfg(target_os = "windows")]
+use pdf_core::{ImageExportFormat, export_pages_to_images};
+use pdf_core::{inspect_pdf, parse_page_ranges};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -345,6 +347,7 @@ fn print_pdf_blocking(opts: PrintJobOptions) -> Result<u32, String> {
     )?;
 
     let copies = opts.copies.clamp(1, 99);
+    #[cfg(target_os = "windows")]
     let dpi = opts.dpi.unwrap_or(200).clamp(150, 300);
     let orientation = match opts.orientation.trim().to_ascii_lowercase().as_str() {
         "portrait" => "portrait",

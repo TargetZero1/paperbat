@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod annotate;
+pub mod cert_sign;
 pub mod compress;
 pub mod convert;
 pub mod edit_in_place;
@@ -8,13 +9,17 @@ pub mod export_docs;
 pub mod fonts;
 pub mod forms_bookmarks;
 pub mod inspect;
+pub mod layout;
+pub mod ocr;
 pub mod organize;
 mod page;
 pub mod pro_tools;
 pub mod protect;
 pub mod redact;
 pub mod render;
+pub mod rtl;
 pub mod sign;
+pub mod signature_image;
 
 use thiserror::Error;
 
@@ -43,6 +48,9 @@ pub enum PdfError {
 
     #[error("Password required to open encrypted PDF")]
     PasswordRequired,
+
+    #[error("Wrong password for this digital ID file")]
+    WrongIdPassword,
 }
 
 pub type Result<T> = std::result::Result<T, PdfError>;
@@ -90,6 +98,10 @@ pub use annotate::{
     AddTextOptions, RgbColor, add_highlight_rect, add_stamp, add_text_annotation,
     add_text_annotation_rich, add_text_annotation_styled, add_watermark,
 };
+pub use cert_sign::{
+    AppearanceLabels, CertSignOptions, NewIdentity, SigningIdentity, SigningIdentityInfo,
+    SigningTime, create_identity_pkcs12, sign_pdf_with_certificate, write_identity_file,
+};
 pub use compress::{CompressOptions, CompressPreset, CompressionReport, compress_pdf};
 pub use convert::{create_sample_pdf, docx_to_pdf, images_to_pdf};
 pub use edit_in_place::{
@@ -108,14 +120,19 @@ pub use inspect::{
     PageInfo, PdfMetadata, SearchHit, extract_text, inspect_pdf, requires_password, search_text,
     unlock_pdf,
 };
+pub use ocr::{
+    OcrPageResult, OcrResult, OcrStatus, OcrWord, ocr_pdf, ocr_status, parse_tesseract_tsv,
+    parse_windows_ocr_json,
+};
 pub use organize::{
     PageTransform, insert_file_pages_after, merge_pdfs, parse_page_ranges, reorder_and_transform,
     rotate_pages, split_pdf,
 };
 pub use pro_tools::{
-    CompareReport, CropMargins, HeaderFooterConfig, NormPoint, PdfSummary, TemplateKind,
-    add_freehand_ink, add_header_footer_bates, add_sticky_note, compare_pdfs, create_template_pdf,
-    crop_pages, sanitize_metadata, summarize_pdf, update_metadata,
+    CompareReport, CropMargins, DocumentAnnotation, HeaderFooterConfig, NormPoint, PdfSummary,
+    TemplateKind, add_freehand_ink, add_header_footer_bates, add_sticky_note, compare_pdfs,
+    create_template_pdf, crop_pages, delete_annotation, list_annotations, sanitize_metadata,
+    summarize_pdf, update_annotation, update_metadata,
 };
 pub use protect::protect_pdf;
 pub use redact::add_redact_rect;
@@ -127,3 +144,4 @@ pub use sign::{
     NormalizedRect, SignatureCertInfo, SignatureInfo, inspect_signatures, stamp_signature_png,
     stamp_signature_png_pages,
 };
+pub use signature_image::{ExtractedSignature, SignatureExtractOptions, extract_signature_image};

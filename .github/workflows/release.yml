@@ -104,7 +104,8 @@ jobs:
             libfuse2 \
             patchelf \
             fakeroot \
-            dpkg
+            dpkg \
+            zsync
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
@@ -118,11 +119,12 @@ jobs:
         env:
           RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/paperbat"
         run: cargo tauri build --bundles deb,appimage
-      - name: Collect Linux packages
+      - name: Collect Linux packages and generate AppImage zsync metadata
         run: |
           mkdir -p assets
           cp target/release/bundle/deb/*.deb assets/
-          cp target/release/bundle/appimage/*.AppImage assets/
+          IN_APPIMAGE="$(ls target/release/bundle/appimage/*.AppImage | head -n 1)"
+          bash scripts/package-appimage.sh "$IN_APPIMAGE" assets
       - uses: actions/upload-artifact@v7
         with:
           name: desktop-linux

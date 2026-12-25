@@ -1,9 +1,9 @@
 use crate::edit_in_place::{mat_point, norm_rect_to_pdf, page_rotation};
 use crate::page::{begin_overlay, displayed_size, displayed_to_user, winansi};
-use crate::{PdfError, Result, RgbColor, extract_text, render_page_png};
+use crate::{NormalizedRect, PdfError, Result, RgbColor, extract_text, render_page_png};
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use lopdf::{
-    Document, Object, ObjectId, Stream,
+    Document, Object, ObjectId, Stream, StringFormat,
     content::{Content, Operation},
     dictionary,
 };
@@ -11,6 +11,395 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NOTE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DocumentAnnotation {
+    pub id: String,
+    pub page: u32,
+    pub annot_index: usize,
+    pub subtype: String,
+    pub kind: String,
+    pub author: String,
+    pub contents: String,
+    pub done: bool,
+    pub rect: NormalizedRect,
+    pub color: RgbColor,
+}
+
+fn invert_affine(m: [f32; 6]) -> [f32; 6] {
+    let [a, b, c, d, e, f] = m;
+    let det = a * d - b * c;
+    if det.abs() < 1e-6 {
+        return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    }
+    let inv = 1.0 / det;
+    let ia = d * inv;
+    let ib = -b * inv;
+    let ic = -c * inv;
+    let id = a * inv;
+    [ia, ib, ic, id, -(ia * e + ic * f), -(ib * e + id * f)]
+}
+
+fn encode_pdf_text_string(s: &str) -> Object {
+    if s.is_ascii() {
+        lopdf::text_string(s)
+    } else {
+        let mut bytes = Vec::with_capacity(2 + s.len() * 2);
+        bytes.extend_from_slice(&[0xFE, 0xFF]);
+        for u in s.encode_utf16() {
+            bytes.extend_from_slice(&u.to_be_bytes());
+        }
+        Object::String(bytes, StringFormat::Hexadecimal)
+    }
+}
+
+fn decode_pdf_text_string(obj: &Object) -> String {
+    let Object::String(bytes, _) = obj else {
+        return String::new();
+    };
+    if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 2 {
+        let mut u16s = Vec::with_capacity((bytes.len() - 2) / 2);
+        let mut i = 2;
+        while i + 1 < bytes.len() {
+            u16s.push(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+            i += 2;
+        }
+        return String::from_utf16_lossy(&u16s);
+    }
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    bytes.iter().map(|&b| b as char).collect()
+}
+
+fn num_f32(obj: &Object) -> Option<f32> {
+    match obj {
+        Object::Real(f) => Some(*f as f32),
+        Object::Integer(i) => Some(*i as f32),
+        _ => None,
+    }
+}
+
+fn get_page_annots(doc: &Document, page_id: ObjectId) -> (Vec<Object>, Option<ObjectId>) {
+    let Ok(pd) = doc.get_object(page_id).and_then(Object::as_dict) else {
+        return (Vec::new(), None);
+    };
+    match pd.get(b"Annots").ok() {
+        Some(Object::Array(arr)) => (arr.clone(), None),
+        Some(Object::Reference(r)) => {
+            let arr = doc
+                .get_object(*r)
+                .ok()
+                .and_then(|o| o.as_array().ok())
+                .cloned()
+                .unwrap_or_default();
+            (arr, Some(*r))
+        }
+        _ => (Vec::new(), None),
+    }
+}
+
+fn set_page_annots(
+    doc: &mut Document,
+    page_id: ObjectId,
+    annots_ref: Option<ObjectId>,
+    annots: Vec<Object>,
+) {
+    if let Some(ref_id) = annots_ref {
+        doc.objects.insert(ref_id, Object::Array(annots));
+    } else if let Ok(pd) = doc.get_object_mut(page_id).and_then(Object::as_dict_mut) {
+        pd.set("Annots", Object::Array(annots));
+    }
+}
+
+/// List all non-link, non-widget, non-popup annotations (comments and drawings) across the PDF.
+pub fn list_annotations(input: &Path) -> Result<Vec<DocumentAnnotation>> {
+    let doc = Document::load(input)?;
+    let pages = doc.get_pages();
+    let mut out = Vec::new();
+
+    for (page_num, page_id) in pages {
+        let (annots, _) = get_page_annots(&doc, page_id);
+        let (page_w, page_h) = displayed_size(&doc, page_id);
+        let user_to_disp = invert_affine(displayed_to_user(&doc, page_id));
+
+        for (annot_index, entry) in annots.iter().enumerate() {
+            let dict = match entry {
+                Object::Reference(r) => doc.get_object(*r).ok().and_then(|o| o.as_dict().ok()),
+                Object::Dictionary(d) => Some(d),
+                _ => None,
+            };
+            let Some(dict) = dict else { continue };
+
+            let subtype = dict
+                .get(b"Subtype")
+                .ok()
+                .and_then(|o| o.as_name().ok())
+                .map(|n| String::from_utf8_lossy(n).into_owned())
+                .unwrap_or_default();
+            if matches!(subtype.as_str(), "Link" | "Widget" | "Popup" | "") {
+                continue;
+            }
+
+            let raw_rect = dict
+                .get(b"Rect")
+                .ok()
+                .and_then(|o| match o {
+                    Object::Reference(r) => doc.get_object(*r).ok(),
+                    other => Some(other),
+                })
+                .and_then(|o| o.as_array().ok());
+            let Some(rect_arr) = raw_rect else { continue };
+            if rect_arr.len() != 4 {
+                continue;
+            }
+            let (Some(ux0), Some(uy0), Some(ux1), Some(uy1)) = (
+                num_f32(&rect_arr[0]),
+                num_f32(&rect_arr[1]),
+                num_f32(&rect_arr[2]),
+                num_f32(&rect_arr[3]),
+            ) else {
+                continue;
+            };
+            let (dx0, dy0) = mat_point(user_to_disp, ux0, uy0);
+            let (dx1, dy1) = mat_point(user_to_disp, ux1, uy1);
+            let min_x = dx0.min(dx1);
+            let max_x = dx0.max(dx1);
+            let min_y = dy0.min(dy1);
+            let max_y = dy0.max(dy1);
+            let nx = (min_x / page_w).clamp(0.0, 0.985);
+            let ny = ((page_h - max_y) / page_h).clamp(0.0, 0.985);
+            let nw = ((max_x - min_x) / page_w).clamp(0.015, (1.0 - nx).max(0.015));
+            let nh = ((max_y - min_y) / page_h).clamp(0.015, (1.0 - ny).max(0.015));
+
+            let contents = dict
+                .get(b"Contents")
+                .ok()
+                .and_then(|o| match o {
+                    Object::Reference(r) => doc.get_object(*r).ok(),
+                    other => Some(other),
+                })
+                .map(decode_pdf_text_string)
+                .unwrap_or_default();
+            let author = dict
+                .get(b"T")
+                .ok()
+                .and_then(|o| match o {
+                    Object::Reference(r) => doc.get_object(*r).ok(),
+                    other => Some(other),
+                })
+                .map(decode_pdf_text_string)
+                .unwrap_or_default();
+
+            let color = dict
+                .get(b"C")
+                .ok()
+                .and_then(|o| o.as_array().ok())
+                .and_then(|arr| {
+                    if arr.len() >= 3 {
+                        Some(RgbColor {
+                            r: num_f32(&arr[0])?.clamp(0.0, 1.0),
+                            g: num_f32(&arr[1])?.clamp(0.0, 1.0),
+                            b: num_f32(&arr[2])?.clamp(0.0, 1.0),
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(RgbColor {
+                    r: 0.98,
+                    g: 0.78,
+                    b: 0.14,
+                });
+
+            let state_done = dict
+                .get(b"State")
+                .ok()
+                .map(decode_pdf_text_string)
+                .is_some_and(|s| s.eq_ignore_ascii_case("Completed"));
+            let pb_done = dict
+                .get(b"PBState")
+                .ok()
+                .map(decode_pdf_text_string)
+                .is_some_and(|s| s.eq_ignore_ascii_case("Done"));
+
+            let is_comment = matches!(subtype.as_str(), "Text" | "FreeText" | "Caret")
+                || !contents.trim().is_empty();
+            let kind = if is_comment { "comment" } else { "drawing" }.to_string();
+
+            out.push(DocumentAnnotation {
+                id: format!("p{page_num}-a{annot_index}"),
+                page: page_num,
+                annot_index,
+                subtype,
+                kind,
+                author,
+                contents,
+                done: state_done || pb_done,
+                rect: NormalizedRect {
+                    x: nx,
+                    y: ny,
+                    width: nw,
+                    height: nh,
+                },
+                color,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Update an annotation's text content and/or done status.
+pub fn update_annotation(
+    input: &Path,
+    page_1based: u32,
+    annot_index: usize,
+    contents: Option<&str>,
+    done: Option<bool>,
+    output: &Path,
+) -> Result<()> {
+    let mut doc = Document::load(input)?;
+    let pages = doc.get_pages();
+    let total = pages.len() as u32;
+    let Some(&page_id) = pages.get(&page_1based) else {
+        return Err(PdfError::PageOutOfRange {
+            page: page_1based,
+            total,
+        });
+    };
+    let (mut annots, annots_ref) = get_page_annots(&doc, page_id);
+    if annot_index >= annots.len() {
+        return Err(PdfError::InvalidInput(format!(
+            "Annotation index {annot_index} out of range on page {page_1based}"
+        )));
+    }
+    let apply = |dict: &mut lopdf::Dictionary| {
+        if let Some(txt) = contents {
+            dict.set("Contents", encode_pdf_text_string(txt));
+        }
+        if let Some(is_done) = done {
+            dict.set("StateModel", lopdf::text_string("Marked"));
+            dict.set(
+                "State",
+                lopdf::text_string(if is_done { "Completed" } else { "None" }),
+            );
+            dict.set(
+                "PBState",
+                lopdf::text_string(if is_done { "Done" } else { "Open" }),
+            );
+        }
+    };
+    match annots[annot_index].clone() {
+        Object::Reference(r) => {
+            if let Ok(d) = doc.get_object_mut(r).and_then(Object::as_dict_mut) {
+                apply(d);
+            } else {
+                return Err(PdfError::InvalidInput(
+                    "Annotation object is not a dictionary".into(),
+                ));
+            }
+        }
+        Object::Dictionary(mut d) => {
+            apply(&mut d);
+            annots[annot_index] = Object::Dictionary(d);
+            set_page_annots(&mut doc, page_id, annots_ref, annots);
+        }
+        _ => {
+            return Err(PdfError::InvalidInput(
+                "Unsupported annotation object".into(),
+            ));
+        }
+    }
+    crate::save_doc_atomic(&mut doc, output)?;
+    Ok(())
+}
+
+/// Delete an annotation from `/Annots` and remove its matching `/PBNote` fallback badge if present.
+pub fn delete_annotation(
+    input: &Path,
+    page_1based: u32,
+    annot_index: usize,
+    output: &Path,
+) -> Result<()> {
+    let mut doc = Document::load(input)?;
+    let pages = doc.get_pages();
+    let total = pages.len() as u32;
+    let Some(&page_id) = pages.get(&page_1based) else {
+        return Err(PdfError::PageOutOfRange {
+            page: page_1based,
+            total,
+        });
+    };
+    let (mut annots, annots_ref) = get_page_annots(&doc, page_id);
+    if annot_index >= annots.len() {
+        return Err(PdfError::InvalidInput(format!(
+            "Annotation index {annot_index} out of range on page {page_1based}"
+        )));
+    }
+    let removed = annots.remove(annot_index);
+    let note_tag = match &removed {
+        Object::Reference(r) => doc
+            .get_object(*r)
+            .ok()
+            .and_then(|o| o.as_dict().ok())
+            .and_then(|d| d.get(b"PBNoteId").ok())
+            .map(decode_pdf_text_string),
+        Object::Dictionary(d) => d.get(b"PBNoteId").ok().map(decode_pdf_text_string),
+        _ => None,
+    }
+    .filter(|s| !s.is_empty());
+
+    set_page_annots(&mut doc, page_id, annots_ref, annots);
+
+    if let Some(tag) = note_tag
+        && let Ok(content) = doc.get_and_decode_page_content(page_id)
+    {
+        let mut filtered = Vec::with_capacity(content.operations.len());
+        let mut skip_depth: usize = 0;
+        for op in content.operations {
+            if skip_depth > 0 {
+                if op.operator == "BDC" || op.operator == "BMC" {
+                    skip_depth += 1;
+                } else if op.operator == "EMC" {
+                    skip_depth -= 1;
+                }
+                continue;
+            }
+            if op.operator == "BDC"
+                && op
+                    .operands
+                    .first()
+                    .and_then(|o| o.as_name().ok())
+                    .is_some_and(|n| n == b"PBNote")
+                && op
+                    .operands
+                    .get(1)
+                    .and_then(|o| o.as_dict().ok())
+                    .and_then(|d| d.get(b"Id").ok())
+                    .map(decode_pdf_text_string)
+                    .is_some_and(|id| id == tag)
+            {
+                skip_depth = 1;
+                continue;
+            }
+            filtered.push(op);
+        }
+        let next_content = Content {
+            operations: filtered,
+        };
+        let _ = doc.change_page_content(page_id, next_content.encode()?);
+    }
+
+    doc.prune_objects();
+    crate::save_doc_atomic(&mut doc, output)?;
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct NormPoint {
@@ -190,39 +579,39 @@ pub fn add_sticky_note(
     let to_user = displayed_to_user(&doc, page_id);
     let (ax, ay) = mat_point(to_user, x_pt, y_pt);
     let (bx, by) = mat_point(to_user, x_pt + 18.0, y_pt + 18.0);
+    let note_tag = format!(
+        "PBNote-{}-{}",
+        std::process::id(),
+        NOTE_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
     let annot_id = doc.add_object(dictionary! {
         "Type" => "Annot",
         "Subtype" => "Text",
         "Rect" => vec![ax.min(bx).into(), ay.min(by).into(), ax.max(bx).into(), ay.max(by).into()],
-        "Contents" => lopdf::text_string(comment),
-        "T" => lopdf::text_string(if author.trim().is_empty() { "Paperbat" } else { author }),
+        "Contents" => encode_pdf_text_string(comment),
+        "T" => encode_pdf_text_string(if author.trim().is_empty() { "Paperbat" } else { author }),
         "Name" => "Comment",
         "C" => vec![1.0.into(), 0.82.into(), 0.12.into()],
+        "PBNoteId" => lopdf::text_string(&note_tag),
     });
 
     // Attach to page's /Annots array
-    let existing_annots = {
-        let pd = doc.get_object(page_id)?.as_dict()?;
-        match pd.get(b"Annots").ok() {
-            Some(Object::Array(arr)) => arr.clone(),
-            Some(Object::Reference(r)) => doc
-                .get_object(*r)
-                .ok()
-                .and_then(|o| o.as_array().ok())
-                .cloned()
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        }
-    };
-    let mut annots = existing_annots;
+    let (mut annots, annots_ref) = get_page_annots(&doc, page_id);
     annots.push(Object::Reference(annot_id));
-    if let Ok(pd) = doc.get_object_mut(page_id).and_then(Object::as_dict_mut) {
-        pd.set("Annots", Object::Array(annots));
-    }
+    set_page_annots(&mut doc, page_id, annots_ref, annots);
 
-    // Also render a clean visible amber sticky-note icon badge so every viewer displays it
+    // Also render a clean visible amber sticky-note icon badge wrapped in a marked-content tag
     let font = ensure_font(&mut doc, page_id, true)?;
     let mut content = begin_overlay(&doc, page_id)?;
+    content.operations.push(Operation::new(
+        "BDC",
+        vec![
+            Object::Name(b"PBNote".to_vec()),
+            Object::Dictionary(dictionary! {
+                "Id" => lopdf::text_string(&note_tag),
+            }),
+        ],
+    ));
     content.operations.push(Operation::new(
         "rg",
         vec![0.98.into(), 0.78.into(), 0.14.into()],
@@ -261,6 +650,7 @@ pub fn add_sticky_note(
         .operations
         .push(Operation::new("Tj", vec![winansi("!")]));
     content.operations.push(Operation::new("ET", vec![]));
+    content.operations.push(Operation::new("EMC", vec![]));
     content.operations.push(Operation::new("Q", vec![]));
 
     doc.change_page_content(page_id, content.encode()?)?;
@@ -305,6 +695,11 @@ pub fn add_freehand_ink(
     content.operations.push(Operation::new("J", vec![1.into()])); // round cap
     content.operations.push(Operation::new("j", vec![1.into()])); // round join
 
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+
     for stroke in strokes {
         if stroke.len() < 2 {
             continue;
@@ -312,12 +707,20 @@ pub fn add_freehand_ink(
         let first = stroke[0];
         let fx = first.x.clamp(0.0, 1.0) * page_w;
         let fy = (1.0 - first.y.clamp(0.0, 1.0)) * page_h;
+        min_x = min_x.min(fx);
+        max_x = max_x.max(fx);
+        min_y = min_y.min(fy);
+        max_y = max_y.max(fy);
         content
             .operations
             .push(Operation::new("m", vec![fx.into(), fy.into()]));
         for pt in &stroke[1..] {
             let px = pt.x.clamp(0.0, 1.0) * page_w;
             let py = (1.0 - pt.y.clamp(0.0, 1.0)) * page_h;
+            min_x = min_x.min(px);
+            max_x = max_x.max(px);
+            min_y = min_y.min(py);
+            max_y = max_y.max(py);
             content
                 .operations
                 .push(Operation::new("l", vec![px.into(), py.into()]));
@@ -327,6 +730,28 @@ pub fn add_freehand_ink(
     content.operations.push(Operation::new("Q", vec![]));
 
     doc.change_page_content(page_id, content.encode()?)?;
+
+    if min_x <= max_x && min_y <= max_y {
+        let pad = (width * 0.5).max(3.0);
+        let to_user = displayed_to_user(&doc, page_id);
+        let (ux0, uy0) = mat_point(to_user, (min_x - pad).max(0.0), (min_y - pad).max(0.0));
+        let (ux1, uy1) = mat_point(
+            to_user,
+            (max_x + pad).min(page_w),
+            (max_y + pad).min(page_h),
+        );
+        let annot_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Ink",
+            "Rect" => vec![ux0.min(ux1).into(), uy0.min(uy1).into(), ux0.max(ux1).into(), uy0.max(uy1).into()],
+            "C" => vec![c.r.into(), c.g.into(), c.b.into()],
+            "F" => 4i64,
+        });
+        let (mut annots, annots_ref) = get_page_annots(&doc, page_id);
+        annots.push(Object::Reference(annot_id));
+        set_page_annots(&mut doc, page_id, annots_ref, annots);
+    }
+
     crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
 }

@@ -4,8 +4,8 @@ use pdf_core::{
     add_header_footer_bates, burst_pdf, compare_pdfs, compress_pdf, crop_pages, export_to_docx,
     export_to_html, export_to_markdown, extract_text, fill_form_fields, images_to_pdf,
     insert_blank_page, insert_image_on_page, inspect_pdf, list_bookmarks, list_form_fields,
-    merge_pdfs, parse_page_ranges, preflight_audit, render_page_png, sanitize_metadata, split_pdf,
-    summarize_pdf,
+    merge_pdfs, ocr_pdf, ocr_status, parse_page_ranges, preflight_audit, render_page_png,
+    sanitize_metadata, split_pdf, summarize_pdf,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -609,6 +609,22 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["input", "image", "output"]
             }
+        },
+        {
+            "name": "pdf_ocr",
+            "description": "Run offline OCR (Tesseract or native Windows OCR) on PDF pages and optionally save a searchable PDF with an invisible text layer.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" },
+                    "output": { "type": "string", "description": "Optional output path for searchable PDF" },
+                    "pages": { "type": "string", "description": "Optional 1-based page range, e.g. '1-3, 5'" },
+                    "lang": { "type": "string", "default": "auto" },
+                    "dpi": { "type": "integer", "minimum": 150, "maximum": 300, "default": 220 },
+                    "engine": { "type": "string", "enum": ["auto", "tesseract", "windows"], "default": "auto" }
+                },
+                "required": ["input"]
+            }
         }
     ])
 }
@@ -849,6 +865,37 @@ fn dispatch_tool(name: &str, args: &Value, policy: &McpSecurityPolicy) -> Result
             Ok(
                 json!([{ "type": "text", "text": format!("Stripped {stripped} metadata object(s) -> {}", output.display()) }]),
             )
+        }
+        "pdf_ocr" => {
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let output = match args.get("output").and_then(Value::as_str) {
+                Some(raw) if !raw.trim().is_empty() => Some(policy.check_write_file(raw)?),
+                _ => None,
+            };
+            let pages = match args.get("pages").and_then(Value::as_str) {
+                Some(spec) if !spec.trim().is_empty() => {
+                    let meta = inspect_pdf(&input).map_err(|e| e.to_string())?;
+                    Some(parse_page_ranges(spec, meta.page_count).map_err(|e| e.to_string())?)
+                }
+                _ => None,
+            };
+            let lang = args.get("lang").and_then(Value::as_str).unwrap_or("auto");
+            let dpi = args.get("dpi").and_then(Value::as_u64).unwrap_or(220) as u32;
+            let engine = args.get("engine").and_then(Value::as_str).unwrap_or("auto");
+            let st = ocr_status();
+            if !st.available {
+                return Err("No offline OCR engine available on this host.".to_string());
+            }
+            let res = ocr_pdf(
+                &input,
+                output.as_deref(),
+                pages.as_deref(),
+                lang,
+                dpi,
+                engine,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(json!([{ "type": "text", "text": serde_json::to_string_pretty(&res).unwrap() }]))
         }
         "pdf_compare" => {
             let a = policy.check_read_path(&get_str("a")?)?;
