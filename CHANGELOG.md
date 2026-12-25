@@ -13,10 +13,12 @@ All notable changes to Paperbat are documented in this file.
 - **Recent files cleanup (#29)**: Added per-file remove buttons in both list and grid views plus a Clear recent button that keeps starred files when unstarred ones exist (requested by `@ameer1raheem33-hub`).
 - **macOS and Android support (`macos.rs`, `scripts/build-macos.sh`, `android_file_import.rs`, `PaperbatFileImportPlugin.kt`)**: Fixed the macOS compile error, added native menu bar, Dock reopen, `icon.icns`, updater `.dmg` arch selection, and Apple Silicon build script (`@nhimc0n`, #24 for #15). Added Android target gating and SAF `content://` document import (`@h94687820`, for `@sgs2ofameer`, #27).
 - **Linux AppImage updates and package managers (#22)**: Added `X-AppImage-*` desktop metadata and `.AppImage.zsync` generation in `scripts/package-appimage.sh` and `release.yml` (`@xmha97`), plus Winget, Scoop bucket (`bucket/paperbat.json`), Chocolatey, AUR, and Flatpak manifests under `packaging/`.
+- **Image and signature placement sizing**: Fixed the preview box border/baseline offset, removed artificial aspect-ratio clamps, balanced X/Y corner resizing, and applied EXIF orientation consistently in both preview and PDF embedding so placed images and signatures match the preview 1:1.
+- **Security and build hardening (`updater.rs`, `.github/workflows/`, `Cargo.lock`)**: Restricted external links and update redirects with strict `url::Url` validation (`https://github.com/TargetZero1/paperbat/...`, no userinfo or custom ports), replaced `cmd /C start` with `explorer.exe` on Windows, pinned GitHub Actions to commit SHAs, scoped `contents: write` to the `publish` job only, and tracked workspace lockfiles with `--locked` builds (contributed by `@wazixinho`, #31).
 - **Community standards**: Added `CODE_OF_CONDUCT.md`, `.github/ISSUE_TEMPLATE/` forms, and `.github/PULL_REQUEST_TEMPLATE.md`.
 
 ### Contributors and community thanks
-Special thanks to `@ahmdze`, `@nhimc0n`, `@cbhat5`, `@Gussaay`, `@h94687820`, `@xmha97`, `@deser7gmail`, `@ameer1raheem33-hub`, `@bentigovai`, and `@sgs2ofameer`.
+Special thanks to `@ahmdze`, `@nhimc0n`, `@cbhat5`, `@Gussaay`, `@h94687820`, `@xmha97`, `@deser7gmail`, `@ameer1raheem33-hub`, `@bentigovai`, `@sgs2ofameer`, and `@wazixinho`.
 
 ## 1.1.4
 

@@ -12,7 +12,6 @@ use std::time::Duration;
 #[cfg(not(target_os = "android"))]
 use tauri::Emitter;
 
-const REPO_URL_PREFIX: &str = "https://github.com/TargetZero1/paperbat";
 const REPO_RELEASES_LATEST: &str = "https://github.com/TargetZero1/paperbat/releases/latest";
 #[cfg(not(target_os = "android"))]
 const REPO_DOWNLOAD_BASE: &str = "https://github.com/TargetZero1/paperbat/releases/download/";
@@ -200,6 +199,25 @@ pub async fn cmd_check_for_updates() -> Result<UpdateInfo, String> {
     })
 }
 
+fn validate_external_url(raw: &str) -> Result<String, String> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|_| {
+        "External links are restricted to TargetZero1/paperbat on GitHub.".to_string()
+    })?;
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("github.com")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || !(parsed.path() == "/TargetZero1/paperbat"
+            || parsed.path().starts_with("/TargetZero1/paperbat/"))
+    {
+        return Err(
+            "External links are restricted to TargetZero1/paperbat on GitHub.".to_string(),
+        );
+    }
+    Ok(parsed.into())
+}
+
 #[cfg(not(target_os = "android"))]
 #[tauri::command]
 pub async fn cmd_check_for_updates() -> Result<UpdateInfo, String> {
@@ -213,10 +231,8 @@ pub async fn cmd_check_for_updates() -> Result<UpdateInfo, String> {
         .await
         .map_err(|e| format!("Could not reach GitHub Releases: {e}"))?;
 
-    let final_url = head_resp.url().to_string();
-    if !final_url.starts_with(REPO_URL_PREFIX) {
-        return Err("Unexpected redirect target from GitHub Releases.".to_string());
-    }
+    let final_url = validate_external_url(head_resp.url().as_str())
+        .map_err(|_| "Unexpected redirect target from GitHub Releases.".to_string())?;
     let tag = final_url
         .rsplit('/')
         .next()
@@ -458,49 +474,39 @@ pub async fn cmd_download_and_install_update(
 
 #[tauri::command]
 pub fn cmd_open_external_url(url: String) -> Result<(), String> {
-    let trimmed = url.trim();
-    if !trimmed.starts_with(REPO_URL_PREFIX)
-        || trimmed.bytes().any(|b| {
-            matches!(
-                b,
-                b'"' | b'\'' | b'`' | b'&' | b'|' | b';' | b'\r' | b'\n' | b'<'
-            )
-        })
-    {
-        return Err("External links are restricted to TargetZero1/paperbat on GitHub.".to_string());
-    }
+    let validated = validate_external_url(&url)?;
 
     #[cfg(windows)]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", trimmed])
+        std::process::Command::new("explorer.exe")
+            .arg(&validated)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")
-            .arg(trimmed)
+            .arg(&validated)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     {
         std::process::Command::new("xdg-open")
-            .arg(trimmed)
+            .arg(&validated)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
     #[cfg(target_os = "android")]
     {
-        let _ = trimmed;
+        let _ = validated;
     }
     Ok(())
 }
 
 #[cfg(all(test, not(target_os = "android")))]
 mod tests {
-    use super::dmg_matches_arch;
+    use super::{dmg_matches_arch, validate_external_url};
 
     #[test]
     fn picks_the_disk_image_for_this_processor() {
@@ -509,5 +515,34 @@ mod tests {
         assert_eq!(pick("aarch64"), Some(assets[0]));
         assert_eq!(pick("x86_64"), Some(assets[1]));
         assert!(!dmg_matches_arch("Paperbat-Portable.exe", "x86_64"));
+    }
+
+    #[test]
+    fn validate_external_url_allows_only_paperbat_github_https() {
+        for allowed in [
+            "https://github.com/TargetZero1/paperbat",
+            "  https://github.com/TargetZero1/paperbat/releases/latest  ",
+            "https://github.com/TargetZero1/paperbat/issues/15",
+        ] {
+            assert!(
+                validate_external_url(allowed).is_ok(),
+                "expected allowed: {allowed}"
+            );
+        }
+        for rejected in [
+            "http://github.com/TargetZero1/paperbat",
+            "https://github.com/TargetZero1/paperbat.evil.com",
+            "https://github.com/TargetZero1/paperbat@evil.com",
+            "https://user@github.com/TargetZero1/paperbat",
+            "https://github.com:8443/TargetZero1/paperbat",
+            "https://github.com/TargetZero1/paperbat/../other/repo",
+            "https://evil.com/TargetZero1/paperbat",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                validate_external_url(rejected).is_err(),
+                "expected rejected: {rejected}"
+            );
+        }
     }
 }
