@@ -2,6 +2,10 @@
 
 All notable changes to Paperbat are documented in this file.
 
+## Unreleased
+
+- **Image signatures**: the signature dialog has an Image tab that removes the paper background from a photo or scan, with crop, sensitivity and ink color. Signatures can be saved on the computer. CLI: `cut-signature`.
+
 ## 1.1.4
 
 ### Redaction fix, file open, text editor, signing, updates, and localization

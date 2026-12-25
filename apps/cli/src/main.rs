@@ -5,13 +5,13 @@ mod mcp;
 use clap::{Parser, Subcommand, ValueEnum};
 use pdf_core::{
     CompressOptions, CompressPreset, CropMargins, HeaderFooterConfig, ImageExportFormat,
-    NormalizedRect, add_header_footer_bates, add_watermark, burst_pdf, compare_pdfs, compress_pdf,
-    create_sample_pdf, crop_pages, export_pages_to_images, export_to_docx, export_to_html,
-    export_to_markdown, extract_text, fill_form_fields, images_to_pdf, insert_blank_page,
-    insert_file_pages_after, insert_image_on_page, inspect_pdf, inspect_signatures, list_bookmarks,
-    list_form_fields, merge_pdfs, parse_page_ranges, preflight_audit, protect_pdf, rotate_pages,
-    sanitize_metadata, search_text, split_pdf, stamp_signature_png_pages, summarize_pdf,
-    unlock_pdf,
+    NormalizedRect, RgbColor, SignatureExtractOptions, add_header_footer_bates, add_watermark,
+    burst_pdf, compare_pdfs, compress_pdf, create_sample_pdf, crop_pages, export_pages_to_images,
+    export_to_docx, export_to_html, export_to_markdown, extract_signature_image, extract_text,
+    fill_form_fields, images_to_pdf, insert_blank_page, insert_file_pages_after,
+    insert_image_on_page, inspect_pdf, inspect_signatures, list_bookmarks, list_form_fields,
+    merge_pdfs, parse_page_ranges, preflight_audit, protect_pdf, rotate_pages, sanitize_metadata,
+    search_text, split_pdf, stamp_signature_png_pages, summarize_pdf, unlock_pdf,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -169,6 +169,18 @@ enum Commands {
         width: f32,
         #[arg(long, default_value_t = 0.08)]
         height: f32,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Cut a handwritten signature out of a photo or scan into a transparent PNG
+    CutSignature {
+        image: PathBuf,
+        /// 0.0 keeps only dark strokes, 1.0 also keeps very faint ones
+        #[arg(long, default_value_t = 0.5)]
+        sensitivity: f32,
+        /// Repaint the ink, e.g. "#12266e" (default: keep the original color)
+        #[arg(long)]
+        ink: Option<String>,
         #[arg(short, long)]
         output: PathBuf,
     },
@@ -364,6 +376,21 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+fn parse_hex_color(hex: &str) -> Result<RgbColor, String> {
+    let digits = hex.trim().trim_start_matches('#');
+    match u32::from_str_radix(digits, 16) {
+        Ok(v) if digits.len() == 6 => {
+            let channel = |shift: u32| (v >> shift & 0xFF) as f32 / 255.0;
+            Ok(RgbColor {
+                r: channel(16),
+                g: channel(8),
+                b: channel(0),
+            })
+        }
+        _ => Err(format!("Invalid color '{hex}', expected RRGGBB")),
+    }
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
@@ -541,6 +568,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!(
                 "Stamped signature on {} page(s) -> {}",
                 target_pages.len(),
+                output.display()
+            );
+        }
+        Commands::CutSignature {
+            image,
+            sensitivity,
+            ink,
+            output,
+        } => {
+            let ink = ink.as_deref().map(parse_hex_color).transpose()?;
+            let cut = extract_signature_image(
+                &std::fs::read(&image)?,
+                &SignatureExtractOptions {
+                    sensitivity: Some(sensitivity),
+                    ink,
+                    ..Default::default()
+                },
+            )?;
+            std::fs::write(&output, &cut.png_bytes)?;
+            println!(
+                "Cut out a {} x {} px signature -> {}",
+                cut.width,
+                cut.height,
                 output.display()
             );
         }

@@ -659,6 +659,25 @@ pub async fn inspect_signatures(path: &str) -> Result<Vec<SignatureInfo>, String
     .await
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct SignatureExtractOptions {
+    pub sensitivity: Option<f32>,
+    pub ink: Option<RgbColor>,
+    pub crop: Option<NormalizedRect>,
+    pub keep_background: bool,
+}
+
+pub async fn extract_signature_image(
+    image_data_url: &str,
+    options: &SignatureExtractOptions,
+) -> Result<ImagePreviewDto, String> {
+    tauri_invoke(
+        "cmd_extract_signature_image",
+        &serde_json::json!({ "imageBase64": image_data_url, "options": options }),
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn add_text(
     input: &str,

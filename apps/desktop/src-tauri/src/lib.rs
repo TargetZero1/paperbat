@@ -9,17 +9,18 @@ use pdf_core::{
     AddTextOptions, BookmarkItem, CompressOptions, CompressPreset, CompressionReport, CropMargins,
     FormFieldInfo, HeaderFooterConfig, ImageExportFormat, NormPoint, NormalizedRect,
     PageEditableContent, PageTransform, PdfError, PdfMetadata, PdfRenderCache, PdfSummary,
-    PreflightReport, RgbColor, SearchHit, SignatureInfo, SystemFontFamily, TemplateKind,
-    TextEditStyle, add_freehand_ink, add_header_footer_bates, add_highlight_rect, add_redact_rect,
-    add_stamp, add_sticky_note, add_text_annotation_rich, add_watermark, burst_pdf, compare_pdfs,
-    compress_pdf, create_sample_pdf, create_template_pdf, crop_pages, delete_pdf_image,
-    docx_to_pdf, edit_text_block_styled, export_pages_to_images, export_to_docx, export_to_html,
-    export_to_markdown, extract_text, fill_form_fields, find_and_replace_text, images_to_pdf,
-    insert_blank_page, insert_file_pages_after, insert_image_on_page, inspect_page_elements,
-    inspect_pdf, inspect_signatures, list_bookmarks, list_form_fields, list_system_fonts,
-    merge_pdfs, parse_page_ranges, preflight_audit, protect_pdf, read_image_preview_png,
-    reorder_and_transform, replace_pdf_image, requires_password, sanitize_metadata, search_text,
-    split_pdf, stamp_signature_png_pages, summarize_pdf, unlock_pdf, update_metadata,
+    PreflightReport, RgbColor, SearchHit, SignatureExtractOptions, SignatureInfo, SystemFontFamily,
+    TemplateKind, TextEditStyle, add_freehand_ink, add_header_footer_bates, add_highlight_rect,
+    add_redact_rect, add_stamp, add_sticky_note, add_text_annotation_rich, add_watermark,
+    burst_pdf, compare_pdfs, compress_pdf, create_sample_pdf, create_template_pdf, crop_pages,
+    delete_pdf_image, docx_to_pdf, edit_text_block_styled, export_pages_to_images, export_to_docx,
+    export_to_html, export_to_markdown, extract_signature_image, extract_text, fill_form_fields,
+    find_and_replace_text, images_to_pdf, insert_blank_page, insert_file_pages_after,
+    insert_image_on_page, inspect_page_elements, inspect_pdf, inspect_signatures, list_bookmarks,
+    list_form_fields, list_system_fonts, merge_pdfs, parse_page_ranges, preflight_audit,
+    protect_pdf, read_image_preview_png, reorder_and_transform, replace_pdf_image,
+    requires_password, sanitize_metadata, search_text, split_pdf, stamp_signature_png_pages,
+    summarize_pdf, unlock_pdf, update_metadata,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -385,6 +386,14 @@ async fn cmd_compress_pdf(
     .map_err(|e| e.to_string())
 }
 
+/// Decode an image passed by the UI as a data URL or plain base64.
+fn decode_data_url(data: &str) -> Result<Vec<u8>, PdfError> {
+    let raw = data.split_once(',').map_or(data, |(_, b)| b);
+    STANDARD
+        .decode(raw)
+        .map_err(|e| PdfError::InvalidInput(format!("Invalid image data: {e}")))
+}
+
 #[tauri::command]
 async fn cmd_stamp_signature(
     input: String,
@@ -395,13 +404,7 @@ async fn cmd_stamp_signature(
     output: String,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let raw_b64 = signature_png_base64
-            .split_once(',')
-            .map(|(_, b)| b)
-            .unwrap_or(&signature_png_base64);
-        let png_bytes = STANDARD
-            .decode(raw_b64)
-            .map_err(|e| pdf_core::PdfError::InvalidInput(format!("Invalid PNG base64: {e}")))?;
+        let png_bytes = decode_data_url(&signature_png_base64)?;
         let target_pages = pages
             .filter(|p| !p.is_empty())
             .unwrap_or_else(|| vec![page]);
@@ -424,6 +427,25 @@ async fn cmd_inspect_signatures(path: String) -> Result<Vec<SignatureInfo>, Stri
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
+}
+
+/// Lift a signature off a photo or scan; returns a trimmed transparent PNG.
+#[tauri::command]
+async fn cmd_extract_signature_image(
+    image_base64: String,
+    options: SignatureExtractOptions,
+) -> Result<ImagePreviewDto, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let cut = extract_signature_image(&decode_data_url(&image_base64)?, &options)?;
+        Ok::<_, PdfError>(ImagePreviewDto {
+            data_url: format!("data:image/png;base64,{}", STANDARD.encode(cut.png_bytes)),
+            width: cut.width,
+            height: cut.height,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1404,6 +1426,7 @@ pub fn run() {
             cmd_compress_pdf,
             cmd_stamp_signature,
             cmd_inspect_signatures,
+            cmd_extract_signature_image,
             cmd_add_text,
             cmd_add_highlight,
             cmd_add_redact,

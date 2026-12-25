@@ -15,6 +15,7 @@ pub mod protect;
 pub mod redact;
 pub mod render;
 pub mod sign;
+pub mod signature_image;
 
 use thiserror::Error;
 
@@ -127,3 +128,4 @@ pub use sign::{
     NormalizedRect, SignatureCertInfo, SignatureInfo, inspect_signatures, stamp_signature_png,
     stamp_signature_png_pages,
 };
+pub use signature_image::{ExtractedSignature, SignatureExtractOptions, extract_signature_image};
