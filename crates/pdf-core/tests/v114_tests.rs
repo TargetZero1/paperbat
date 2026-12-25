@@ -969,6 +969,96 @@ fn signature_stamp_preserves_aspect_ratio_and_small_size() {
 }
 
 #[test]
+fn aspect_matched_image_and_signature_match_requested_rect_exact() {
+    let find_xobject_cm = |doc: &Document, page_id: lopdf::ObjectId, prefix: &[u8]| {
+        let content = doc
+            .get_and_decode_page_content(page_id)
+            .expect("page content");
+        let ops = &content.operations;
+        let num = |o: &Object| -> f32 {
+            match o {
+                Object::Real(f) => *f as f32,
+                Object::Integer(i) => *i as f32,
+                _ => 0.0,
+            }
+        };
+        for idx in 1..ops.len() {
+            if ops[idx].operator == "Do"
+                && ops[idx]
+                    .operands
+                    .first()
+                    .and_then(|o| o.as_name().ok())
+                    .is_some_and(|n| n.starts_with(prefix))
+                && ops[idx - 1].operator == "cm"
+                && ops[idx - 1].operands.len() == 6
+            {
+                let m = &ops[idx - 1].operands;
+                return (num(&m[0]), num(&m[3]), num(&m[4]), num(&m[5]));
+            }
+        }
+        panic!("xobject cm/Do not found");
+    };
+
+    let src = temp_path("exact_rect_src.pdf");
+    create_sample_pdf(&src, 1).expect("sample pdf");
+    let meta = inspect_pdf(&src).expect("inspect sample");
+    let page_w = meta.pages[0].width_pt;
+    let page_h = meta.pages[0].height_pt;
+
+    for (label, iw, ih, w_pt_req) in [
+        ("wide", 1600u32, 100u32, 240.0f32),
+        ("tall", 100u32, 1600u32, 30.0f32),
+    ] {
+        let h_pt_req = w_pt_req * (ih as f32 / iw as f32);
+        let rect = NormalizedRect {
+            x: 0.25,
+            y: 0.30,
+            width: w_pt_req / page_w,
+            height: h_pt_req / page_h,
+        };
+        let exp_w = rect.width * page_w;
+        let exp_h = rect.height * page_h;
+        let exp_x = rect.x * page_w;
+        let exp_y = page_h - (rect.y + rect.height) * page_h;
+
+        let img_path = temp_path(&format!("exact_rect_{label}.png"));
+        let mut png = std::io::Cursor::new(Vec::new());
+        let img = image::RgbaImage::from_pixel(iw, ih, image::Rgba([24, 64, 140, 220]));
+        img.write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode png");
+        std::fs::write(&img_path, png.get_ref()).expect("write png");
+
+        let out_img = temp_path(&format!("exact_rect_img_{label}.pdf"));
+        pdf_core::insert_image_on_page(&src, 1, &img_path, rect, &out_img)
+            .expect("insert image");
+        let doc_img = Document::load(&out_img).expect("load inserted");
+        let pid_img = doc_img.get_pages()[&1];
+        let (aw, ah, ax, ay) = find_xobject_cm(&doc_img, pid_img, b"PBImg");
+        assert!(
+            (aw - exp_w).abs() < 0.05
+                && (ah - exp_h).abs() < 0.05
+                && (ax - exp_x).abs() < 0.05
+                && (ay - exp_y).abs() < 0.05,
+            "{label} insert mismatch: got ({aw}, {ah}, {ax}, {ay}) expected ({exp_w}, {exp_h}, {exp_x}, {exp_y})"
+        );
+
+        let out_sig = temp_path(&format!("exact_rect_sig_{label}.pdf"));
+        stamp_signature_png_pages(&src, &[1], png.get_ref(), rect, &out_sig)
+            .expect("stamp sig");
+        let doc_sig = Document::load(&out_sig).expect("load stamped");
+        let pid_sig = doc_sig.get_pages()[&1];
+        let (sw, sh, sx, sy) = find_xobject_cm(&doc_sig, pid_sig, b"Sig");
+        assert!(
+            (sw - exp_w).abs() < 0.05
+                && (sh - exp_h).abs() < 0.05
+                && (sx - exp_x).abs() < 0.05
+                && (sy - exp_y).abs() < 0.05,
+            "{label} signature mismatch: got ({sw}, {sh}, {sx}, {sy}) expected ({exp_w}, {exp_h}, {exp_x}, {exp_y})"
+        );
+    }
+}
+
+#[test]
 fn small_stamp_respects_requested_box_dimensions() {
     let src = temp_path("small_stamp_src.pdf");
     let out = temp_path("small_stamp_out.pdf");

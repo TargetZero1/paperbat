@@ -153,6 +153,49 @@ const WORD_FONT_SIZES: &[f32] = &[
     36.0, 48.0, 72.0, 96.0, 120.0, 144.0,
 ];
 
+#[allow(clippy::too_many_arguments)]
+fn fit_aspect_rect(
+    page_w: f32,
+    page_h: f32,
+    img_aspect: f32,
+    pref_w_pt: f32,
+    max_w_frac: f32,
+    max_h_pt: f32,
+    max_h_frac: f32,
+    min_w_frac: f32,
+    min_h_frac: f32,
+    center: (f32, f32),
+) -> NormalizedRect {
+    let aspect = img_aspect.max(1e-4);
+    let max_w_pt = (page_w * max_w_frac).max(1.0);
+    let max_h_pt_eff = max_h_pt.min(page_h * max_h_frac).max(1.0);
+    let mut w_pt = pref_w_pt.min(max_w_pt);
+    let mut h_pt = w_pt / aspect;
+    if h_pt > max_h_pt_eff {
+        h_pt = max_h_pt_eff;
+        w_pt = h_pt * aspect;
+    }
+    if w_pt > max_w_pt {
+        w_pt = max_w_pt;
+        h_pt = w_pt / aspect;
+    }
+    let min_w_pt = page_w * min_w_frac;
+    let min_h_pt = page_h * min_h_frac;
+    let scale_up = (min_w_pt / w_pt).max(min_h_pt / h_pt).max(1.0);
+    let max_scale = (max_w_pt / w_pt).min(max_h_pt_eff / h_pt).max(1.0);
+    let factor = scale_up.min(max_scale);
+    w_pt *= factor;
+    h_pt *= factor;
+    let wn = (w_pt / page_w).clamp(0.005, 1.0);
+    let hn = (h_pt / page_h).clamp(0.005, 1.0);
+    NormalizedRect {
+        x: (center.0 - wn * 0.5).clamp(0.0, (1.0 - wn).max(0.0)),
+        y: (center.1 - hn * 0.5).clamp(0.0, (1.0 - hn).max(0.0)),
+        width: wn,
+        height: hn,
+    }
+}
+
 fn step_font_size(cur: f32, up: bool) -> f32 {
     if up {
         WORD_FONT_SIZES
@@ -1612,27 +1655,20 @@ pub fn DocumentStudio(
                             let (preview_url, rect, aspect) =
                                 match tauri_api::read_image_preview(&img_path).await {
                                     Ok(dto) => {
-                                        let aspect = (dto.width as f32 / dto.height.max(1) as f32)
-                                            .clamp(0.15, 8.0);
-                                        let mut w_pt = (page_w * 0.36).clamp(80.0, 260.0);
-                                        let mut h_pt = w_pt / aspect;
-                                        let max_h_pt = (page_h * 0.30).clamp(60.0, 240.0);
-                                        if h_pt > max_h_pt {
-                                            h_pt = max_h_pt;
-                                            w_pt = h_pt * aspect;
-                                        }
-                                        let wn = (w_pt / page_w).clamp(0.04, 0.72);
-                                        let hn = (h_pt / page_h).clamp(0.03, 0.72);
-                                        (
-                                            Some(dto.data_url),
-                                            NormalizedRect {
-                                                x: ((1.0 - wn) * 0.5).max(0.0),
-                                                y: ((1.0 - hn) * 0.5).max(0.0),
-                                                width: wn,
-                                                height: hn,
-                                            },
-                                            Some(aspect),
-                                        )
+                                        let aspect = dto.width.max(1) as f32 / dto.height.max(1) as f32;
+                                        let rect = fit_aspect_rect(
+                                            page_w,
+                                            page_h,
+                                            aspect,
+                                            (page_w * 0.36).clamp(80.0, 260.0),
+                                            0.72,
+                                            (page_h * 0.30).clamp(60.0, 240.0),
+                                            0.72,
+                                            0.04,
+                                            0.03,
+                                            (0.5, 0.5),
+                                        );
+                                        (Some(dto.data_url), rect, Some(aspect))
                                     }
                                     Err(_) => (
                                         None,
@@ -1939,26 +1975,20 @@ pub fn DocumentStudio(
         wasm_bindgen_futures::spawn_local(async move {
             let (preview_url, rect, aspect) = match tauri_api::read_image_preview(&img_path).await {
                 Ok(dto) => {
-                    let aspect = (dto.width as f32 / dto.height.max(1) as f32).clamp(0.15, 8.0);
-                    let mut w_pt = (page_w * 0.36).clamp(80.0, 260.0);
-                    let mut h_pt = w_pt / aspect;
-                    let max_h_pt = (page_h * 0.30).clamp(60.0, 240.0);
-                    if h_pt > max_h_pt {
-                        h_pt = max_h_pt;
-                        w_pt = h_pt * aspect;
-                    }
-                    let wn = (w_pt / page_w).clamp(0.04, 0.72);
-                    let hn = (h_pt / page_h).clamp(0.03, 0.72);
-                    (
-                        Some(dto.data_url),
-                        NormalizedRect {
-                            x: (center.0 - wn * 0.5).clamp(0.0, 1.0 - wn),
-                            y: (center.1 - hn * 0.5).clamp(0.0, 1.0 - hn),
-                            width: wn,
-                            height: hn,
-                        },
-                        Some(aspect),
-                    )
+                    let aspect = dto.width.max(1) as f32 / dto.height.max(1) as f32;
+                    let rect = fit_aspect_rect(
+                        page_w,
+                        page_h,
+                        aspect,
+                        (page_w * 0.36).clamp(80.0, 260.0),
+                        0.72,
+                        (page_h * 0.30).clamp(60.0, 240.0),
+                        0.72,
+                        0.04,
+                        0.03,
+                        center,
+                    );
+                    (Some(dto.data_url), rect, Some(aspect))
                 }
                 Err(_) => (
                     None,
@@ -2472,7 +2502,7 @@ pub fn DocumentStudio(
                 }
                 .map(|img_aspect| {
                     let (pw, ph) = active_page_dims_pt();
-                    (img_aspect * (ph / pw)).max(0.05)
+                    (img_aspect * (ph / pw)).max(1e-4)
                 });
 
                 let (mut x, mut y, mut w, mut h) = match corner {
@@ -2513,16 +2543,16 @@ pub fn DocumentStudio(
                         DragKind::ResizeSW => ((o.x + o.width).max(min_w), (1.0 - o.y).max(min_h)),
                         DragKind::Move => (1.0, 1.0),
                     };
-                    let mut fit_w = w.clamp(min_w, max_w);
-                    let mut fit_h = fit_w / na;
-                    if fit_h > max_h {
-                        fit_h = max_h;
-                        fit_w = fit_h * na;
-                    }
-                    if fit_h < min_h {
-                        fit_h = min_h;
-                        fit_w = (fit_h * na).min(max_w);
-                    }
+                    let cand_w_from_h = h * na;
+                    let target_w = if (w - o.width).abs() >= (cand_w_from_h - o.width).abs() {
+                        w
+                    } else {
+                        cand_w_from_h
+                    };
+                    let max_fit_w = max_w.min(max_h * na);
+                    let min_fit_w = min_w.max(min_h * na).min(max_fit_w);
+                    let fit_w = target_w.clamp(min_fit_w, max_fit_w);
+                    let fit_h = fit_w / na;
                     w = fit_w;
                     h = fit_h;
                     match corner {
@@ -7475,25 +7505,25 @@ pub fn DocumentStudio(
                             cert_image.set(Some(png));
                             return;
                         }
-                        let aspect = (px_w as f32 / px_h.max(1) as f32).clamp(0.25, 12.0);
+                        let aspect = px_w.max(1) as f32 / px_h.max(1) as f32;
                         let (page_w, page_h) = active_page_dims_pt();
-                        let mut w_pt = (page_w * 0.22).clamp(90.0, 148.0);
-                        let mut h_pt = w_pt / aspect;
-                        let max_h_pt = (page_h * 0.095).clamp(40.0, 66.0);
-                        if h_pt > max_h_pt {
-                            h_pt = max_h_pt;
-                            w_pt = h_pt * aspect;
-                        }
-                        let w_norm = (w_pt / page_w).clamp(0.02, 0.55);
-                        let h_norm = (h_pt / page_h).clamp(0.012, 0.25);
+                        let mut rect = fit_aspect_rect(
+                            page_w,
+                            page_h,
+                            aspect,
+                            (page_w * 0.22).clamp(90.0, 148.0),
+                            0.55,
+                            (page_h * 0.095).clamp(40.0, 66.0),
+                            0.25,
+                            0.02,
+                            0.012,
+                            (0.5, 0.5),
+                        );
+                        rect.x = 0.58_f32.clamp(0.0, (1.0 - rect.width).max(0.0));
+                        rect.y = 0.72_f32.clamp(0.0, (1.0 - rect.height).max(0.0));
                         set_pending_sig.set(Some(png));
                         set_pending_sig_aspect.set(Some(aspect));
-                        set_overlay_rect.set(NormalizedRect {
-                            x: (0.58_f32).clamp(0.0, (1.0 - w_norm).max(0.0)),
-                            y: (0.72_f32).clamp(0.0, (1.0 - h_norm).max(0.0)),
-                            width: w_norm,
-                            height: h_norm,
-                        });
+                        set_overlay_rect.set(rect);
                         set_quick_mode.set(QuickMode::Sign);
                         set_sig_modal_open.set(false);
                     })

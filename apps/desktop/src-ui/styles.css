@@ -2555,11 +2555,14 @@ kbd,
 }
 
 .overlay-sig {
-  border: 1.5px dashed var(--blue);
+  border: 0;
+  outline: 1.5px dashed var(--blue);
+  outline-offset: -1px;
   background: rgba(20, 115, 230, 0.05);
 }
 
 .overlay-sig img {
+  display: block;
   width: 100%;
   height: 100%;
   object-fit: contain;

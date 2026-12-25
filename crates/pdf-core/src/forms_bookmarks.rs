@@ -1,7 +1,7 @@
 use crate::page::{begin_overlay, displayed_size, on_states, standalone_page, winansi};
 use crate::{NormalizedRect, PdfError, Result, split_pdf};
 use flate2::{Compression, write::ZlibEncoder};
-use image::{ColorType, codecs::jpeg::JpegEncoder};
+use image::{ColorType, DynamicImage, ImageDecoder, ImageReader, codecs::jpeg::JpegEncoder};
 use lopdf::{
     Dictionary, Document, Object, ObjectId, Stream,
     content::{Content, Operation},
@@ -1173,6 +1173,16 @@ fn zlib_compress(data: &[u8]) -> Result<Vec<u8>> {
     Ok(enc.finish()?)
 }
 
+fn open_image_upright(path: &Path) -> Result<DynamicImage> {
+    let mut decoder = ImageReader::open(path)?
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut img = DynamicImage::from_decoder(decoder)?;
+    img.apply_orientation(orientation);
+    Ok(img)
+}
+
 /// Insert any PNG, JPEG, or WebP image onto a PDF page at normalized top-left coordinates.
 /// Automatically embeds an alpha `/SMask` soft-mask stream when the image contains transparent pixels.
 pub fn insert_image_on_page(
@@ -1192,7 +1202,7 @@ pub fn insert_image_on_page(
         });
     };
 
-    let dyn_img = image::open(image_path)?;
+    let dyn_img = open_image_upright(image_path)?;
     let rgba = dyn_img.to_rgba8();
     let img_w = rgba.width();
     let img_h = rgba.height();
@@ -1307,7 +1317,7 @@ pub fn insert_image_on_page(
 
 /// Decode an image file and encode a bounded PNG preview for live placement overlays.
 pub fn read_image_preview_png(path: &Path, max_dim: u32) -> Result<(Vec<u8>, u32, u32)> {
-    let img = image::open(path)?;
+    let img = open_image_upright(path)?;
     let (orig_w, orig_h) = (img.width(), img.height());
     if orig_w == 0 || orig_h == 0 {
         return Err(PdfError::InvalidInput("Image has zero dimensions".into()));
