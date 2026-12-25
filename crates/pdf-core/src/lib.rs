@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod annotate;
+pub mod arabic;
 pub mod compress;
 pub mod convert;
 pub mod edit_in_place;

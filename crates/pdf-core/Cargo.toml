@@ -16,4 +16,5 @@ rayon.workspace = true
 flate2.workspace = true
 getrandom = "0.4"
 sha2 = "0.11"
+unicode-normalization = "0.1"
 zip = { version = "9", default-features = false, features = ["deflate"] }

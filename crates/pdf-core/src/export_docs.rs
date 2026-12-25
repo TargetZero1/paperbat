@@ -85,7 +85,7 @@ pub fn export_to_markdown(input: &Path, output: &Path) -> Result<usize> {
 
     for page_num in 1..=total {
         let _ = writeln!(md, "\n## Page {page_num}\n");
-        let raw = doc.extract_text(&[page_num]).unwrap_or_default();
+        let raw = crate::arabic::fix_rtl_text(&doc.extract_text(&[page_num]).unwrap_or_default());
         let paragraphs = extract_page_paragraphs(&raw);
         if paragraphs.is_empty() {
             let _ = writeln!(md, "_(No extractable text on this page)_");
@@ -168,7 +168,7 @@ pub fn export_to_html(input: &Path, output: &Path) -> Result<usize> {
     for page_num in 1..=total {
         let _ = writeln!(html, r#"<section class="page" data-page="{page_num}">"#);
         let _ = writeln!(html, "  <h2>Page {page_num}</h2>");
-        let raw = doc.extract_text(&[page_num]).unwrap_or_default();
+        let raw = crate::arabic::fix_rtl_text(&doc.extract_text(&[page_num]).unwrap_or_default());
         let paragraphs = extract_page_paragraphs(&raw);
         if paragraphs.is_empty() {
             let _ = writeln!(
@@ -239,7 +239,7 @@ pub fn export_to_docx(input: &Path, output: &Path) -> Result<usize> {
             r#"    <w:p><w:pPr><w:spacing w:before="120" w:after="140"/></w:pPr><w:r><w:rPr><w:b/><w:color w:val="556070"/><w:sz w:val="22"/></w:rPr><w:t xml:space="preserve">Page {page_num}</w:t></w:r></w:p>"#
         );
 
-        let raw = doc.extract_text(&[page_num]).unwrap_or_default();
+        let raw = crate::arabic::fix_rtl_text(&doc.extract_text(&[page_num]).unwrap_or_default());
         let paragraphs = extract_page_paragraphs(&raw);
         if paragraphs.is_empty() {
             body.push_str(
@@ -248,10 +248,17 @@ pub fn export_to_docx(input: &Path, output: &Path) -> Result<usize> {
         } else {
             for para in paragraphs {
                 let escaped = escape_xml_and_strip_ctrl(&para);
-                let _ = writeln!(
-                    body,
-                    r#"    <w:p><w:pPr><w:spacing w:after="120"/></w:pPr><w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t xml:space="preserve">{escaped}</w:t></w:r></w:p>"#
-                );
+                if crate::arabic::contains_arabic(&para) {
+                    let _ = writeln!(
+                        body,
+                        r#"    <w:p><w:pPr><w:bidi/><w:jc w:val="right"/><w:spacing w:after="120"/></w:pPr><w:r><w:rPr><w:rtl/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr><w:t xml:space="preserve">{escaped}</w:t></w:r></w:p>"#
+                    );
+                } else {
+                    let _ = writeln!(
+                        body,
+                        r#"    <w:p><w:pPr><w:spacing w:after="120"/></w:pPr><w:r><w:rPr><w:sz w:val="22"/></w:rPr><w:t xml:space="preserve">{escaped}</w:t></w:r></w:p>"#
+                    );
+                }
             }
         }
     }

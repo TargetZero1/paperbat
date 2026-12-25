@@ -158,7 +158,7 @@ pub fn extract_text(path: &Path, pages: Option<&[u32]>) -> Result<String> {
         _ => (1..=total).collect(),
     };
     let text = doc.extract_text(&selected)?;
-    Ok(text)
+    Ok(crate::arabic::fix_rtl_text(&text))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -177,9 +177,10 @@ pub fn search_text(path: &Path, query: &str) -> Result<Vec<SearchHit>> {
     let total = doc.get_pages().len() as u32;
     let mut hits = Vec::new();
     for p in 1..=total {
-        let Ok(page_text) = doc.extract_text(&[p]) else {
+        let Ok(raw_text) = doc.extract_text(&[p]) else {
             continue;
         };
+        let page_text = crate::arabic::fix_rtl_text(&raw_text);
         let (lower, byte_map) = lowercase_with_byte_map(&page_text);
         let count = lower.matches(&q).count();
         if count > 0 {
