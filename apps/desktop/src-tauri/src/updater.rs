@@ -445,21 +445,24 @@ pub async fn cmd_download_and_install_update(
 #[tauri::command]
 pub fn cmd_open_external_url(url: String) -> Result<(), String> {
     let trimmed = url.trim();
-    if !trimmed.starts_with(REPO_URL_PREFIX)
-        || trimmed.bytes().any(|b| {
-            matches!(
-                b,
-                b'"' | b'\'' | b'`' | b'&' | b'|' | b';' | b'\r' | b'\n' | b'<'
-            )
-        })
+    let parsed = url::Url::parse(trimmed).map_err(|_| {
+        "External links are restricted to TargetZero1/paperbat on GitHub.".to_string()
+    })?;
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("github.com")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || !(parsed.path() == "/TargetZero1/paperbat"
+            || parsed.path().starts_with("/TargetZero1/paperbat/"))
     {
         return Err("External links are restricted to TargetZero1/paperbat on GitHub.".to_string());
     }
 
     #[cfg(windows)]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", trimmed])
+        std::process::Command::new("explorer.exe")
+            .arg(trimmed)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
