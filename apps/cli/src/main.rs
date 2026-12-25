@@ -5,13 +5,13 @@ mod mcp;
 use clap::{Parser, Subcommand, ValueEnum};
 use pdf_core::{
     CompressOptions, CompressPreset, CropMargins, HeaderFooterConfig, ImageExportFormat,
-    NormalizedRect, add_header_footer_bates, add_watermark, burst_pdf, compare_pdfs, compress_pdf,
-    create_sample_pdf, crop_pages, export_pages_to_images, export_to_docx, export_to_html,
-    export_to_markdown, extract_text, fill_form_fields, images_to_pdf, insert_blank_page,
-    insert_file_pages_after, insert_image_on_page, inspect_pdf, inspect_signatures, list_bookmarks,
-    list_form_fields, merge_pdfs, parse_page_ranges, preflight_audit, protect_pdf, rotate_pages,
-    sanitize_metadata, search_text, split_pdf, stamp_signature_png_pages, summarize_pdf,
-    unlock_pdf,
+    NormalizedRect, OcrEngine, OcrOptions, OcrOutcome, add_header_footer_bates, add_watermark,
+    burst_pdf, compare_pdfs, compress_pdf, create_sample_pdf, crop_pages, export_pages_to_images,
+    export_to_docx, export_to_html, export_to_markdown, extract_text, fill_form_fields,
+    images_to_pdf, insert_blank_page, insert_file_pages_after, insert_image_on_page, inspect_pdf,
+    inspect_signatures, list_bookmarks, list_form_fields, merge_pdfs, ocr_pdf, parse_page_ranges,
+    preflight_audit, protect_pdf, rotate_pages, sanitize_metadata, search_text, split_pdf,
+    stamp_signature_png_pages, summarize_pdf, unlock_pdf,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -328,6 +328,24 @@ enum Commands {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Make scanned pages searchable by adding an invisible text layer (offline OCR, Latin alphabet)
+    Ocr {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Pages to process, e.g. "1-3, 5" (default: all)
+        #[arg(long)]
+        pages: Option<String>,
+        /// Also process pages that already contain text
+        #[arg(long)]
+        force: bool,
+        /// Folder with the OCR models (default: $PAPERBAT_OCR_MODELS, then `ocr-models` next to
+        /// this program)
+        #[arg(long)]
+        models: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Search for text across all pages of a PDF
     Search { input: PathBuf, query: String },
     /// Generate a clean multi-page sample PDF for testing
@@ -354,6 +372,9 @@ enum Commands {
     },
 }
 
+/// Where the authors of the `ocrs` engine publish its models (CC-BY-SA 4.0).
+const OCR_MODELS_URL: &str = "https://ocrs-models.s3-accelerate.amazonaws.com";
+
 fn format_bytes(bytes: u64) -> String {
     if bytes >= 1_048_576 {
         format!("{:.2} MB", bytes as f64 / 1_048_576.0)
@@ -362,6 +383,33 @@ fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+/// Load the OCR models, explaining how to install them when they are missing. They are never
+/// downloaded automatically: Paperbat makes no network calls.
+fn load_ocr_engine(models: Option<PathBuf>) -> Result<OcrEngine, Box<dyn std::error::Error>> {
+    let dir = models
+        .or_else(|| std::env::var_os("PAPERBAT_OCR_MODELS").map(PathBuf::from))
+        .or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            Some(exe.parent()?.join("ocr-models"))
+        })
+        .unwrap_or_else(|| PathBuf::from("ocr-models"));
+    let files = [
+        pdf_core::DETECTION_MODEL_FILE,
+        pdf_core::RECOGNITION_MODEL_FILE,
+    ];
+    if files.iter().any(|name| !dir.join(name).is_file()) {
+        let urls = files
+            .map(|name| format!("  {OCR_MODELS_URL}/{name}"))
+            .join("\n");
+        return Err(format!(
+            "OCR models not found in {}\nDownload these two files once and put them there, or pass --models <DIR>:\n{urls}",
+            dir.display()
+        )
+        .into());
+    }
+    Ok(OcrEngine::load(&dir)?)
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -853,6 +901,43 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             let updated = fill_form_fields(&input, &map, &output)?;
             println!("Updated {updated} form field(s) -> {}", output.display());
+        }
+        Commands::Ocr {
+            input,
+            output,
+            pages,
+            force,
+            models,
+            json,
+        } => {
+            let pages = match pages {
+                Some(spec) => Some(parse_page_ranges(&spec, inspect_pdf(&input)?.page_count)?),
+                None => None,
+            };
+            let engine = load_ocr_engine(models)?;
+            let options = OcrOptions { pages, force };
+            // Progress goes to stderr, so that --json output stays clean.
+            let report = ocr_pdf(&input, &engine, &options, &output, |page| {
+                let status = match page.outcome {
+                    OcrOutcome::Recognized { words } => format!("{words} words recognized"),
+                    OcrOutcome::AlreadyHasText => "already has text, skipped".into(),
+                    OcrOutcome::NoTextFound => "no text found".into(),
+                };
+                eprintln!("Page {}: {status}", page.page_number);
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let done = report
+                    .iter()
+                    .filter(|p| matches!(p.outcome, OcrOutcome::Recognized { .. }))
+                    .count();
+                println!(
+                    "Added searchable text to {done} of {} pages -> {}",
+                    report.len(),
+                    output.display()
+                );
+            }
         }
         Commands::Search { input, query } => {
             let hits = search_text(&input, &query)?;

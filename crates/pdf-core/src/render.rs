@@ -53,14 +53,14 @@ fn pixmap_to_rgba_image(pixmap: &hayro::vello_cpu::Pixmap) -> Result<RgbaImage> 
         .ok_or_else(|| PdfError::Render("Failed to construct RGBA buffer from pixmap".into()))
 }
 
-pub fn render_page_png_from_bytes(
-    pdf_bytes: Vec<u8>,
-    page_1based: u32,
-    scale: f32,
-) -> Result<RenderedPage> {
+pub(crate) fn parse_pdf(pdf_bytes: Vec<u8>) -> Result<Pdf> {
+    Pdf::new(Arc::new(pdf_bytes))
+        .map_err(|e| PdfError::Render(format!("Could not parse PDF for rendering: {e:?}")))
+}
+
+/// Render one page onto white paper. `scale` is relative to 72 DPI and clamped to 0.15..=4.0.
+pub(crate) fn render_page_rgba(pdf: &Pdf, page_1based: u32, scale: f32) -> Result<RgbaImage> {
     let clamped_scale = scale.clamp(0.15, 4.0);
-    let pdf = Pdf::new(Arc::new(pdf_bytes))
-        .map_err(|e| PdfError::Render(format!("Could not parse PDF for rendering: {e:?}")))?;
     let pages = pdf.pages();
     let total = pages.len() as u32;
     if page_1based == 0 || page_1based > total {
@@ -87,7 +87,15 @@ pub fn render_page_png_from_bytes(
         &render_settings,
         &pixmap_settings,
     );
-    let rgba = pixmap_to_rgba_image(&pixmap)?;
+    pixmap_to_rgba_image(&pixmap)
+}
+
+pub fn render_page_png_from_bytes(
+    pdf_bytes: Vec<u8>,
+    page_1based: u32,
+    scale: f32,
+) -> Result<RenderedPage> {
+    let rgba = render_page_rgba(&parse_pdf(pdf_bytes)?, page_1based, scale)?;
     let width = rgba.width();
     let height = rgba.height();
 

@@ -4,7 +4,7 @@ Thanks for helping make Paperbat a faster, cleaner, 100% offline PDF tool!
 
 ## Prerequisites
 
-- **Rust 1.92+** (Edition 2024) with `rustfmt`, `clippy`, and `wasm32-unknown-unknown` (`rustup target add wasm32-unknown-unknown`)
+- **Rust 1.92+** (Edition 2024; 1.94+ for `apps/cli` and the `ocr` feature of `pdf-core`) with `rustfmt`, `clippy`, and `wasm32-unknown-unknown` (`rustup target add wasm32-unknown-unknown`)
 - **Trunk** + **Tauri CLI** (`cargo install trunk tauri-cli`) - **no Node.js or npm required**
 - On Linux desktop builds, Tauri 2 system libraries (`libwebkit2gtk-4.1-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`)
 

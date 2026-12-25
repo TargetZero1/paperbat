@@ -16,4 +16,10 @@ rayon.workspace = true
 flate2.workspace = true
 getrandom = "0.4"
 sha2 = "0.11"
+ocrs = { version = "0.14", default-features = false, features = ["onnx"], optional = true }
+rten = { version = "0.28", default-features = false, features = ["onnx_format"], optional = true }
 zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[features]
+# Offline OCR (`paperbat ocr`). Needs Rust 1.94+ because of `rten`.
+ocr = ["dep:ocrs", "dep:rten"]

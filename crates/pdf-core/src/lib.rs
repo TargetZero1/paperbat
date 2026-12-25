@@ -8,6 +8,8 @@ pub mod export_docs;
 pub mod fonts;
 pub mod forms_bookmarks;
 pub mod inspect;
+#[cfg(feature = "ocr")]
+pub mod ocr;
 pub mod organize;
 mod page;
 pub mod pro_tools;
@@ -34,6 +36,9 @@ pub enum PdfError {
 
     #[error("PDF render error: {0}")]
     Render(String),
+
+    #[error("OCR error: {0}")]
+    Ocr(String),
 
     #[error("Invalid input: {0}")]
     InvalidInput(String),
@@ -107,6 +112,11 @@ pub use forms_bookmarks::{
 pub use inspect::{
     PageInfo, PdfMetadata, SearchHit, extract_text, inspect_pdf, requires_password, search_text,
     unlock_pdf,
+};
+#[cfg(feature = "ocr")]
+pub use ocr::{
+    DETECTION_MODEL_FILE, OcrEngine, OcrOptions, OcrOutcome, OcrPage, RECOGNITION_MODEL_FILE,
+    ocr_pdf,
 };
 pub use organize::{
     PageTransform, insert_file_pages_after, merge_pdfs, parse_page_ranges, reorder_and_transform,

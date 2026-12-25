@@ -2,6 +2,10 @@
 
 All notable changes to Paperbat are documented in this file.
 
+## Unreleased
+
+- **Offline OCR (`crates/pdf-core/src/ocr.rs`, `apps/cli`)**: Added `paperbat ocr`, which makes scanned PDFs searchable by adding an invisible text layer aligned with the page image, including rotated and slightly crooked pages. Uses the pure-Rust `ocrs` engine behind the optional `ocr` feature of `pdf-core`, with models loaded from a local folder (no network calls). Building the CLI now needs Rust 1.94+.
+
 ## 1.1.4
 
 ### Redaction fix, file open, text editor, signing, updates, and localization

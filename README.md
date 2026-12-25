@@ -24,7 +24,7 @@
   <a href="#install">Install</a> ·
   <a href="#tools">36 Tools &amp; 22 MCP Tools</a> ·
   <a href="#security--sandboxing">Security</a> ·
-  <a href="#cli-quick-reference-32-subcommands">CLI</a> ·
+  <a href="#cli-quick-reference-33-subcommands">CLI</a> ·
   <a href="#architecture">Architecture</a>
 </p>
 
@@ -55,7 +55,7 @@ Not just a viewer: pure-Rust **Word (`.docx`), Markdown &amp; HTML export**, **0
 <td width="33%" valign="top">
 
 ### Humans &amp; AI Agents
-One `#![forbid(unsafe_code)]` Rust engine powers the **5.43 MB** Tauri 2 + pure-Rust Leptos WASM Desktop Studio (with Windows System Tray, native OS printing, zero-crate WIA/SANE scanning, continuous multi-page scroll, Word-ribbon text editor, system TTF font embedding, Default PDF App settings, pinch-to-zoom, Presentation Mode, and PDF Spaces), a **32-command CLI**, and a built-in **22-tool stdio MCP server**, 100% offline with zero accounts and zero telemetry.
+One `#![forbid(unsafe_code)]` Rust engine powers the **5.43 MB** Tauri 2 + pure-Rust Leptos WASM Desktop Studio (with Windows System Tray, native OS printing, zero-crate WIA/SANE scanning, continuous multi-page scroll, Word-ribbon text editor, system TTF font embedding, Default PDF App settings, pinch-to-zoom, Presentation Mode, and PDF Spaces), a **33-command CLI**, and a built-in **22-tool stdio MCP server**, 100% offline with zero accounts and zero telemetry.
 
 </td>
 </tr>
@@ -229,13 +229,14 @@ cargo build --release -p paperbat-cli
 | **Forms &amp; Privacy** | `pdf_list_forms` `pdf_fill_forms` `pdf_sanitize` |
 | **Create &amp; Export** | `pdf_from_images` `pdf_export_docx` `pdf_export_md` `pdf_export_html` |
 
-### CLI Quick Reference (32 Subcommands)
+### CLI Quick Reference (33 Subcommands)
 
 ```sh
 paperbat sample -o demo.pdf --pages 10                     # Generate a test PDF
 paperbat inspect demo.pdf --json                           # Metadata, pages, dimensions, encryption
 paperbat text demo.pdf --pages "1-3, 5"                    # Extract text
 paperbat search demo.pdf "invoice"                         # Search text across pages
+paperbat ocr scan.pdf -o searchable.pdf                    # Offline OCR: make scans searchable
 paperbat preflight demo.pdf --json                         # 0-100 print & font preflight audit
 paperbat summary demo.pdf --max-points 5                   # Offline extractive summary
 paperbat export-docx demo.pdf -o demo.docx                 # PDF -> Word (.docx)
@@ -264,6 +265,17 @@ paperbat forms demo.pdf --json                             # List AcroForm field
 paperbat fill-forms form.pdf --field Name=Alice -o out.pdf # Fill AcroForm fields
 paperbat mcp                                               # Start JSON-RPC 2.0 stdio MCP server
 ```
+
+### Offline OCR (`paperbat ocr`)
+
+Adds an invisible, searchable and selectable text layer to scanned pages. The page image is not changed, and pages that already contain text are skipped (use `--force` to include them). Recognition uses the pure-Rust [`ocrs`](https://github.com/robertknight/ocrs) engine and currently supports the unaccented Latin alphabet (e.g. English) on upright pages.
+
+Paperbat never downloads anything itself, so the two recognition models (12 MB) have to be installed once:
+
+1. Download [`text-detection.onnx`](https://ocrs-models.s3-accelerate.amazonaws.com/text-detection.onnx) and [`text-recognition.onnx`](https://ocrs-models.s3-accelerate.amazonaws.com/text-recognition.onnx).
+2. Put both into a folder named `ocr-models` next to the `paperbat` executable, or point to any other folder with `--models <DIR>` or the `PAPERBAT_OCR_MODELS` environment variable.
+
+The models are made by the `ocrs` authors and licensed separately under [CC-BY-SA 4.0](https://huggingface.co/robertknight/ocrs).
 
 ---
 
@@ -297,7 +309,7 @@ One shared `#![forbid(unsafe_code)]` Rust crate powers every surface — Desktop
 flowchart LR
     subgraph Surfaces
         UI["Desktop Studio<br/>(Tauri 2 + Pure-Rust Leptos WASM)"]
-        CLI["paperbat CLI<br/>(32 subcommands)"]
+        CLI["paperbat CLI<br/>(33 subcommands)"]
         MCP["MCP Server<br/>(22 stdio JSON-RPC tools)"]
     end
 
@@ -326,7 +338,7 @@ paperbat/
 
 ## Build &amp; Test
 
-Requires **Rust 1.92+** (Edition 2024) — **zero Node.js or npm required**.
+Requires **Rust 1.92+** (Edition 2024; the CLI needs **1.94+** for OCR) — **zero Node.js or npm required**.
 
 ```sh
 # Format, lint, and run all pure-Rust engine + CLI integration tests
@@ -346,7 +358,7 @@ cargo tauri build     # Build native release installers (.exe / .msi / .dmg / .A
 
 ## Roadmap
 
-- **v1.1**: Offline OCR for scanned PDFs (`ocrs` / optional Tesseract engine), automated macOS `.dmg` &amp; Linux `.AppImage` / `.deb` release builds, PKCS#7 / X.509 cryptographic digital signatures, and Windows Explorer right-click context menu integration.
+- **v1.1**: OCR in the Desktop Studio and more OCR languages (optional Tesseract engine), automated macOS `.dmg` &amp; Linux `.AppImage` / `.deb` release builds, PKCS#7 / X.509 cryptographic digital signatures, and Windows Explorer right-click context menu integration.
 - **v1.2**: Table-aware Excel (`.xlsx`) export, batch multi-document CLI pipeline mode, and custom vector stamp templates.
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CHANGELOG.md`](CHANGELOG.md) to get involved.
