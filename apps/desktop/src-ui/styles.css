@@ -3684,6 +3684,11 @@ kbd,
   justify-self: center;
 }
 
+.cs-preview.image-only {
+  grid-template-columns: 1fr;
+  justify-items: center;
+}
+
 .cs-preview-name {
   font-size: 18px;
   line-height: 1.2;

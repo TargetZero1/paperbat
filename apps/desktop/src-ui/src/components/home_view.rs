@@ -314,6 +314,8 @@ pub fn HomeView(
     on_open_spaces: Callback<()>,
     on_open_all_tools: Callback<()>,
     on_toggle_star: Callback<String>,
+    on_remove_recent: Callback<String>,
+    on_clear_recent: Callback<()>,
     on_combine_files: Callback<()>,
     on_images_to_pdf: Callback<()>,
     on_scan_to_pdf: Callback<()>,
@@ -790,6 +792,17 @@ pub fn HomeView(
                                 </p>
                             </div>
                             <div style="display:flex;align-items:center;gap:6px">
+                                <Show when=move || nav.get() == HomeNav::Recent && !recent_files.get().is_empty()>
+                                    <button
+                                        type="button"
+                                        class="btn btn-sm"
+                                        title=move || i18n.t("home.clear_recent", "Clear recent")
+                                        on:click=move |_| on_clear_recent.run(())
+                                    >
+                                        {svg_icon(IC_TRASH, 13, "currentColor")}
+                                        <span>{move || i18n.t("home.clear_recent", "Clear recent")}</span>
+                                    </button>
+                                </Show>
                                 <button
                                     type="button"
                                     class="btn btn-sm"
@@ -881,6 +894,7 @@ pub fn HomeView(
                                                 let path_row = f.path.clone();
                                                 let path_btn = f.path.clone();
                                                 let path_star = f.path.clone();
+                                                let path_remove = f.path.clone();
                                                 let opened_at = f.opened_at.clone();
                                                 let file_path = f.path.clone();
                                                 let file_path_title = f.path.clone();
@@ -956,6 +970,18 @@ pub fn HomeView(
                                                                 >
                                                                     {svg_icon(IC_STAR, 15, if starred { "#f59e0b" } else { "currentColor" })}
                                                                 </button>
+                                                                <button
+                                                                    type="button"
+                                                                    class="mini-btn"
+                                                                    title=move || i18n.t("home.remove_recent", "Remove from recent")
+                                                                    aria-label=move || i18n.t("home.remove_recent", "Remove from recent")
+                                                                    on:click=move |ev| {
+                                                                        ev.stop_propagation();
+                                                                        on_remove_recent.run(path_remove.clone());
+                                                                    }
+                                                                >
+                                                                    {svg_icon(IC_X, 14, "currentColor")}
+                                                                </button>
                                                             </div>
                                                         </div>
                                                     </div>
@@ -974,6 +1000,7 @@ pub fn HomeView(
                                                 let path_tile = f.path.clone();
                                                 let path_key = f.path.clone();
                                                 let path_star = f.path.clone();
+                                                let path_remove = f.path.clone();
                                                 let name_title = f.name.clone();
                                                 let pages_str = f.pages.to_string();
                                                 let size_str = format_bytes(f.size_bytes);
@@ -994,6 +1021,19 @@ pub fn HomeView(
                                                             }
                                                         }
                                                     >
+                                                        <button
+                                                            type="button"
+                                                            class="star-btn"
+                                                            style="position:absolute;top:8px;left:8px;z-index:2;background:rgba(15,23,42,0.55);border-radius:50%;color:#ffffff"
+                                                            title=move || i18n.t("home.remove_recent", "Remove from recent")
+                                                            aria-label=move || i18n.t("home.remove_recent", "Remove from recent")
+                                                            on:click=move |ev| {
+                                                                ev.stop_propagation();
+                                                                on_remove_recent.run(path_remove.clone());
+                                                            }
+                                                        >
+                                                            {svg_icon(IC_X, 13, "#ffffff")}
+                                                        </button>
                                                         <button
                                                             type="button"
                                                             class=if starred { "star-btn starred" } else { "star-btn" }

@@ -827,5 +827,14 @@
   "updates.title": "Cập nhật",
   "updates.up_to_date": "Bạn đang dùng bản mới nhất.",
   "updates.verified": "Đã xác minh SHA-256. Đang mở...",
-  "updates.verifying": "Đang tải SHA256SUMS.txt..."
+  "updates.verifying": "Đang tải SHA256SUMS.txt...",
+  "certsign.show_as": "Hiển thị trên trang",
+  "certsign.show_full": "Chữ ký và thông tin",
+  "certsign.show_image": "Chỉ chữ ký tay",
+  "certsign.show_none": "Ẩn",
+  "certsign.invisible_hint": "Không có gì hiện trên trang. Chữ ký được liệt kê trong khung Chữ ký.",
+  "certsign.need_image": "Thêm chữ ký tay để ký theo kiểu này.",
+  "certsign.sign_invisible": "Ký ẩn…",
+  "studio.tool_paste_image": "Dán ảnh (Ctrl+V)",
+  "studio.status.no_clipboard_image": "Clipboard không có ảnh."
 }

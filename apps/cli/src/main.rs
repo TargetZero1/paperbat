@@ -11,10 +11,11 @@ use pdf_core::{
     export_to_docx, export_to_html, export_to_markdown, extract_signature_image, extract_text,
     fill_form_fields, images_to_pdf, insert_blank_page, insert_file_pages_after,
     insert_image_on_page, inspect_pdf, inspect_signatures, list_bookmarks, list_form_fields,
-    merge_pdfs, ocr_pdf, ocr_status, parse_page_ranges, preflight_audit, protect_pdf, rotate_pages,
-    sanitize_metadata, search_text, sign_pdf_with_certificate, split_pdf,
+    merge_pdfs, ocr_pdf_with_options, ocr_status, parse_page_ranges, preflight_audit, protect_pdf,
+    rotate_pages, sanitize_metadata, search_text, sign_pdf_with_certificate, split_pdf,
     stamp_signature_png_pages, summarize_pdf, unlock_pdf, write_identity_file,
 };
+use pdf_core::{DETECTION_MODEL_FILE, OCRS_MODELS_URL, OcrRunOptions, RECOGNITION_MODEL_FILE};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -352,7 +353,7 @@ enum Commands {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Run offline OCR (Tesseract or native Windows OCR) and optionally write a searchable PDF
+    /// Run offline OCR (ocrs pure-Rust, Tesseract, or native Windows OCR) and optionally write a searchable PDF
     Ocr {
         input: PathBuf,
         #[arg(short, long)]
@@ -365,6 +366,12 @@ enum Commands {
         dpi: u32,
         #[arg(long, default_value = "auto")]
         engine: String,
+        /// Also process pages that already contain extractable text
+        #[arg(long)]
+        force: bool,
+        /// Folder containing text-detection.onnx and text-recognition.onnx for the ocrs backend
+        #[arg(long)]
+        models: Option<PathBuf>,
         #[arg(long)]
         json: bool,
         #[arg(long)]
@@ -1086,6 +1093,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             lang,
             dpi,
             engine,
+            force,
+            models,
             json,
             status,
         } => {
@@ -1108,6 +1117,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 return Ok(());
             }
+            if engine.eq_ignore_ascii_case("ocrs") {
+                let dir = pdf_core::resolve_ocrs_models_dir(models.as_deref());
+                let missing = dir.as_ref().is_none_or(|d| {
+                    !d.join(DETECTION_MODEL_FILE).is_file()
+                        || !d.join(RECOGNITION_MODEL_FILE).is_file()
+                });
+                if missing {
+                    return Err(format!(
+                        "ocrs models not found. Download {DETECTION_MODEL_FILE} and {RECOGNITION_MODEL_FILE} from {OCRS_MODELS_URL} and pass --models <dir> or set PAPERBAT_OCR_MODELS."
+                    )
+                    .into());
+                }
+            }
             let selected_pages = match pages {
                 Some(spec) => {
                     let meta = inspect_pdf(&input)?;
@@ -1115,13 +1137,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 None => None,
             };
-            let res = ocr_pdf(
+            let res = ocr_pdf_with_options(
                 &input,
                 output.as_deref(),
-                selected_pages.as_deref(),
-                &lang,
-                dpi,
-                &engine,
+                &OcrRunOptions {
+                    pages: selected_pages.as_deref(),
+                    lang: &lang,
+                    dpi,
+                    engine: &engine,
+                    force,
+                    models_dir: models.as_deref(),
+                },
             )?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&res)?);

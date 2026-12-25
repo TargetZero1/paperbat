@@ -26,3 +26,9 @@ p12-keystore = "0.4"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 unicode-bidi.workspace = true
 unicode-normalization.workspace = true
+ocrs = { version = "0.14", default-features = false, features = ["onnx"], optional = true }
+rten = { version = "0.28", default-features = false, features = ["onnx_format"], optional = true }
+
+[features]
+# Pure-Rust offline OCR (`ocrs`). Needs Rust 1.94+ because of `rten`.
+ocr = ["dep:ocrs", "dep:rten"]

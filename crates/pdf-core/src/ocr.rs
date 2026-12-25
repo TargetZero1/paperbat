@@ -1,6 +1,8 @@
 use crate::edit_in_place::{encode_winansi_bytes, mat_point, page_resources};
 use crate::fonts::embed_unicode_fallback_text;
 use crate::page::{begin_overlay, displayed_size, displayed_to_user};
+#[cfg(feature = "ocr")]
+use crate::render::{parse_pdf, render_page_rgba};
 use crate::render::render_page_png;
 use crate::{PdfError, Result, save_doc_atomic};
 use lopdf::{Document, Object, ObjectId, StringFormat, content::Operation, dictionary};
@@ -9,6 +11,155 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// File name of the `ocrs` text detection model inside the model directory.
+pub const DETECTION_MODEL_FILE: &str = "text-detection.onnx";
+/// File name of the `ocrs` text recognition model inside the model directory.
+pub const RECOGNITION_MODEL_FILE: &str = "text-recognition.onnx";
+/// Where the authors of the `ocrs` engine publish its models (CC-BY-SA 4.0).
+pub const OCRS_MODELS_URL: &str = "https://github.com/robertknight/ocrs-models";
+
+#[cfg(feature = "ocr")]
+const MAX_OCRS_PIXELS: f32 = 24_000_000.0;
+
+#[derive(Debug, Clone, Default)]
+pub struct OcrRunOptions<'a> {
+    /// Pages to process (1-based). `None` processes the whole document.
+    pub pages: Option<&'a [u32]>,
+    pub lang: &'a str,
+    pub dpi: u32,
+    /// `"auto"`, `"ocrs"`, `"tesseract"`, or `"windows"`.
+    pub engine: &'a str,
+    /// Also process pages that already contain extractable text.
+    pub force: bool,
+    /// Optional folder containing `text-detection.onnx` and `text-recognition.onnx` for `ocrs`.
+    pub models_dir: Option<&'a Path>,
+}
+
+/// Find the `ocrs` model directory from an explicit path, `$PAPERBAT_OCR_MODELS`, or `ocr-models`
+/// next to the running executable.
+pub fn resolve_ocrs_models_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
+    }
+    if let Some(env_dir) = std::env::var_os("PAPERBAT_OCR_MODELS") {
+        let p = PathBuf::from(env_dir);
+        if p.join(DETECTION_MODEL_FILE).is_file() && p.join(RECOGNITION_MODEL_FILE).is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let p = dir.join("ocr-models");
+        if p.join(DETECTION_MODEL_FILE).is_file() && p.join(RECOGNITION_MODEL_FILE).is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn has_ocrs_models(dir: &Path) -> bool {
+    dir.join(DETECTION_MODEL_FILE).is_file() && dir.join(RECOGNITION_MODEL_FILE).is_file()
+}
+
+/// Pure-Rust `ocrs` text recognizer with models loaded from disk (never touches the network).
+#[cfg(feature = "ocr")]
+pub struct OcrsEngine {
+    engine: ocrs::OcrEngine,
+}
+
+#[cfg(feature = "ocr")]
+impl OcrsEngine {
+    /// Load [`DETECTION_MODEL_FILE`] and [`RECOGNITION_MODEL_FILE`] from `model_dir`.
+    pub fn load(model_dir: &Path) -> Result<Self> {
+        let load = |name: &str| {
+            let path = model_dir.join(name);
+            if !path.is_file() {
+                return Err(PdfError::InvalidInput(format!(
+                    "OCR model not found: {}. Download {DETECTION_MODEL_FILE} and {RECOGNITION_MODEL_FILE} from {OCRS_MODELS_URL}",
+                    path.display()
+                )));
+            }
+            rten::Model::load_file(&path).map_err(|e| {
+                PdfError::InvalidInput(format!("Could not load OCR model {}: {e}", path.display()))
+            })
+        };
+        let params = ocrs::OcrEngineParams {
+            detection_model: Some(load(DETECTION_MODEL_FILE)?),
+            recognition_model: Some(load(RECOGNITION_MODEL_FILE)?),
+            ..Default::default()
+        };
+        let engine = ocrs::OcrEngine::new(params)
+            .map_err(|e| PdfError::InvalidInput(format!("Failed to initialize ocrs engine: {e}")))?;
+        Ok(Self { engine })
+    }
+
+    fn recognize_rgb(&self, image: &image::RgbImage) -> Result<(String, Vec<OcrWord>)> {
+        use ocrs::TextItem;
+        let source = ocrs::ImageSource::from_bytes(image.as_raw(), image.dimensions())
+            .map_err(|e| PdfError::InvalidInput(format!("Invalid OCR image input: {e}")))?;
+        let input = self
+            .engine
+            .prepare_input(source)
+            .map_err(|e| PdfError::InvalidInput(format!("Failed to prepare OCR input: {e}")))?;
+        let detected = self
+            .engine
+            .detect_words(&input)
+            .map_err(|e| PdfError::InvalidInput(format!("OCR word detection failed: {e}")))?;
+        let lines = self.engine.find_text_lines(&input, &detected);
+        let recognized = self
+            .engine
+            .recognize_text(&input, &lines)
+            .map_err(|e| PdfError::InvalidInput(format!("OCR text recognition failed: {e}")))?;
+
+        let (img_w, img_h) = (image.width().max(1) as f32, image.height().max(1) as f32);
+        let mut text_lines = Vec::new();
+        let mut words = Vec::new();
+        for line in recognized.into_iter().flatten() {
+            let line_str = line.to_string();
+            let trimmed = line_str.trim();
+            if !trimmed.is_empty() {
+                text_lines.push(trimmed.to_string());
+            }
+            for w in line.words() {
+                let wtext = w.to_string();
+                let wtext_t = wtext.trim();
+                if wtext_t.is_empty() {
+                    continue;
+                }
+                let (Some(first), Some(last)) = (w.chars().first(), w.chars().last()) else {
+                    continue;
+                };
+                let left = first.rect.left() as f32;
+                let right = last.rect.right() as f32;
+                let top = w
+                    .chars()
+                    .iter()
+                    .map(|c| c.rect.top())
+                    .min()
+                    .unwrap_or(first.rect.top()) as f32;
+                let bottom = w
+                    .chars()
+                    .iter()
+                    .map(|c| c.rect.bottom())
+                    .max()
+                    .unwrap_or(last.rect.bottom()) as f32;
+                let width = (right - left).max(1.0);
+                let height = (bottom - top).max(1.0);
+                words.push(OcrWord {
+                    text: wtext_t.to_string(),
+                    x: (left / img_w).clamp(0.0, 1.0),
+                    y: (top / img_h).clamp(0.0, 1.0),
+                    width: (width / img_w).clamp(0.0, 1.0),
+                    height: (height / img_h).clamp(0.0, 1.0),
+                    confidence: None,
+                });
+            }
+        }
+        Ok((text_lines.join("\n"), words))
+    }
+}
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -132,9 +283,22 @@ pub fn ocr_status() -> OcrStatus {
     let mut engines = Vec::new();
     let mut languages = Vec::new();
 
+    if cfg!(feature = "ocr")
+        && resolve_ocrs_models_dir(None)
+            .as_deref()
+            .is_some_and(has_ocrs_models)
+    {
+        engines.push("ocrs".to_string());
+        languages.push("eng".to_string());
+    }
+
     if let Some(bin) = find_tesseract_bin() {
         engines.push("tesseract".to_string());
-        languages.extend(list_tesseract_langs(&bin));
+        for l in list_tesseract_langs(&bin) {
+            if !languages.contains(&l) {
+                languages.push(l);
+            }
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -623,19 +787,54 @@ pub fn ocr_pdf(
     dpi: u32,
     engine: &str,
 ) -> Result<OcrResult> {
-    let req_engine = engine.trim().to_ascii_lowercase();
+    ocr_pdf_with_options(
+        input,
+        output,
+        &OcrRunOptions {
+            pages,
+            lang,
+            dpi,
+            engine,
+            force: true,
+            models_dir: None,
+        },
+    )
+}
+
+/// Run offline OCR with full options (`ocrs` pure-Rust backend, Tesseract, or Windows OCR,
+/// plus optional skip-pages-with-existing-text behavior).
+pub fn ocr_pdf_with_options(
+    input: &Path,
+    output: Option<&Path>,
+    opts: &OcrRunOptions<'_>,
+) -> Result<OcrResult> {
+    let req_engine = opts.engine.trim().to_ascii_lowercase();
     let tesseract_bin = find_tesseract_bin();
+    let resolved_models = resolve_ocrs_models_dir(opts.models_dir);
+    let ocrs_available = cfg!(feature = "ocr")
+        && resolved_models.as_deref().is_some_and(has_ocrs_models);
+
     let chosen_engine = match req_engine.as_str() {
         "" | "auto" => {
-            if tesseract_bin.is_some() {
+            if ocrs_available {
+                "ocrs".to_string()
+            } else if tesseract_bin.is_some() {
                 "tesseract".to_string()
             } else if cfg!(target_os = "windows") {
                 "windows".to_string()
             } else {
                 return Err(PdfError::InvalidInput(
-                    "No offline OCR engine found. Install tesseract-ocr (e.g. apt install tesseract-ocr / brew install tesseract).".into(),
+                    "No offline OCR engine found. Install tesseract-ocr (e.g. apt install tesseract-ocr / brew install tesseract) or provide ocrs models via --models / PAPERBAT_OCR_MODELS.".into(),
                 ));
             }
+        }
+        "ocrs" => {
+            if !cfg!(feature = "ocr") {
+                return Err(PdfError::InvalidInput(
+                    "The built-in ocrs engine is not enabled in this binary. Use the paperbat CLI or choose 'tesseract' / 'windows'.".into(),
+                ));
+            }
+            "ocrs".to_string()
         }
         "tesseract" => {
             if tesseract_bin.is_none() {
@@ -655,15 +854,28 @@ pub fn ocr_pdf(
         }
         other => {
             return Err(PdfError::InvalidInput(format!(
-                "Unsupported OCR engine '{other}'. Use 'auto', 'tesseract', or 'windows'."
+                "Unsupported OCR engine '{other}'. Use 'auto', 'ocrs', 'tesseract', or 'windows'."
             )));
         }
     };
 
-    let mut doc = Document::load(input)?;
+    let pdf_bytes = std::fs::read(input)?;
+    let mut doc = match Document::load_mem(&pdf_bytes) {
+        Ok(d) => d,
+        Err(lopdf::Error::InvalidPassword | lopdf::Error::Decryption(_)) => {
+            return Err(PdfError::PasswordRequired);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if doc.is_encrypted() {
+        return Err(PdfError::InvalidInput(
+            "Document is password-protected; unlock it before running OCR.".into(),
+        ));
+    }
+
     let page_map = doc.get_pages();
     let total = page_map.len() as u32;
-    let target_pages: Vec<u32> = match pages {
+    let target_pages: Vec<u32> = match opts.pages {
         Some(list) if !list.is_empty() => {
             for &p in list {
                 if p == 0 || p > total {
@@ -675,18 +887,67 @@ pub fn ocr_pdf(
         _ => (1..=total).collect(),
     };
 
-    let scale = (dpi.clamp(150, 300) as f32) / 72.0;
+    #[cfg(feature = "ocr")]
+    let ocrs_engine = if chosen_engine == "ocrs" {
+        let model_dir = resolved_models.as_deref().ok_or_else(|| {
+            PdfError::InvalidInput(format!(
+                "No ocrs model directory found. Pass --models <dir> or set PAPERBAT_OCR_MODELS to a folder containing {DETECTION_MODEL_FILE} and {RECOGNITION_MODEL_FILE} from {OCRS_MODELS_URL}."
+            ))
+        })?;
+        Some(OcrsEngine::load(model_dir)?)
+    } else {
+        None
+    };
+
+    #[cfg(feature = "ocr")]
+    let parsed_pdf = if chosen_engine == "ocrs" {
+        Some(parse_pdf(pdf_bytes)?)
+    } else {
+        None
+    };
+
+    let base_scale = (opts.dpi.clamp(150, 300) as f32) / 72.0;
     let mut page_results = Vec::with_capacity(target_pages.len());
     let mut all_text = Vec::with_capacity(target_pages.len());
     let mut total_words = 0usize;
 
     for page_num in target_pages {
-        let rendered = render_page_png(input, page_num, scale)?;
-        let (text, words) = if chosen_engine == "tesseract" {
-            let bin = tesseract_bin.as_deref().expect("checked above");
-            run_tesseract_on_png(bin, &rendered.png_bytes, rendered.width, rendered.height, lang)?
+        if output.is_some()
+            && !opts.force
+            && doc
+                .extract_text(&[page_num])
+                .is_ok_and(|t| !t.trim().is_empty())
+        {
+            page_results.push(OcrPageResult {
+                page: page_num,
+                word_count: 0,
+                text: String::new(),
+            });
+            continue;
+        }
+
+        let (text, words) = if chosen_engine == "ocrs" {
+            #[cfg(feature = "ocr")]
+            {
+                let page_id = page_map[&page_num];
+                let (pw, ph) = displayed_size(&doc, page_id);
+                let scale = base_scale.min((MAX_OCRS_PIXELS / (pw * ph).max(1.0)).sqrt());
+                let rgba = render_page_rgba(parsed_pdf.as_ref().expect("parsed above"), page_num, scale)?;
+                let rgb = image::DynamicImage::ImageRgba8(rgba).into_rgb8();
+                ocrs_engine.as_ref().expect("loaded above").recognize_rgb(&rgb)?
+            }
+            #[cfg(not(feature = "ocr"))]
+            {
+                unreachable!("guarded above")
+            }
         } else {
-            run_windows_ocr_on_png(&rendered.png_bytes, rendered.width, rendered.height, lang)?
+            let rendered = render_page_png(input, page_num, base_scale)?;
+            if chosen_engine == "tesseract" {
+                let bin = tesseract_bin.as_deref().expect("checked above");
+                run_tesseract_on_png(bin, &rendered.png_bytes, rendered.width, rendered.height, opts.lang)?
+            } else {
+                run_windows_ocr_on_png(&rendered.png_bytes, rendered.width, rendered.height, opts.lang)?
+            }
         };
 
         if output.is_some()
@@ -710,9 +971,13 @@ pub fn ocr_pdf(
     }
 
     let used_lang = {
-        let t = lang.trim();
+        let t = opts.lang.trim();
         if t.is_empty() {
-            "auto".to_string()
+            if chosen_engine == "ocrs" {
+                "eng".to_string()
+            } else {
+                "auto".to_string()
+            }
         } else {
             t.to_string()
         }

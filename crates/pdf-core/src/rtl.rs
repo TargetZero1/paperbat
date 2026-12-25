@@ -276,8 +276,8 @@ mod tests {
     fn presentation_forms_convert_to_logical() {
         // "كتاب رسمي" as shaped visual glyphs.
         let visual = "\u{fef3}\u{fee2}\u{feb3}\u{fead} \u{fe8f}\u{fe8e}\u{fe98}\u{fedb}";
-        assert!(has_presentation_forms(&visual));
-        assert_eq!(fix_rtl_line(&visual), "كتاب رسمي");
+        assert!(has_presentation_forms(visual));
+        assert_eq!(fix_rtl_line(visual), "كتاب رسمي");
     }
 
     #[test]

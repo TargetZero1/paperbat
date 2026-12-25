@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "android")]
+mod android_file_import;
+#[cfg(not(target_os = "android"))]
+mod clipboard;
 #[cfg(target_os = "macos")]
 mod macos;
 mod printing;
@@ -163,6 +167,24 @@ fn cmd_toggle_fullscreen(app: tauri::AppHandle) -> Result<bool, String> {
     }
     let _ = app;
     Ok(false)
+}
+
+#[tauri::command]
+async fn cmd_import_android_file(app: tauri::AppHandle, uri: String) -> Result<String, String> {
+    if !uri.starts_with("content://") {
+        return Ok(uri);
+    }
+    #[cfg(target_os = "android")]
+    {
+        return app
+            .state::<android_file_import::AndroidFileImport<tauri::Wry>>()
+            .import_file(&uri);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(uri)
+    }
 }
 
 #[tauri::command]
@@ -495,9 +517,25 @@ struct CertSignRequest {
     location: Option<String>,
     contact: Option<String>,
     image_base64: Option<String>,
+    show_details: bool,
     labels: AppearanceLabels,
     lock_document: bool,
     utc_offset_minutes: i32,
+}
+
+/// The picture on the clipboard as an image file, or `None` when there is none.
+#[tauri::command]
+async fn cmd_clipboard_image() -> Result<Option<String>, String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            clipboard::image_file().map(|path| path.map(|p| p.to_string_lossy().into_owned()))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(target_os = "android")]
+    Ok(None)
 }
 
 #[tauri::command]
@@ -522,7 +560,7 @@ async fn cmd_sign_with_certificate(
                 .as_deref()
                 .map(decode_data_url)
                 .transpose()?,
-            show_details: true,
+            show_details: request.show_details,
             labels: request.labels,
             lock_document: request.lock_document,
             time: Some(SigningTime::now(request.utc_offset_minutes)),
@@ -1467,6 +1505,9 @@ pub fn run() {
         .manage(PdfRenderCache::new())
         .plugin(tauri_plugin_dialog::init());
 
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(android_file_import::plugin());
+
     #[cfg(not(target_os = "android"))]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
         show_main_window(app);
@@ -1603,6 +1644,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             cmd_get_startup_files,
             cmd_toggle_fullscreen,
+            cmd_import_android_file,
             cmd_update_metadata,
             cmd_quit_app,
             cmd_create_temp_output,
@@ -1656,6 +1698,7 @@ pub fn run() {
             scanner::cmd_scan_insert_page,
             cmd_burst_pdf,
             cmd_insert_image_on_page,
+            cmd_clipboard_image,
             cmd_read_image_preview,
             cmd_inspect_page_elements,
             cmd_edit_text_block,

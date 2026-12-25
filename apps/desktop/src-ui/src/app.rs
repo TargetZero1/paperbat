@@ -689,6 +689,52 @@ pub fn App() -> impl IntoView {
         });
     });
 
+    let remove_recent_cb = Callback::new(move |path: String| {
+        set_recent_files.update(|list| {
+            list.retain(|r| r.path != path);
+        });
+        set_recent_thumbs.update(|m| {
+            m.remove(&path);
+        });
+    });
+
+    let clear_recents_cb = Callback::new(move |_: ()| {
+        let mut kept_starred = false;
+        let mut removed_paths = Vec::new();
+        set_recent_files.update(|list| {
+            let has_unstarred = list.iter().any(|r| !r.starred);
+            if has_unstarred {
+                for r in list.iter() {
+                    if !r.starred {
+                        removed_paths.push(r.path.clone());
+                    }
+                }
+                list.retain(|r| r.starred);
+                kept_starred = !list.is_empty();
+            } else {
+                for r in list.iter() {
+                    removed_paths.push(r.path.clone());
+                }
+                list.clear();
+            }
+        });
+        set_recent_thumbs.update(|m| {
+            for p in &removed_paths {
+                m.remove(p);
+            }
+        });
+        if !removed_paths.is_empty() {
+            set_status.set(StatusMsg {
+                kind: StatusKind::Idle,
+                text: if kept_starred {
+                    "Cleared unstarred recent files (starred files kept).".to_string()
+                } else {
+                    "Cleared recent files.".to_string()
+                },
+            });
+        }
+    });
+
     // Apply live edit -> push current file onto undo stack
     let apply_edit_cb = Callback::new(move |(new_path, label): (String, String)| {
         let cur_id = active_tab_id.get_untracked();
@@ -1700,6 +1746,8 @@ pub fn App() -> impl IntoView {
                             on_open_spaces=Callback::new(move |_| set_active_tab_id.set("spaces".to_string()))
                             on_open_all_tools=Callback::new(move |_| set_active_tab_id.set("all_tools".to_string()))
                             on_toggle_star=toggle_star_cb
+                            on_remove_recent=remove_recent_cb
+                            on_clear_recent=clear_recents_cb
                             on_combine_files=combine_files_cb
                             on_images_to_pdf=images_to_pdf_cb
                             on_scan_to_pdf=scan_to_pdf_cb

@@ -827,5 +827,16 @@
   "updates.title": "Check for Updates",
   "updates.up_to_date": "You are on the latest release.",
   "updates.verified": "Checksum verified. Starting update...",
-  "updates.verifying": "Fetching SHA256SUMS.txt..."
+  "updates.verifying": "Fetching SHA256SUMS.txt...",
+  "home.clear_recent": "Clear recent",
+  "home.remove_recent": "Remove from recent",
+  "certsign.show_as": "On the page",
+  "certsign.show_full": "Signature and details",
+  "certsign.show_image": "Signature only",
+  "certsign.show_none": "Invisible",
+  "certsign.invisible_hint": "Nothing appears on the page. The signature is listed in the Signatures panel.",
+  "certsign.need_image": "Add a handwritten signature to sign this way.",
+  "certsign.sign_invisible": "Invisible signature…",
+  "studio.tool_paste_image": "Paste Image (Ctrl+V)",
+  "studio.status.no_clipboard_image": "The clipboard has no image."
 }

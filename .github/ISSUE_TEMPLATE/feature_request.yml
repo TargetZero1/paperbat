@@ -1,0 +1,34 @@
+name: Feature request
+description: Suggest an improvement or new tool for Paperbat
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      placeholder: Describe the workflow or pain point you ran into.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      placeholder: Describe what you would like to see in the desktop app, CLI, or MCP server.
+    validations:
+      required: true
+  - type: dropdown
+    id: offline
+    attributes:
+      label: Does this work offline?
+      description: Paperbat is offline-first by default.
+      options:
+        - Yes, fully offline
+        - Optional / opt-in only
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds or reference tools worth noting.

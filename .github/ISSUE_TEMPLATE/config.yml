@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions and translations
+    url: https://github.com/TargetZero1/paperbat/discussions
+    about: Ask usage questions, share feedback, or coordinate translations.
+  - name: Security vulnerabilities
+    url: https://github.com/TargetZero1/paperbat/blob/main/SECURITY.md
+    about: Please report security issues privately instead of opening a public issue.

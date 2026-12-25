@@ -9,6 +9,18 @@ use leptos::prelude::*;
 
 /// Only the location of the digital ID is remembered, never its password.
 const LAST_ID_KEY: &str = "paperbat.sign.last_id";
+const APPEARANCE_KEY: &str = "paperbat.sign.appearance";
+
+/// What the signature shows on the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Appearance {
+    /// Handwritten signature (or name) next to who signed and when.
+    Full,
+    /// The handwritten signature alone.
+    ImageOnly,
+    /// Nothing on the page.
+    Invisible,
+}
 
 /// Everything the dialog decides; the page and the box come from the document view.
 #[derive(Debug, Clone)]
@@ -20,6 +32,7 @@ pub struct CertSignChoice {
     pub contact: Option<String>,
     pub labels: AppearanceLabels,
     pub lock_document: bool,
+    pub appearance: Appearance,
 }
 
 fn file_name(path: &str) -> String {
@@ -38,6 +51,12 @@ pub fn CertSignModal(
     image: Signal<Option<String>>,
     on_pick_image: Callback<()>,
     on_clear_image: Callback<()>,
+    /// Opened from the "invisible signature" button.
+    #[prop(into)]
+    start_invisible: Signal<bool>,
+    /// Signing into a prepared field, which always shows on the page.
+    #[prop(into)]
+    field_selected: Signal<bool>,
     /// Another dialog is open on top of this one and owns the Escape key.
     #[prop(into)]
     covered: Signal<bool>,
@@ -62,6 +81,31 @@ pub fn CertSignModal(
     let location = RwSignal::new(String::new());
     let contact = RwSignal::new(String::new());
     let lock = RwSignal::new(false);
+    let appearance = RwSignal::new(
+        if start_invisible.get_untracked() && !field_selected.get_untracked() {
+            Appearance::Invisible
+        } else if storage_get(APPEARANCE_KEY).as_deref() == Some("image") {
+            Appearance::ImageOnly
+        } else {
+            Appearance::Full
+        },
+    );
+    let choose_appearance = move |next: Appearance| {
+        appearance.set(next);
+        match next {
+            Appearance::Full => storage_set(APPEARANCE_KEY, "full"),
+            Appearance::ImageOnly => {
+                storage_set(APPEARANCE_KEY, "image");
+                if image.with_untracked(Option::is_none) {
+                    on_pick_image.run(());
+                }
+            }
+            Appearance::Invisible => {}
+        }
+    };
+    let image_missing = Signal::derive(move || {
+        appearance.get() == Appearance::ImageOnly && image.with(Option::is_none)
+    });
 
     let creating = RwSignal::new(false);
     let new_name = RwSignal::new(String::new());
@@ -188,7 +232,7 @@ pub fn CertSignModal(
         let Some(path) = id_path.get_untracked() else {
             return;
         };
-        if !usable.get_untracked() || busy.get_untracked() {
+        if !usable.get_untracked() || busy.get_untracked() || image_missing.get_untracked() {
             return;
         }
         on_sign.run(CertSignChoice {
@@ -199,6 +243,7 @@ pub fn CertSignModal(
             contact: non_empty(contact.get_untracked()),
             labels: labels(),
             lock_document: lock.get_untracked() && can_lock.get_untracked(),
+            appearance: appearance.get_untracked(),
         });
     };
 
@@ -323,7 +368,52 @@ pub fn CertSignModal(
                         })}
 
                         <Show when=move || usable.get()>
-                            <div class="cs-preview" aria-label=move || i18n.t("certsign.preview", "Preview")>
+                            <div class="sig-tabs" role="radiogroup" aria-label=move || i18n.t("certsign.show_as", "On the page")>
+                                <button
+                                    type="button"
+                                    role="radio"
+                                    class=move || if appearance.get() == Appearance::Full { "sig-tab active" } else { "sig-tab" }
+                                    aria-checked=move || (appearance.get() == Appearance::Full).to_string()
+                                    on:click=move |_| choose_appearance(Appearance::Full)
+                                >
+                                    {move || i18n.t("certsign.show_full", "Signature and details")}
+                                </button>
+                                <button
+                                    type="button"
+                                    role="radio"
+                                    class=move || if appearance.get() == Appearance::ImageOnly { "sig-tab active" } else { "sig-tab" }
+                                    aria-checked=move || (appearance.get() == Appearance::ImageOnly).to_string()
+                                    on:click=move |_| choose_appearance(Appearance::ImageOnly)
+                                >
+                                    {move || i18n.t("certsign.show_image", "Signature only")}
+                                </button>
+                                <Show when=move || !field_selected.get()>
+                                    <button
+                                        type="button"
+                                        role="radio"
+                                        class=move || if appearance.get() == Appearance::Invisible { "sig-tab active" } else { "sig-tab" }
+                                        aria-checked=move || (appearance.get() == Appearance::Invisible).to_string()
+                                        on:click=move |_| choose_appearance(Appearance::Invisible)
+                                    >
+                                        {move || i18n.t("certsign.show_none", "Invisible")}
+                                    </button>
+                                </Show>
+                            </div>
+                            <Show
+                                when=move || appearance.get() != Appearance::Invisible
+                                fallback=move || view! {
+                                    <p class="sig-hint" style="margin:0;line-height:1.45">
+                                        {move || i18n.t(
+                                            "certsign.invisible_hint",
+                                            "Nothing appears on the page. The signature is listed in the Signatures panel.",
+                                        )}
+                                    </p>
+                                }
+                            >
+                            <div
+                                class=move || if appearance.get() == Appearance::ImageOnly { "cs-preview image-only" } else { "cs-preview" }
+                                aria-label=move || i18n.t("certsign.preview", "Preview")
+                            >
                                 {move || match image.get() {
                                     Some(src) => view! { <img src=src alt="" /> }.into_any(),
                                     None => view! {
@@ -332,22 +422,24 @@ pub fn CertSignModal(
                                         </span>
                                     }.into_any(),
                                 }}
-                                <div>
-                                    {move || {
-                                        let l = labels();
-                                        let name = identity.get().map(|i| i.common_name).unwrap_or_default();
-                                        let mut lines = vec![
-                                            format!("{}: {name}", l.signed_by),
-                                            format!("{}: {}", l.date, i18n.t("certsign.date_now", "time of signing")),
-                                        ];
-                                        for (label, value) in [(l.reason, reason.get()), (l.location, location.get())] {
-                                            if let Some(v) = non_empty(value) {
-                                                lines.push(format!("{label}: {v}"));
+                                <Show when=move || appearance.get() == Appearance::Full>
+                                    <div>
+                                        {move || {
+                                            let l = labels();
+                                            let name = identity.get().map(|i| i.common_name).unwrap_or_default();
+                                            let mut lines = vec![
+                                                format!("{}: {name}", l.signed_by),
+                                                format!("{}: {}", l.date, i18n.t("certsign.date_now", "time of signing")),
+                                            ];
+                                            for (label, value) in [(l.reason, reason.get()), (l.location, location.get())] {
+                                                if let Some(v) = non_empty(value) {
+                                                    lines.push(format!("{label}: {v}"));
+                                                }
                                             }
-                                        }
-                                        lines.into_iter().map(|line| view! { <div>{line}</div> }).collect_view()
-                                    }}
-                                </div>
+                                            lines.into_iter().map(|line| view! { <div>{line}</div> }).collect_view()
+                                        }}
+                                    </div>
+                                </Show>
                             </div>
                             <div class="cs-row">
                                 <button type="button" class="btn btn-sm" on:click=move |_| on_pick_image.run(())>
@@ -358,12 +450,19 @@ pub fn CertSignModal(
                                         i18n.t("certsign.add_image", "Add handwritten signature…")
                                     }}</span>
                                 </button>
-                                <Show when=move || image.with(Option::is_some)>
+                                <Show when=move || image.with(Option::is_some) && appearance.get() == Appearance::Full>
                                     <button type="button" class="btn btn-sm" on:click=move |_| on_clear_image.run(())>
                                         {move || i18n.t("certsign.name_only", "Use name only")}
                                     </button>
                                 </Show>
                             </div>
+
+                            <Show when=move || image_missing.get()>
+                                <p class="sig-hint" style="margin:0">
+                                    {move || i18n.t("certsign.need_image", "Add a handwritten signature to sign this way.")}
+                                </p>
+                            </Show>
+                            </Show>
 
                             <div class="cs-grid">
                                 {text_field("certsign.reason", "Reason (optional)", reason, "text")}
@@ -424,7 +523,7 @@ pub fn CertSignModal(
                             <button
                                 type="button"
                                 class="btn btn-primary"
-                                disabled=move || !usable.get() || busy.get()
+                                disabled=move || !usable.get() || busy.get() || image_missing.get()
                                 on:click=sign
                             >
                                 {move || i18n.t("certsign.sign", "Sign and save…")}

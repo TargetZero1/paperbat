@@ -121,9 +121,12 @@ pub use inspect::{
     unlock_pdf,
 };
 pub use ocr::{
-    OcrPageResult, OcrResult, OcrStatus, OcrWord, ocr_pdf, ocr_status, parse_tesseract_tsv,
-    parse_windows_ocr_json,
+    DETECTION_MODEL_FILE, OCRS_MODELS_URL, OcrPageResult, OcrResult, OcrRunOptions, OcrStatus,
+    OcrWord, RECOGNITION_MODEL_FILE, ocr_pdf, ocr_pdf_with_options, ocr_status,
+    parse_tesseract_tsv, parse_windows_ocr_json, resolve_ocrs_models_dir,
 };
+#[cfg(feature = "ocr")]
+pub use ocr::OcrsEngine;
 pub use organize::{
     PageTransform, insert_file_pages_after, merge_pdfs, parse_page_ranges, reorder_and_transform,
     rotate_pages, split_pdf,

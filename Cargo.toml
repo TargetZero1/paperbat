@@ -39,7 +39,7 @@ strip = true
 panic = "abort"
 overflow-checks = true
 
-# Keep hot PDF rasterization & image compression crates at max speed (-O3)
+# Keep hot PDF rasterization, image compression & OCR crates at max speed (-O3)
 [profile.release.package.pdf-core]
 opt-level = 3
 [profile.release.package.hayro]
@@ -51,4 +51,18 @@ opt-level = 3
 [profile.release.package.image]
 opt-level = 3
 [profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.ocrs]
+opt-level = 3
+[profile.release.package.rten]
+opt-level = 3
+[profile.release.package.rten-gemm]
+opt-level = 3
+[profile.release.package.rten-imageproc]
+opt-level = 3
+[profile.release.package.rten-simd]
+opt-level = 3
+[profile.release.package.rten-tensor]
+opt-level = 3
+[profile.release.package.rten-vecmath]
 opt-level = 3
