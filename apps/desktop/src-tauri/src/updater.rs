@@ -172,6 +172,17 @@ fn preferred_asset_for_mode(mode: &str, version: &str) -> Option<String> {
     }
 }
 
+/// Releases carry one disk image per processor: `..._aarch64.dmg` and `..._x64.dmg`.
+#[cfg(not(target_os = "android"))]
+fn dmg_matches_arch(name: &str, arch: &str) -> bool {
+    let suffix = if arch == "aarch64" {
+        "_aarch64.dmg"
+    } else {
+        "_x64.dmg"
+    };
+    name.ends_with(suffix)
+}
+
 #[cfg(target_os = "android")]
 #[tauri::command]
 pub async fn cmd_check_for_updates() -> Result<UpdateInfo, String> {
@@ -248,7 +259,10 @@ pub async fn cmd_check_for_updates() -> Result<UpdateInfo, String> {
             asset_name = Some(found.name.clone());
             asset_url = Some(found.browser_download_url.clone());
         } else if mode == "macos"
-            && let Some(found) = rel.assets.iter().find(|a| a.name.ends_with(".dmg"))
+            && let Some(found) = rel
+                .assets
+                .iter()
+                .find(|a| dmg_matches_arch(&a.name, std::env::consts::ARCH))
         {
             asset_name = Some(found.name.clone());
             asset_url = Some(found.browser_download_url.clone());
@@ -482,4 +496,18 @@ pub fn cmd_open_external_url(url: String) -> Result<(), String> {
         let _ = trimmed;
     }
     Ok(())
+}
+
+#[cfg(all(test, not(target_os = "android")))]
+mod tests {
+    use super::dmg_matches_arch;
+
+    #[test]
+    fn picks_the_disk_image_for_this_processor() {
+        let assets = ["Paperbat_1.2.0_aarch64.dmg", "Paperbat_1.2.0_x64.dmg"];
+        let pick = |arch| assets.iter().find(|a| dmg_matches_arch(a, arch)).copied();
+        assert_eq!(pick("aarch64"), Some(assets[0]));
+        assert_eq!(pick("x86_64"), Some(assets[1]));
+        assert!(!dmg_matches_arch("Paperbat-Portable.exe", "x86_64"));
+    }
 }

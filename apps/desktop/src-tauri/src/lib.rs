@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "macos")]
+mod macos;
 mod printing;
 mod scanner;
 mod updater;
@@ -1285,6 +1287,8 @@ pub fn run() {
 
     builder
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            macos::install_menu(app.handle())?;
             #[cfg(not(target_os = "android"))]
             {
                 let show_item =
@@ -1383,8 +1387,22 @@ pub fn run() {
                     let _ = window.hide();
                     return;
                 }
-                let _ = (window, api);
-                cleanup_session_temp();
+                // Mac apps stay open without windows; the Dock icon brings the window back with
+                // its documents. A hidden full-screen window would leave an empty space behind.
+                #[cfg(target_os = "macos")]
+                {
+                    api.prevent_close();
+                    if window.is_fullscreen().unwrap_or(false) {
+                        let _ = window.set_fullscreen(false);
+                    } else {
+                        let _ = window.hide();
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = (window, api);
+                    cleanup_session_temp();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1453,14 +1471,20 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building Paperbat desktop application")
-        .run(|app, event| {
+        .run(|app, event| match event {
+            tauri::RunEvent::Exit => cleanup_session_temp(),
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } => show_main_window(app),
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            if let tauri::RunEvent::Opened { urls } = event {
+            tauri::RunEvent::Opened { urls } => {
                 let files: Vec<String> = urls
                     .into_iter()
                     .filter_map(|u| {
                         let s = u.as_str();
-                        s.strip_prefix("file://").map(|p| percent_decode(p))
+                        s.strip_prefix("file://").map(percent_decode)
                     })
                     .filter(|p| {
                         let lo = p.to_ascii_lowercase();
@@ -1478,6 +1502,8 @@ pub fn run() {
                     }
                 }
             }
-            let _ = (app, event);
+            _ => {
+                let _ = app;
+            }
         });
 }

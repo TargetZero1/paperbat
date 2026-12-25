@@ -78,6 +78,34 @@ fn save_session_tabs(tabs: &[OpenTab]) {
     }
 }
 
+/// Send Cmd+`key` to whatever has the focus, as if it had been typed.
+fn replay_shortcut(key: &str, shift: bool) {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    let init = web_sys::KeyboardEventInit::new();
+    init.set_key(key);
+    init.set_meta_key(true);
+    init.set_shift_key(shift);
+    init.set_bubbles(true);
+    init.set_cancelable(true);
+    let Ok(event) = web_sys::KeyboardEvent::new_with_keyboard_event_init_dict("keydown", &init)
+    else {
+        return;
+    };
+    let target = doc
+        .active_element()
+        .or_else(|| doc.body().map(|b| b.into()));
+    let unhandled = target.is_some_and(|t| t.dispatch_event(&event) == Ok(true));
+    // Text fields undo their own typing, which a scripted key press does not trigger.
+    if unhandled
+        && key == "z"
+        && let Some(html) = doc.dyn_ref::<web_sys::HtmlDocument>()
+    {
+        let _ = html.exec_command(if shift { "redo" } else { "undo" });
+    }
+}
+
 struct PaletteItem {
     id: &'static str,
     title_key: &'static str,
@@ -934,6 +962,13 @@ pub fn App() -> impl IntoView {
             _ => {}
         });
 
+        // macOS menu bar: replay the shortcut so every existing handler sees it.
+        listen_tauri_event("menu-shortcut", move |payload| {
+            let key = payload.get("key").and_then(|v| v.as_str()).unwrap_or("");
+            let shift = payload.get("shift").and_then(|v| v.as_bool()) == Some(true);
+            replay_shortcut(key, shift);
+        });
+
         listen_tauri_event("tauri://drag-enter", move |_| set_drag_hover.set(true));
         listen_tauri_event("update-progress", move |payload| {
             if let Ok(prog) = serde_json::from_value::<tauri_api::UpdateProgress>(payload) {
@@ -1427,7 +1462,7 @@ pub fn App() -> impl IntoView {
                     >
                         {svg_icon(IC_SEARCH, 13, "currentColor")}
                         <span style="font-size:11.5px;opacity:0.85">{move || i18n.t("nav.search", "Search")}</span>
-                        <kbd>"Ctrl+K"</kbd>
+                        <kbd>{crate::i18n::shortcut("Ctrl+K")}</kbd>
                     </button>
 
                     <input
@@ -1678,7 +1713,7 @@ pub fn App() -> impl IntoView {
                         }}
                     </button>
                     " · "
-                    <kbd>"Ctrl+K"</kbd>" "{move || i18n.t("status.palette", "Command Palette")}" · "
+                    <kbd>{crate::i18n::shortcut("Ctrl+K")}</kbd>" "{move || i18n.t("status.palette", "Command Palette")}" · "
                     <kbd>"?"</kbd>" "{move || i18n.t("status.shortcuts", "Shortcuts")}
                 </span>
             </footer>
@@ -1763,22 +1798,22 @@ pub fn App() -> impl IntoView {
                             </button>
                         </div>
                         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px 18px;font-size:13px">
-                            <div><kbd>"Ctrl+K"</kbd>" "{move || i18n.t("shortcuts.palette", "Command Palette")}</div>
-                            <div><kbd>"Ctrl+O"</kbd>" "{move || i18n.t("shortcuts.open", "Open PDF")}</div>
-                            <div><kbd>"Ctrl+S"</kbd>" / "<kbd>"Ctrl+Shift+S"</kbd>" "{move || i18n.t("shortcuts.save", "Save / As")}</div>
-                            <div><kbd>"Ctrl+Z"</kbd>" / "<kbd>"Ctrl+Y"</kbd>" "{move || i18n.t("shortcuts.undo_redo", "Undo / Redo")}</div>
-                            <div><kbd>"Ctrl+F"</kbd>" "{move || i18n.t("shortcuts.find", "Find in PDF")}</div>
-                            <div><kbd>"Ctrl+D"</kbd>" "{move || i18n.t("shortcuts.properties", "Edit Properties")}</div>
-                            <div><kbd>"Ctrl+P"</kbd>" "{move || i18n.t("shortcuts.print", "Print PDF")}</div>
-                            <div><kbd>"F11"</kbd>" / "<kbd>"Ctrl+L"</kbd>" "{move || i18n.t("shortcuts.present", "Presentation Mode")}</div>
-                            <div><kbd>"Ctrl+0"</kbd>" / "<kbd>"1"</kbd>" / "<kbd>"2"</kbd>" "{move || i18n.t("shortcuts.fit", "Fit / 100% / Width")}</div>
-                            <div><kbd>"Pinch"</kbd>" / "<kbd>"Ctrl+Wheel"</kbd>" "{move || i18n.t("shortcuts.zoom", "Smooth Zoom")}</div>
+                            <div><kbd>{crate::i18n::shortcut("Ctrl+K")}</kbd>" "{move || i18n.t("shortcuts.palette", "Command Palette")}</div>
+                            <div><kbd>{crate::i18n::shortcut("Ctrl+O")}</kbd>" "{move || i18n.t("shortcuts.open", "Open PDF")}</div>
+                            <div><kbd>{crate::i18n::shortcut("Ctrl+S")}</kbd>" / "<kbd>{crate::i18n::shortcut("Ctrl+Shift+S")}</kbd>" "{move || i18n.t("shortcuts.save", "Save / As")}</div>
+                            <div><kbd>{crate::i18n::shortcut("Ctrl+Z")}</kbd>" / "<kbd>{crate::i18n::shortcut("Ctrl+Y")}</kbd>" "{move || i18n.t("shortcuts.undo_redo", "Undo / Redo")}</div>
+                            <div><kbd>{crate::i18n::shortcut("Ctrl+F")}</kbd>" "{move || i18n.t("shortcuts.find", "Find in PDF")}</div>
+                            <div><kbd>{crate::i18n::shortcut("Ctrl+D")}</kbd>" "{move || i18n.t("shortcuts.properties", "Edit Properties")}</div>
+                            <div><kbd>{crate::i18n::shortcut("Ctrl+P")}</kbd>" "{move || i18n.t("shortcuts.print", "Print PDF")}</div>
+                            <div><kbd>"F11"</kbd>" / "<kbd>{crate::i18n::shortcut("Ctrl+L")}</kbd>" "{move || i18n.t("shortcuts.present", "Presentation Mode")}</div>
+                            <div><kbd>{crate::i18n::shortcut("Ctrl+0")}</kbd>" / "<kbd>"1"</kbd>" / "<kbd>"2"</kbd>" "{move || i18n.t("shortcuts.fit", "Fit / 100% / Width")}</div>
+                            <div><kbd>"Pinch"</kbd>" / "<kbd>{crate::i18n::shortcut("Ctrl+Wheel")}</kbd>" "{move || i18n.t("shortcuts.zoom", "Smooth Zoom")}</div>
                             <div><kbd>"↑ ↓ ← →"</kbd>" / "<kbd>"Space"</kbd>" "{move || i18n.t("shortcuts.scroll", "Scroll & Slides")}</div>
-                            <div><kbd>"Ctrl+Shift+±"</kbd>" "{move || i18n.t("shortcuts.rotate", "Rotate CW / CCW")}</div>
+                            <div><kbd>{crate::i18n::shortcut("Ctrl+Shift+±")}</kbd>" "{move || i18n.t("shortcuts.rotate", "Rotate CW / CCW")}</div>
                             <div><kbd>"V"</kbd>" / "<kbd>"H"</kbd>" / "<kbd>"E"</kbd>" "{move || i18n.t("shortcuts.modes", "Select / Hand / Edit")}</div>
                             <div><kbd>"T"</kbd>" / "<kbd>"U"</kbd>" / "<kbd>"S"</kbd>" / "<kbd>"D"</kbd>" "{move || i18n.t("shortcuts.annotate", "Annotate")}</div>
                             <div><kbd>"F4"</kbd>" / "<kbd>"F8"</kbd>" "{move || i18n.t("shortcuts.sidebars", "Toggle Sidebars")}</div>
-                            <div><kbd>"Ctrl+W"</kbd>" / "<kbd>"?"</kbd>" "{move || i18n.t("shortcuts.close_help", "Close Tab / Help")}</div>
+                            <div><kbd>{crate::i18n::shortcut("Ctrl+W")}</kbd>" / "<kbd>"?"</kbd>" "{move || i18n.t("shortcuts.close_help", "Close Tab / Help")}</div>
                         </div>
                     </div>
                 </div>

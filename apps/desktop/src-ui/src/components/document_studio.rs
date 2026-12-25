@@ -4580,7 +4580,7 @@ pub fn DocumentStudio(
                                             <span>
                                                 <strong>{move || i18n.t("studio.inplace_mode_title", "In-Place Edit Mode:")}</strong>
                                                 " " {move || i18n.t("studio.inplace_mode_body", "Click any blue text box or violet image box on the page to edit live (edits are instant & undoable with")}
-                                                " " <kbd>"Ctrl+Z"</kbd> ")."
+                                                " " <kbd>{crate::i18n::shortcut("Ctrl+Z")}</kbd> ")."
                                             </span>
                                         }.into_any()
                                     }

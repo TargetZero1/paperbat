@@ -2,6 +2,10 @@
 
 All notable changes to Paperbat are documented in this file.
 
+## Unreleased
+
+- **macOS**: native menu bar, Mac shortcut symbols, app icon, window reopens from the Dock, and the updater picks the disk image for the processor. Fixed a compile error that broke the macOS build.
+
 ## 1.1.4
 
 ### Redaction fix, file open, text editor, signing, updates, and localization

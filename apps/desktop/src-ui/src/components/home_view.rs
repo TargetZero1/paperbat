@@ -852,7 +852,7 @@ pub fn HomeView(
                                             >
                                                 {svg_icon(IC_FOLDER, 14, "currentColor")}
                                                 <span>{move || i18n.t("home.open_pdf", "Open PDF")}</span>
-                                                <kbd>"Ctrl+O"</kbd>
+                                                <kbd>{crate::i18n::shortcut("Ctrl+O")}</kbd>
                                             </button>
                                             <button
                                                 type="button"

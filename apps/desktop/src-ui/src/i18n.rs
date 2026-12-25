@@ -99,6 +99,30 @@ fn detect_browser_locale(manifest: &[LocaleMeta]) -> Option<String> {
         .map(|m| m.code.clone())
 }
 
+fn is_mac() -> bool {
+    thread_local! {
+        static MAC: bool = web_sys::window()
+            .and_then(|w| w.navigator().platform().ok())
+            .is_some_and(|p| p.starts_with("Mac"));
+    }
+    MAC.with(|m| *m)
+}
+
+/// Name shortcuts the way the platform does: `Ctrl+Shift+S` becomes `⇧⌘S` on a Mac.
+pub fn shortcut(text: &str) -> String {
+    if is_mac() {
+        mac_shortcuts(text)
+    } else {
+        text.to_string()
+    }
+}
+
+fn mac_shortcuts(text: &str) -> String {
+    text.replace("Strg+", "Ctrl+")
+        .replace("Ctrl+Shift+", "⇧⌘")
+        .replace("Ctrl+", "⌘")
+}
+
 fn apply_html_locale(code: &str, dir: &str) {
     if let Some(el) = web_sys::window()
         .and_then(|w| w.document())
@@ -184,12 +208,13 @@ impl I18n {
     }
 
     pub fn t(&self, key: &str, fallback: &str) -> String {
-        self.strings.with(|map| {
+        let text = self.strings.with(|map| {
             map.get(key)
                 .filter(|v| !v.is_empty())
                 .cloned()
                 .unwrap_or_else(|| fallback.to_string())
-        })
+        });
+        shortcut(&text)
     }
 
     pub fn tf(&self, key: &str, fallback: &str, vars: &[(&str, &str)]) -> String {

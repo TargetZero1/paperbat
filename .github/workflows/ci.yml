@@ -40,6 +40,50 @@ jobs:
         working-directory: apps/desktop/src-ui
         run: cargo check --target wasm32-unknown-unknown
 
+  macos-app:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }},wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Trunk & cargo-tauri
+        run: |
+          mkdir -p "$HOME/.cargo/bin"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v0.22.2/trunk-aarch64-apple-darwin.tar.gz" | tar -xz -C "$HOME/.cargo/bin"
+          curl -fsSL -o "$RUNNER_TEMP/cargo-tauri.zip" "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.0/cargo-tauri-aarch64-apple-darwin.zip"
+          unzip -o "$RUNNER_TEMP/cargo-tauri.zip" cargo-tauri -d "$HOME/.cargo/bin"
+      - name: Test (pdf-core + desktop)
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: |
+          mkdir -p apps/desktop/dist
+          cargo test -p pdf-core -p paperbat-desktop
+      - name: Build Paperbat.app and .dmg
+        working-directory: apps/desktop/src-tauri
+        run: cargo tauri build --target ${{ matrix.target }} --bundles app,dmg
+      - name: Check the bundle signature and that the app stays running
+        run: |
+          app="target/${{ matrix.target }}/release/bundle/macos/Paperbat.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            "$app/Contents/MacOS/paperbat-desktop" &
+            pid=$!
+            sleep 12
+            kill -0 "$pid"
+            kill "$pid"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: paperbat-macos-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+
   android-apk:
     runs-on: ubuntu-24.04
     steps:

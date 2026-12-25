@@ -144,10 +144,37 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install Trunk & cargo-tauri
         run: |
+          mkdir -p "$HOME/.cargo/bin"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           curl -fsSL "https://github.com/trunk-rs/trunk/releases/download/v0.22.2/trunk-aarch64-apple-darwin.tar.gz" | tar -xz -C "$HOME/.cargo/bin"
           curl -fsSL "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.0/cargo-tauri-aarch64-apple-darwin.zip" -o /tmp/cargo-tauri.zip
           unzip -o /tmp/cargo-tauri.zip -d "$HOME/.cargo/bin"
           chmod +x "$HOME/.cargo/bin/cargo-tauri"
+      # Without these secrets the app is signed ad hoc: it runs, but users must allow it once in
+      # System Settings > Privacy & Security.
+      - name: Use the Apple Developer ID when configured
+        env:
+          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          ID: ${{ secrets.APPLE_ID }}
+          PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$CERTIFICATE" ]; then
+            {
+              echo "APPLE_CERTIFICATE=$(printf '%s' "$CERTIFICATE" | tr -d '\r\n')"
+              echo "APPLE_CERTIFICATE_PASSWORD=$CERTIFICATE_PASSWORD"
+              echo "APPLE_SIGNING_IDENTITY=$SIGNING_IDENTITY"
+            } >> "$GITHUB_ENV"
+          fi
+          if [ -n "$CERTIFICATE" ] && [ -n "$ID" ]; then
+            {
+              echo "APPLE_ID=$ID"
+              echo "APPLE_PASSWORD=$PASSWORD"
+              echo "APPLE_TEAM_ID=$TEAM_ID"
+            } >> "$GITHUB_ENV"
+          fi
       - name: Build Tauri 2 + Pure-Rust WASM macOS .dmg
         working-directory: apps/desktop/src-tauri
         env:
