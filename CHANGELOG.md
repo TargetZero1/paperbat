@@ -2,7 +2,7 @@
 
 All notable changes to Paperbat are documented in this file.
 
-## 1.1.5 (Unreleased)
+## 1.1.5
 
 ### Offline OCR, certificate signing, image signatures, RTL extraction, comments panel, and packaging
 - **Triple-backend 100% offline OCR (`crates/pdf-core/src/ocr.rs`, `apps/cli`, Desktop UI, MCP `pdf_ocr`)**: Added an optional pure-Rust `ocrs`/`rten` backend enabled only in `paperbat-cli` (`--models`, `--force`, `--engine ocrs`, keeping the desktop installer compact) from `@cbhat5` (#30), alongside Tesseract CLI and native Windows OCR with an invisible `3 Tr` searchable PDF text layer and encrypted PDF rejection.
@@ -18,7 +18,7 @@ All notable changes to Paperbat are documented in this file.
 - **Community standards**: Added `CODE_OF_CONDUCT.md`, `.github/ISSUE_TEMPLATE/` forms, and `.github/PULL_REQUEST_TEMPLATE.md`.
 
 ### Contributors and community thanks
-Special thanks to `@ahmdze`, `@nhimc0n`, `@cbhat5`, `@Gussaay`, `@h94687820`, `@xmha97`, `@deser7gmail`, `@ameer1raheem33-hub`, `@bentigovai`, `@sgs2ofameer`, `@wazixinho`, and `@sahirsial`.
+Special thanks to `@ahmdze`, `@nhimc0n`, `@cbhat5`, `@Gussaay`, `@h94687820`, `@xmha97`, `@deser7gmail`, `@ameer1raheem33-hub`, `@bentigovai`, `@sgs2ofameer`, `@wazixinho`, `@sahirsial`, and `@ozogt007-gif`.
 
 ## 1.1.4
 
