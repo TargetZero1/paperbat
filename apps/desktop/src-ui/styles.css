@@ -673,7 +673,7 @@ kbd,
   font-size: 13px;
   font-weight: 450;
   cursor: pointer;
-  text-align: left;
+  text-align: start;
   transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
 
@@ -691,7 +691,7 @@ kbd,
 }
 
 .nav-item-badge {
-  margin-left: auto;
+  margin-inline-start: auto;
   font-size: 10.5px;
   font-weight: 600;
   padding: 1px 6px;
@@ -1180,7 +1180,7 @@ kbd,
   background: var(--bg-card-elevated);
   color: var(--text);
   cursor: pointer;
-  text-align: left;
+  text-align: start;
   box-shadow: var(--shadow-sm);
   transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
 }
@@ -1668,7 +1668,7 @@ kbd,
   border: 1px solid var(--border-subtle);
   background: var(--bg-card);
   color: var(--text);
-  text-align: left;
+  text-align: start;
   cursor: pointer;
   box-shadow: var(--shadow-sm), var(--specular);
   transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
@@ -2368,7 +2368,7 @@ kbd,
   color: var(--text-secondary);
   font-size: 12.8px;
   cursor: pointer;
-  text-align: left;
+  text-align: start;
   transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
 
@@ -3058,7 +3058,7 @@ kbd,
 .right-rail {
   width: 44px;
   background: var(--bg-chrome);
-  border-left: 1px solid var(--border-subtle);
+  border-inline-start: 1px solid var(--border-subtle);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -3788,7 +3788,7 @@ kbd,
 }
 
 .space-summary-list {
-  padding-left: 16px;
+  padding-inline-start: 16px;
   display: flex;
   flex-direction: column;
   gap: 5px;
@@ -3891,7 +3891,7 @@ kbd,
   border: none;
   background: transparent;
   color: var(--text);
-  text-align: left;
+  text-align: start;
   padding: 8px 10px;
   border-radius: 7px;
   font-size: 12.5px;
