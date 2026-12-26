@@ -2,6 +2,10 @@
 
 All notable changes to Paperbat are documented in this file.
 
+## Unreleased
+
+- **In-place updates on Windows (`updater.rs`, `app.rs`)**: "Update & Restart" now upgrades the existing install without the setup wizard, keeps the install folder and shortcuts, then restarts Paperbat and reopens your documents. Installs in a custom folder and MSI installs now update with their own package instead of being treated as portable or getting a second copy. Updating waits until unsaved documents are saved, because the restart used to discard them.
+
 ## 1.1.5
 
 ### Offline OCR, certificate signing, image signatures, RTL extraction, comments panel, and packaging

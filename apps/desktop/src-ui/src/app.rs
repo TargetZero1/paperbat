@@ -78,6 +78,12 @@ fn save_session_tabs(tabs: &[OpenTab]) {
     }
 }
 
+/// An update closes the app and clears its temporary files, so a document with unsaved
+/// edits, or one that only exists as a temporary file, has to be saved first.
+fn blocks_update(tab: &OpenTab) -> bool {
+    tab.dirty || tab.original_path.contains("paperbat-session-")
+}
+
 /// Send Cmd+`key` to whatever has the focus, as if it had been typed.
 fn replay_shortcut(key: &str, shift: bool) {
     let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
@@ -2118,6 +2124,22 @@ pub fn App() -> impl IntoView {
                                             }
                                         })}
 
+                                        <Show when=move || can_auto && tabs.with(|l| l.iter().any(blocks_update))>
+                                            <p style="color:#f59e0b;margin:0">
+                                                {move || i18n.tf(
+                                                    "updates.save_first",
+                                                    "Save or close these documents before updating: {files}",
+                                                    &[("files", &tabs.with(|l| {
+                                                        l.iter()
+                                                            .filter(|t| blocks_update(t))
+                                                            .map(|t| t.meta.file_name.clone())
+                                                            .collect::<Vec<_>>()
+                                                            .join(", ")
+                                                    }))],
+                                                )}
+                                            </p>
+                                        </Show>
+
                                         <div class="modal-actions" style="flex-wrap:wrap">
                                             <button
                                                 type="button"
@@ -2144,22 +2166,28 @@ pub fn App() -> impl IntoView {
                                                     <button
                                                         type="button"
                                                         class="btn btn-primary"
-                                                        disabled=move || update_installing.get()
+                                                        disabled=move || {
+                                                            update_installing.get()
+                                                                || tabs.with(|l| l.iter().any(blocks_update))
+                                                        }
                                                         on:click=move |_| {
                                                             set_update_installing.set(true);
                                                             set_update_error.set(None);
                                                             let v = ver.clone();
                                                             let n = an.clone();
                                                             let u = au.clone();
+                                                            let reopen: Vec<String> = tabs.with_untracked(|l| {
+                                                                l.iter().map(|t| t.original_path.clone()).collect()
+                                                            });
                                                             wasm_bindgen_futures::spawn_local(async move {
-                                                                if let Err(err) = tauri_api::download_and_install_update(&v, &n, &u).await {
+                                                                if let Err(err) = tauri_api::download_and_install_update(&v, &n, &u, &reopen).await {
                                                                     set_update_error.try_set(Some(err));
                                                                 }
                                                                 set_update_installing.try_set(false);
                                                             });
                                                         }
                                                     >
-                                                        {i18n.t("updates.install", "Download & Install")}
+                                                        {i18n.t("updates.install", "Update & Restart")}
                                                     </button>
                                                 }.into_any()
                                             } else {
