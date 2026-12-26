@@ -87,7 +87,7 @@ if [ ! -f "$OUT_APPIMAGE" ] || [ ! -f "${OUT_APPIMAGE}.zsync" ]; then
   exit 1
 fi
 
-if ! strings "$OUT_APPIMAGE" | grep -Fq "$UPD_INFO"; then
+if ! readelf -p .upd_info "$OUT_APPIMAGE" 2>/dev/null | grep -Fq "$UPD_INFO" && ! grep -aFq "$UPD_INFO" "$OUT_APPIMAGE"; then
   echo "Embedded update info string not found in $OUT_APPIMAGE" >&2
   exit 1
 fi
