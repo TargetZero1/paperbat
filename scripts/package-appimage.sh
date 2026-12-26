@@ -57,6 +57,7 @@ X-AppImage-Arch=x86_64
 X-AppImage-UpdateURL=https://github.com/${OWNER}/${REPO}
 EOF
 mv "$WORK_DIR/app.desktop" "$DESKTOP_FILE"
+chmod -R a+rX "$WORK_DIR/squashfs-root"
 
 # Resolve or cache appimagetool.
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/paperbat-tools"
