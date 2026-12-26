@@ -1498,7 +1498,8 @@ async fn cmd_create_sample_pdf() -> Result<String, String> {
 pub fn run() {
     updater::cleanup_old_portable_binary();
     let initial_args: Vec<String> = std::env::args().collect();
-    let initial_pdfs = extract_pdf_args(&initial_args, None);
+    let mut initial_pdfs = extract_pdf_args(&initial_args, None);
+    initial_pdfs.extend(updater::take_reopen_files());
 
     let builder = tauri::Builder::default()
         .manage(StartupFiles(Mutex::new(initial_pdfs)))

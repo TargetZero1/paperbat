@@ -1216,13 +1216,15 @@ pub async fn download_and_install_update(
     version: &str,
     asset_name: &str,
     asset_url: &str,
+    reopen: &[String],
 ) -> Result<String, String> {
     tauri_invoke(
         "cmd_download_and_install_update",
         &serde_json::json!({
             "version": version,
             "assetName": asset_name,
-            "assetUrl": asset_url
+            "assetUrl": asset_url,
+            "reopen": reopen
         }),
     )
     .await
