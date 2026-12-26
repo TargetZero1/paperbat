@@ -74,10 +74,13 @@ UPD_INFO="gh-releases-zsync|${OWNER}|${REPO}|latest|${APP_NAME}_*_amd64.AppImage
 OUT_APPIMAGE="$OUT_DIR/${APP_NAME}_${VERSION}_amd64.AppImage"
 rm -f "$OUT_APPIMAGE" "${OUT_APPIMAGE}.zsync"
 
-ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL" \
-  -u "$UPD_INFO" \
-  "$WORK_DIR/squashfs-root" \
-  "$OUT_APPIMAGE"
+(
+  cd "$OUT_DIR"
+  ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL" \
+    -u "$UPD_INFO" \
+    "$WORK_DIR/squashfs-root" \
+    "$(basename "$OUT_APPIMAGE")"
+)
 
 if [ ! -f "$OUT_APPIMAGE" ] || [ ! -f "${OUT_APPIMAGE}.zsync" ]; then
   echo "Expected both $OUT_APPIMAGE and ${OUT_APPIMAGE}.zsync to be generated" >&2
