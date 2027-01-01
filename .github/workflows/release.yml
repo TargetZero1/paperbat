@@ -24,7 +24,6 @@ jobs:
           - { os: macos-latest, target: aarch64-apple-darwin, exe: paperbat, archive: tar.gz }
           - { os: macos-latest, target: x86_64-apple-darwin, exe: paperbat, archive: tar.gz }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, exe: paperbat.exe, archive: zip }
-          - { os: windows-latest, target: aarch64-pc-windows-msvc, exe: paperbat.exe, archive: zip }
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -87,38 +86,6 @@ jobs:
       - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: desktop-windows
-          path: assets/*
-
-  build-desktop-windows-arm64:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          targets: aarch64-pc-windows-msvc,wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
-      - name: Install Trunk & cargo-tauri
-        shell: pwsh
-        run: |
-          $tzip = "$env:TEMP\trunk.zip"
-          Invoke-WebRequest "https://github.com/trunk-rs/trunk/releases/download/v0.22.2/trunk-x86_64-pc-windows-msvc.zip" -OutFile $tzip
-          Expand-Archive $tzip "$env:USERPROFILE\.cargo\bin" -Force
-          $czip = "$env:TEMP\cargo-tauri.zip"
-          Invoke-WebRequest "https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.0/cargo-tauri-x86_64-pc-windows-msvc.zip" -OutFile $czip
-          Expand-Archive $czip "$env:USERPROFILE\.cargo\bin" -Force
-      - name: Build native Windows ARM64 desktop executable
-        working-directory: apps/desktop/src-tauri
-        env:
-          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/paperbat"
-        run: cargo tauri build --no-bundle --target aarch64-pc-windows-msvc -- --locked
-      - name: Collect ARM64 executable
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path assets | Out-Null
-          Copy-Item "target\aarch64-pc-windows-msvc\release\paperbat-desktop.exe" "assets\Paperbat-Portable-arm64.exe"
-      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
-        with:
-          name: desktop-windows-arm64
           path: assets/*
 
   build-desktop-linux:
@@ -244,7 +211,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [build-cli, build-desktop-windows, build-desktop-windows-arm64, build-desktop-linux, build-desktop-macos, build-desktop-android]
+    needs: [build-cli, build-desktop-windows, build-desktop-linux, build-desktop-macos, build-desktop-android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
