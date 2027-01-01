@@ -456,6 +456,64 @@ fn active_stage_el(idx: usize) -> Option<web_sys::Element> {
         .get_element_by_id(&format!("pdf-page-stage-{idx}"))
 }
 
+/// A freehand stroke that is not applied yet. It stays on the page it was drawn on, whichever
+/// page is active when the user scrolls on or presses Apply.
+#[derive(Clone, Debug, PartialEq)]
+struct InkStroke {
+    page: u32,
+    points: Vec<NormPoint>,
+}
+
+/// Pages that have pending strokes, in the order they were first drawn on.
+fn inked_pages(strokes: &[InkStroke]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for stroke in strokes {
+        if !out.contains(&stroke.page) {
+            out.push(stroke.page);
+        }
+    }
+    out
+}
+
+/// What a pointer does on the page while Freehand Draw is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrawPointer {
+    Draw,
+    Pan,
+    Ignore,
+}
+
+/// Pens and the left mouse button draw. Fingers draw until a pen has been used on this device;
+/// from then on they scroll, and a palm resting next to the pen does nothing.
+fn classify_draw_pointer(
+    pointer_type: &str,
+    button: i16,
+    pen_used_before: bool,
+    pen_active: bool,
+) -> DrawPointer {
+    match pointer_type {
+        "touch" if pen_active => DrawPointer::Ignore,
+        "touch" if pen_used_before => DrawPointer::Pan,
+        "pen" | "touch" => DrawPointer::Draw,
+        _ if button == 0 => DrawPointer::Draw,
+        _ => DrawPointer::Ignore,
+    }
+}
+
+/// A palm often touches the screen just before or after the pen tip.
+const PALM_GUARD_MS: f64 = 500.0;
+const PEN_USED_STORAGE_KEY: &str = "paperbat.studio.pen_used";
+
+/// One-finger scroll while Freehand Draw keeps the browser from panning.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FingerPan {
+    pointer_id: i32,
+    start_x: i32,
+    start_y: i32,
+    scroll_left: i32,
+    scroll_top: i32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct ZoomAnchor {
     tab_id: String,
@@ -1617,8 +1675,13 @@ pub fn DocumentStudio(
     let (stamp_index, set_stamp_index) = signal::<usize>(0);
 
     // Freehand ink drawing
-    let (ink_strokes, set_ink_strokes) = signal::<Vec<Vec<NormPoint>>>(Vec::new());
-    let drawing_ink = StoredValue::new(false);
+    let (ink_strokes, set_ink_strokes) = signal::<Vec<InkStroke>>(Vec::new());
+    // Pointer that is drawing the last stroke right now.
+    let drawing_ink = StoredValue::new(None::<i32>);
+    let finger_pan = StoredValue::new(None::<FingerPan>);
+    let pen_used =
+        StoredValue::new(tauri_api::storage_get(PEN_USED_STORAGE_KEY).as_deref() == Some("1"));
+    let last_pen_event = StoredValue::new(f64::MIN);
     let (ink_color, set_ink_color) = signal(TEXT_COLORS[2]);
 
     // Search, Summary, Compare, Bookmarks, Forms, Preflight & Extracted Text
@@ -3882,9 +3945,8 @@ pub fn DocumentStudio(
         });
     }
 
-    // Coordinate conversion helper for active page stage
-    let get_norm_point = move |client_x: i32, client_y: i32| -> Option<NormPoint> {
-        let stage = active_stage_el(active_index.get_untracked())?;
+    // Coordinate conversion helpers: for one page stage, and for the active one
+    let norm_point_in = |stage: &web_sys::Element, client_x: i32, client_y: i32| {
         let rect = stage.get_bounding_client_rect();
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             return None;
@@ -3892,6 +3954,10 @@ pub fn DocumentStudio(
         let x = ((client_x as f64 - rect.left()) / rect.width()).clamp(0.0, 1.0) as f32;
         let y = ((client_y as f64 - rect.top()) / rect.height()).clamp(0.0, 1.0) as f32;
         Some(NormPoint { x, y })
+    };
+    let get_norm_point = move |client_x: i32, client_y: i32| -> Option<NormPoint> {
+        let stage = active_stage_el(active_index.get_untracked())?;
+        norm_point_in(&stage, client_x, client_y)
     };
 
     // Draggable & Corner-Resizable Overlay Pointer Handlers
@@ -4035,23 +4101,80 @@ pub fn DocumentStudio(
     // Point where a new certificate box was started, and the box it replaces.
     let drawing_box = StoredValue::new(None::<(NormPoint, NormalizedRect)>);
 
-    let on_stage_pointer_down = move |ev: leptos::ev::PointerEvent| {
+    // A hovering pen already counts, so the first palm contact is recognized too.
+    let note_pen = move |ev: &leptos::ev::PointerEvent| {
+        if ev.pointer_type() == "pen" {
+            last_pen_event.set_value(js_sys::Date::now());
+            if !pen_used.get_value() {
+                pen_used.set_value(true);
+                tauri_api::storage_set(PEN_USED_STORAGE_KEY, "1");
+            }
+        }
+    };
+
+    let start_draw_pointer = move |ev: &leptos::ev::PointerEvent, page: u32| {
+        note_pen(ev);
+        let Some(stage) = ev
+            .current_target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        else {
+            return;
+        };
+        let pen_active = js_sys::Date::now() - last_pen_event.get_value() < PALM_GUARD_MS;
+        match classify_draw_pointer(
+            &ev.pointer_type(),
+            ev.button(),
+            pen_used.get_value(),
+            pen_active,
+        ) {
+            DrawPointer::Draw if drawing_ink.get_value().is_none() => {
+                let Some(pt) = norm_point_in(&stage, ev.client_x(), ev.client_y()) else {
+                    return;
+                };
+                let _ = stage.set_pointer_capture(ev.pointer_id());
+                drawing_ink.set_value(Some(ev.pointer_id()));
+                set_ink_strokes.update(|strokes| {
+                    strokes.push(InkStroke {
+                        page,
+                        points: vec![pt],
+                    });
+                });
+            }
+            DrawPointer::Pan if finger_pan.get_value().is_none() => {
+                if let Some(viewer) = viewer_ref.get_untracked() {
+                    let _ = stage.set_pointer_capture(ev.pointer_id());
+                    finger_pan.set_value(Some(FingerPan {
+                        pointer_id: ev.pointer_id(),
+                        start_x: ev.client_x(),
+                        start_y: ev.client_y(),
+                        scroll_left: viewer.scroll_left(),
+                        scroll_top: viewer.scroll_top(),
+                    }));
+                }
+            }
+            // A second finger zooms, so it ends the one-finger scroll or the line it began.
+            DrawPointer::Pan => finger_pan.set_value(None),
+            DrawPointer::Draw if ev.pointer_type() == "touch" => {
+                drawing_ink.set_value(None);
+                set_ink_strokes.update(|strokes| {
+                    strokes.pop();
+                });
+            }
+            DrawPointer::Draw | DrawPointer::Ignore => {}
+        }
+    };
+
+    let on_stage_pointer_down = move |ev: leptos::ev::PointerEvent, page: u32| {
+        if quick_mode.get_untracked() == QuickMode::Draw {
+            start_draw_pointer(&ev, page);
+            return;
+        }
         let Some(pt) = get_norm_point(ev.client_x(), ev.client_y()) else {
             return;
         };
         match quick_mode.get_untracked() {
             QuickMode::Text => set_text_pos.set(pt),
             QuickMode::Comment => set_note_pos.set(pt),
-            QuickMode::Draw => {
-                if let Some(el) = ev
-                    .current_target()
-                    .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-                {
-                    let _ = el.set_pointer_capture(ev.pointer_id());
-                }
-                drawing_ink.set_value(true);
-                set_ink_strokes.update(|strokes| strokes.push(vec![pt]));
-            }
             QuickMode::EditContent => {
                 set_selected_text_block.set(None);
                 set_selected_image_block.set(None);
@@ -4079,7 +4202,7 @@ pub fn DocumentStudio(
             // Pressing on the page starts a new selection (or clears it): hide the palette
             // until the button is released and the fresh selection has been read.
             QuickMode::Select => set_selection_popover.set(None),
-            QuickMode::CertSign | QuickMode::Hand => {}
+            QuickMode::CertSign | QuickMode::Draw | QuickMode::Hand => {}
         }
     };
 
@@ -4095,22 +4218,37 @@ pub fn DocumentStudio(
             }
             return;
         }
-        if quick_mode.get_untracked() != QuickMode::Draw || !drawing_ink.get_value() {
+        if quick_mode.get_untracked() != QuickMode::Draw {
             return;
         }
-        let Some(pt) = get_norm_point(ev.client_x(), ev.client_y()) else {
+        note_pen(&ev);
+        if let Some(pan) = finger_pan.get_value()
+            && pan.pointer_id == ev.pointer_id()
+            && let Some(viewer) = viewer_ref.get_untracked()
+        {
+            viewer.set_scroll_left(pan.scroll_left - (ev.client_x() - pan.start_x));
+            viewer.set_scroll_top(pan.scroll_top - (ev.client_y() - pan.start_y));
+            return;
+        }
+        if drawing_ink.get_value() != Some(ev.pointer_id()) {
+            return;
+        }
+        let Some(pt) = ev
+            .current_target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            .and_then(|stage| norm_point_in(&stage, ev.client_x(), ev.client_y()))
+        else {
             return;
         };
         set_ink_strokes.update(|strokes| {
             if let Some(last) = strokes.last_mut() {
-                last.push(pt);
-            } else {
-                strokes.push(vec![pt]);
+                last.points.push(pt);
             }
         });
     };
 
-    let on_stage_pointer_up = move |_: leptos::ev::PointerEvent| {
+    // Also runs on pointercancel: without it a hovering pen would keep extending the stroke.
+    let on_stage_pointer_up = move |ev: leptos::ev::PointerEvent| {
         if let Some((_, previous)) = drawing_box.get_value() {
             drawing_box.set_value(None);
             // A click without a real drag keeps the box that was there.
@@ -4119,7 +4257,15 @@ pub fn DocumentStudio(
                 set_overlay_rect.set(previous);
             }
         }
-        drawing_ink.set_value(false);
+        if drawing_ink.get_value() == Some(ev.pointer_id()) {
+            drawing_ink.set_value(None);
+        }
+        if finger_pan
+            .get_value()
+            .is_some_and(|pan| pan.pointer_id == ev.pointer_id())
+        {
+            finger_pan.set_value(None);
+        }
     };
 
     // -----------------------------------------------------------------------
@@ -5205,8 +5351,25 @@ pub fn DocumentStudio(
                             .await
                         }
                         QuickMode::Draw => {
-                            tauri_api::add_freehand_ink(&path, page, &strokes, 2.6, icolor, &out)
-                                .await
+                            // Later pages build on the file that already has the earlier ones.
+                            let mut res = Ok(());
+                            let mut source = path.clone();
+                            for ink_page in inked_pages(&strokes) {
+                                let on_page: Vec<Vec<NormPoint>> = strokes
+                                    .iter()
+                                    .filter(|s| s.page == ink_page)
+                                    .map(|s| s.points.clone())
+                                    .collect();
+                                res = tauri_api::add_freehand_ink(
+                                    &source, ink_page, &on_page, 2.6, icolor, &out,
+                                )
+                                .await;
+                                if res.is_err() {
+                                    break;
+                                }
+                                source = out.clone();
+                            }
+                            res
                         }
                         QuickMode::Highlight => {
                             tauri_api::add_highlight(&path, page, rect, region_hl, &out).await
@@ -8019,8 +8182,10 @@ pub fn DocumentStudio(
                         node_ref=viewer_ref
                         class=move || {
                             let mut c = String::from("viewer-scroll");
-                            if quick_mode.get() == QuickMode::Hand {
-                                c.push_str(" hand-mode");
+                            match quick_mode.get() {
+                                QuickMode::Hand => c.push_str(" hand-mode"),
+                                QuickMode::Draw => c.push_str(" draw-mode"),
+                                _ => {}
                             }
                             if hand_panning.get() {
                                 c.push_str(" hand-panning");
@@ -8196,10 +8361,11 @@ pub fn DocumentStudio(
                                                     if !is_active_page() {
                                                         set_active_index.set(idx);
                                                     }
-                                                    on_stage_pointer_down(ev);
+                                                    on_stage_pointer_down(ev, src_page);
                                                 }
                                                 on:pointermove=on_stage_pointer_move
                                                 on:pointerup=on_stage_pointer_up
+                                                on:pointercancel=on_stage_pointer_up
                                             >
                                                 {move || {
                                                     if let Some(pimg) = rendered_pages.with(|m| m.get(&src_page).cloned()) {
@@ -8230,6 +8396,45 @@ pub fn DocumentStudio(
                                                         }.into_any()
                                                     }
                                                 }}
+
+                                                // Freehand vector ink live preview (point-scaled to match PDF stroke width 2.6pt).
+                                                // Every page shows its own strokes, also while another page is active.
+                                                <Show when=move || {
+                                                    quick_mode.get() == QuickMode::Draw
+                                                        && ink_strokes.with(|list| list.iter().any(|s| s.page == src_page))
+                                                }>
+                                                    <svg
+                                                        viewBox=format!("0 0 {base_w:.2} {base_h:.2}")
+                                                        style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none"
+                                                    >
+                                                        {move || {
+                                                            let stroke_col = ink_color.get().css;
+                                                            ink_strokes
+                                                                .get()
+                                                                .into_iter()
+                                                                .filter(|stroke| stroke.page == src_page)
+                                                                .map(|stroke| {
+                                                                    let pts = stroke
+                                                                        .points
+                                                                        .into_iter()
+                                                                        .map(|p| format!("{:.2},{:.2}", p.x * base_w, p.y * base_h))
+                                                                        .collect::<Vec<_>>()
+                                                                        .join(" ");
+                                                                    view! {
+                                                                        <polyline
+                                                                            fill="none"
+                                                                            stroke=stroke_col
+                                                                            stroke-width="2.6"
+                                                                            stroke-linecap="round"
+                                                                            stroke-linejoin="round"
+                                                                            points=pts
+                                                                        />
+                                                                    }
+                                                                })
+                                                                .collect_view()
+                                                        }}
+                                                    </svg>
+                                                </Show>
 
                                                 // Active-page interactive overlays (text selection, edit boxes, draw, sign, etc.)
                                                 <Show when=is_active_page>
@@ -8546,39 +8751,6 @@ pub fn DocumentStudio(
                                                                 ().into_any()
                                                             }
                                                         }}
-                                                    </Show>
-
-                                                    // Freehand vector ink live preview (point-scaled to match PDF stroke width 2.6pt)
-                                                    <Show when=move || quick_mode.get() == QuickMode::Draw && !ink_strokes.with(Vec::is_empty)>
-                                                        <svg
-                                                            viewBox=format!("0 0 {base_w:.2} {base_h:.2}")
-                                                            style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none"
-                                                        >
-                                                            {move || {
-                                                                let stroke_col = ink_color.get().css;
-                                                                ink_strokes
-                                                                    .get()
-                                                                    .into_iter()
-                                                                    .map(|stroke| {
-                                                                        let pts = stroke
-                                                                            .into_iter()
-                                                                            .map(|p| format!("{:.2},{:.2}", p.x * base_w, p.y * base_h))
-                                                                            .collect::<Vec<_>>()
-                                                                            .join(" ");
-                                                                        view! {
-                                                                            <polyline
-                                                                                fill="none"
-                                                                                stroke=stroke_col
-                                                                                stroke-width="2.6"
-                                                                                stroke-linecap="round"
-                                                                                stroke-linejoin="round"
-                                                                                points=pts
-                                                                            />
-                                                                        }
-                                                                    })
-                                                                    .collect_view()
-                                                            }}
-                                                        </svg>
                                                     </Show>
 
                                                     // Live Add Text preview (draggable + 1:1 anchor parity with annotate.rs)
@@ -11322,5 +11494,43 @@ mod bookmark_and_redact_ui_tests {
         assert_eq!(super::normalize_comment_icon_style("PIN"), "pin");
         assert_eq!(super::normalize_comment_icon_style("star"), "star");
         assert_eq!(super::normalize_comment_icon_style("unknown"), "badge");
+    }
+}
+
+#[cfg(test)]
+mod freehand_draw_tests {
+    use super::*;
+
+    #[test]
+    fn pen_draws_and_fingers_scroll_once_a_pen_was_used() {
+        let classify = classify_draw_pointer;
+        assert_eq!(classify("pen", 0, false, false), DrawPointer::Draw);
+        assert_eq!(classify("pen", 0, true, true), DrawPointer::Draw);
+        assert_eq!(classify("touch", 0, false, false), DrawPointer::Draw);
+        assert_eq!(classify("touch", 0, true, false), DrawPointer::Pan);
+        assert_eq!(classify("touch", 0, true, true), DrawPointer::Ignore);
+    }
+
+    #[test]
+    fn only_the_left_mouse_button_draws() {
+        assert_eq!(
+            classify_draw_pointer("mouse", 0, true, true),
+            DrawPointer::Draw
+        );
+        assert_eq!(
+            classify_draw_pointer("mouse", 2, false, false),
+            DrawPointer::Ignore
+        );
+    }
+
+    #[test]
+    fn strokes_are_applied_to_every_page_they_were_drawn_on() {
+        let stroke = |page| InkStroke {
+            page,
+            points: Vec::new(),
+        };
+        let pages = inked_pages(&[stroke(3), stroke(1), stroke(3), stroke(2)]);
+        assert_eq!(pages, vec![3, 1, 2]);
+        assert!(inked_pages(&[]).is_empty());
     }
 }

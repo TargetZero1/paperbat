@@ -2566,6 +2566,11 @@ kbd,
   user-select: none;
 }
 
+/* Without this a pen or finger pans the page, and the browser cancels the stroke. */
+.viewer-scroll.draw-mode .page-stage {
+  touch-action: none;
+}
+
 .viewer-scroll.hand-panning {
   cursor: grabbing;
 }
