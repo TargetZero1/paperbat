@@ -10,14 +10,102 @@ use crate::icons::*;
 use crate::tauri_api::{
     self, BookmarkItem, CompareReport, CropMargins, DocumentAnnotation, EditableImageBlock,
     EditableTextBlock, FormFieldInfo, HeaderFooterConfig, NormPoint, NormalizedRect,
-    PageEditableContent, PageTransform, PdfSummary, PreflightReport, RenderedPage, RgbColor,
-    SearchHit, SignatureInfo, SystemFontFamily, format_bytes, hex_to_rgb, rgb_to_hex,
+    PageEditableContent, PageTransform, PatternRedactReport, PdfSummary, PreflightReport,
+    RenderedPage, RgbColor, SearchHit, SignatureInfo, SystemFontFamily, format_bytes, hex_to_rgb,
+    rgb_to_hex,
 };
 use crate::tool_registry::HomePrefs;
 use crate::types::{OpenTab, OrganizeGridItem, StatusKind};
 use leptos::prelude::*;
 use std::collections::HashMap;
 use wasm_bindgen::{JsCast, JsValue};
+
+/// Validate a 7-character `#rrggbb` hex color string for custom highlight/markup pickers.
+fn normalize_custom_hex_color(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() == 7
+        && trimmed.starts_with('#')
+        && trimmed.bytes().skip(1).all(|b| b.is_ascii_hexdigit())
+    {
+        trimmed.to_ascii_lowercase()
+    } else {
+        "#a855f7".to_string()
+    }
+}
+
+/// Normalize a persisted sticky note icon style identifier to a supported value.
+fn normalize_comment_icon_style(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "note" => "note",
+        "pin" => "pin",
+        "flag" => "flag",
+        "star" => "star",
+        "dot" => "dot",
+        _ => "badge",
+    }
+}
+
+/// Keep outline depth transitions valid: the first item sits at depth 0 and no item may
+/// jump more than one level deeper than its immediate predecessor.
+fn normalize_bookmark_depths(items: &mut [BookmarkItem]) {
+    if let Some(first) = items.first_mut() {
+        first.depth = 0;
+    }
+    for i in 1..items.len() {
+        let max_depth = items[i - 1].depth + 1;
+        if items[i].depth > max_depth {
+            items[i].depth = max_depth;
+        }
+    }
+}
+
+fn bookmark_move_up(items: &mut [BookmarkItem], idx: usize) {
+    if idx > 0 && idx < items.len() {
+        items.swap(idx, idx - 1);
+        normalize_bookmark_depths(items);
+    }
+}
+
+fn bookmark_move_down(items: &mut [BookmarkItem], idx: usize) {
+    if idx + 1 < items.len() {
+        items.swap(idx, idx + 1);
+        normalize_bookmark_depths(items);
+    }
+}
+
+fn bookmark_indent(items: &mut [BookmarkItem], idx: usize) {
+    if idx > 0 && idx < items.len() {
+        let max_depth = items[idx - 1].depth + 1;
+        items[idx].depth = (items[idx].depth + 1).min(max_depth);
+    }
+}
+
+fn bookmark_outdent(items: &mut [BookmarkItem], idx: usize) {
+    if idx < items.len() {
+        items[idx].depth = items[idx].depth.saturating_sub(1);
+        normalize_bookmark_depths(items);
+    }
+}
+
+fn bookmark_remove(items: &mut Vec<BookmarkItem>, idx: usize) {
+    if idx < items.len() {
+        items.remove(idx);
+        normalize_bookmark_depths(items);
+    }
+}
+
+/// Split comma- or newline-separated custom redaction terms, trimming whitespace, dropping
+/// empty entries, and deduplicating exact strings while preserving order.
+fn parse_custom_redact_terms(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split([',', '\n', '\r']) {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() && !out.iter().any(|s: &String| s == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
 
 /// True when an OCR language value (possibly compound, e.g. `ara+eng`) targets
 /// an Arabic-script language served by the PP-OCR model pack.
@@ -164,7 +252,10 @@ enum EditDock {
     Right,
 }
 
-const HIGHLIGHT_SWATCHES: &[&str] = &["#fef08a", "#bbf7d0", "#bae6fd", "#fbcfe8", "#fed7aa"];
+// Shared marker palette for every highlight tool (text-selection palette, Highlight Region
+// quick tool, and Word Ribbon highlight row). These are Tailwind 400 shades, two steps
+// deeper than the earlier 200-level pastels so highlights read clearly on the page.
+const HIGHLIGHT_SWATCHES: &[&str] = &["#facc15", "#4ade80", "#38bdf8", "#f472b6", "#fb923c"];
 
 /// Locale key and English fallback for the color name of each swatch in `HIGHLIGHT_SWATCHES`.
 const HIGHLIGHT_SWATCH_NAMES: &[(&str, &str)] = &[
@@ -1474,6 +1565,10 @@ pub fn DocumentStudio(
     let (marker_hex, set_marker_hex) = signal(HIGHLIGHT_SWATCHES[0].to_string());
     let (region_highlight_hex, set_region_highlight_hex) =
         signal(HIGHLIGHT_SWATCHES[0].to_string());
+    let init_custom_hl = tauri_api::storage_get("paperbat.studio.custom_highlight_hex")
+        .map(|s| normalize_custom_hex_color(&s))
+        .unwrap_or_else(|| "#a855f7".to_string());
+    let (custom_highlight_hex, set_custom_highlight_hex) = signal(init_custom_hl);
 
     // Native print dialog state
     let (print_modal_open, set_print_modal_open) = signal(false);
@@ -1529,10 +1624,37 @@ pub fn DocumentStudio(
     // Search, Summary, Compare, Bookmarks, Forms, Preflight & Extracted Text
     let (search_query, set_search_query) = signal(String::new());
     let (search_hits, set_search_hits) = signal::<Vec<SearchHit>>(Vec::new());
+    // Search highlights belong to the Search panel: once the panel closes (its close button,
+    // another drawer taking its place, or anything else that leaves the Search tab) the hits
+    // and the find-box query are dropped together, so the on-page marks disappear and nothing
+    // still suggests a search whose results are no longer shown.
+    let search_panel_open = StoredValue::new(false);
+    Effect::new(move |_| {
+        let open = right_tab.get() == Some(RightDrawerTab::Search);
+        if search_panel_open.get_value() && !open {
+            set_search_hits.set(Vec::new());
+            set_search_query.set(String::new());
+        }
+        search_panel_open.set_value(open);
+    });
     let (extracted_text, set_extracted_text) = signal::<Option<String>>(None);
     let (summary, set_summary) = signal::<Option<PdfSummary>>(None);
     let (compare_report, set_compare_report) = signal::<Option<CompareReport>>(None);
     let (bookmarks, set_bookmarks) = signal::<Option<Vec<BookmarkItem>>>(None);
+    let (bookmark_editing, set_bookmark_editing) = signal(false);
+    let (bookmark_draft, set_bookmark_draft) = signal::<Vec<BookmarkItem>>(Vec::new());
+    let (new_bookmark_title, set_new_bookmark_title) = signal(String::new());
+    let (new_bookmark_page, set_new_bookmark_page) = signal(String::new());
+    let (redact_preset_email, set_redact_preset_email) = signal(true);
+    let (redact_preset_phone, set_redact_preset_phone) = signal(true);
+    let (redact_preset_card, set_redact_preset_card) = signal(true);
+    let (redact_preset_ssn, set_redact_preset_ssn) = signal(true);
+    let (redact_preset_ipv4, set_redact_preset_ipv4) = signal(false);
+    let (redact_custom_terms, set_redact_custom_terms) = signal(String::new());
+    let (redact_case_sensitive, set_redact_case_sensitive) = signal(false);
+    let (redact_current_page_only, set_redact_current_page_only) = signal(false);
+    let (redact_pattern_report, set_redact_pattern_report) =
+        signal::<Option<PatternRedactReport>>(None);
     let (form_fields, set_form_fields) = signal::<Option<Vec<FormFieldInfo>>>(None);
     let (form_draft, set_form_draft) = signal::<HashMap<String, String>>(HashMap::new());
     let (signatures_info, set_signatures_info) = signal::<Option<Vec<SignatureInfo>>>(None);
@@ -1592,6 +1714,9 @@ pub fn DocumentStudio(
     let init_comment_blink = tauri_api::storage_get("paperbat.comments.blink")
         .map(|s| s == "1" || s == "true")
         .unwrap_or(false);
+    let init_comment_icon_style = tauri_api::storage_get("paperbat.comments.icon_style")
+        .map(|s| normalize_comment_icon_style(&s).to_string())
+        .unwrap_or_else(|| "badge".to_string());
     let (annotations, set_annotations) = signal::<Vec<DocumentAnnotation>>(Vec::new());
     let (comments_panel_open, set_comments_panel_open) = signal(false);
     let (focused_annot_id, set_focused_annot_id) = signal::<Option<String>>(None);
@@ -1599,6 +1724,7 @@ pub fn DocumentStudio(
     let (comment_font_size, set_comment_font_size) = signal::<u32>(init_comment_font);
     let (comment_box_size, set_comment_box_size) = signal::<u32>(init_comment_box);
     let (comment_blink, set_comment_blink) = signal::<bool>(init_comment_blink);
+    let (comment_icon_style, set_comment_icon_style) = signal::<String>(init_comment_icon_style);
 
     // Offline OCR state (built-in ocrs, Tesseract, and native Windows OCR)
     let (ocr_status_info, set_ocr_status_info) = signal::<Option<tauri_api::OcrStatus>>(None);
@@ -1616,7 +1742,9 @@ pub fn DocumentStudio(
     let (ppocr_dl_error, set_ppocr_dl_error) = signal::<Option<String>>(None);
 
     Effect::new(move |_| {
-        if active_tool.get() == Some(StudioToolId::Ocr) && ocr_status_info.with_untracked(Option::is_none) {
+        if active_tool.get() == Some(StudioToolId::Ocr)
+            && ocr_status_info.with_untracked(Option::is_none)
+        {
             wasm_bindgen_futures::spawn_local(async move {
                 if let Ok(st) = tauri_api::ocr_status().await {
                     set_ocr_status_info.try_set(Some(st));
@@ -1807,9 +1935,8 @@ pub fn DocumentStudio(
             });
         } else {
             let target_page = annot.page;
-            let found_idx = pages.with_untracked(|list| {
-                list.iter().position(|p| p.source_page == target_page)
-            });
+            let found_idx =
+                pages.with_untracked(|list| list.iter().position(|p| p.source_page == target_page));
             if let Some(idx) = found_idx {
                 programmatic_scroll_until.set_value(js_sys::Date::now() + 450.0);
                 set_active_index.set(idx);
@@ -1852,10 +1979,8 @@ pub fn DocumentStudio(
                 )
                 .await
                 {
-                    Ok(()) => on_apply_edit.run((
-                        out,
-                        i18n.t("studio.comments.updated", "Updated comment"),
-                    )),
+                    Ok(()) => on_apply_edit
+                        .run((out, i18n.t("studio.comments.updated", "Updated comment"))),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -2116,7 +2241,9 @@ pub fn DocumentStudio(
             let rot = print_current_view_rot.get();
             set_print_preview_url.set(None);
             wasm_bindgen_futures::spawn_local(async move {
-                if let Ok(r) = tauri_api::render_cropped_page(&path, target_page, &rect, rot, 1.5).await {
+                if let Ok(r) =
+                    tauri_api::render_cropped_page(&path, target_page, &rect, rot, 1.5).await
+                {
                     let still_wanted = print_modal_open.get_untracked()
                         && print_page_scope.get_untracked() == "current_view"
                         && print_current_view_page.get_untracked() == target_page;
@@ -2170,8 +2297,10 @@ pub fn DocumentStudio(
                 }
                 let x = ((ix0 - sr.left()) / sr.width()).clamp(0.0, 0.99) as f32;
                 let y = ((iy0 - sr.top()) / sr.height()).clamp(0.0, 0.99) as f32;
-                let w = ((ix1 - ix0) / sr.width()).clamp(0.01, (1.0 - f64::from(x)).max(0.01)) as f32;
-                let h = ((iy1 - iy0) / sr.height()).clamp(0.01, (1.0 - f64::from(y)).max(0.01)) as f32;
+                let w =
+                    ((ix1 - ix0) / sr.width()).clamp(0.01, (1.0 - f64::from(x)).max(0.01)) as f32;
+                let h =
+                    ((iy1 - iy0) / sr.height()).clamp(0.01, (1.0 - f64::from(y)).max(0.01)) as f32;
                 Some(NormalizedRect {
                     x,
                     y,
@@ -2315,8 +2444,8 @@ pub fn DocumentStudio(
         }
     };
 
-    // Apply a marker highlight to the words described by the pending text selection.
-    let apply_text_highlight = move |hex: String| {
+    // Apply a text-selection markup (highlight, underline, or strikeout) to the pending selection.
+    let apply_text_markup = move |hex: String, kind: &'static str| {
         let Some(pop) = selection_popover.get_untracked() else {
             return;
         };
@@ -2333,21 +2462,33 @@ pub fn DocumentStudio(
         set_busy.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             let res = async {
-                let out = tauri_api::create_temp_output("text_highlight").await?;
-                tauri_api::add_text_highlight(&path, page, &pop.rects, color, &pop.text, &out)
+                let out = tauri_api::create_temp_output("text_markup").await?;
+                tauri_api::add_text_markup(&path, page, &pop.rects, color, kind, &pop.text, &out)
                     .await?;
                 Ok::<String, String>(out)
             }
             .await;
             match res {
-                Ok(out) => on_apply_edit.run((
-                    out,
-                    i18n.t("studio.text_highlight.applied", "Highlighted selected text"),
-                )),
+                Ok(out) => {
+                    let msg = match kind {
+                        "underline" => {
+                            i18n.t("studio.text_markup.underlined", "Underlined selected text")
+                        }
+                        "strikeout" => {
+                            i18n.t("studio.text_markup.struck", "Struck out selected text")
+                        }
+                        _ => i18n.t("studio.text_highlight.applied", "Highlighted selected text"),
+                    };
+                    on_apply_edit.run((out, msg));
+                }
                 Err(err) => on_status.run((StatusKind::Err, err)),
             }
             set_busy.try_set(false);
         });
+    };
+
+    let apply_text_highlight = move |hex: String| {
+        apply_text_markup(hex, "highlight");
     };
 
     // Helper: rotate a page in the local page list
@@ -2498,6 +2639,11 @@ pub fn DocumentStudio(
             set_extracted_text.set(None);
             set_summary.set(None);
             set_bookmarks.set(None);
+            set_bookmark_editing.set(false);
+            set_bookmark_draft.set(Vec::new());
+            set_new_bookmark_title.set(String::new());
+            set_new_bookmark_page.set(String::new());
+            set_redact_pattern_report.set(None);
             set_form_fields.set(None);
             set_form_draft.set(HashMap::new());
             set_signatures_info.set(None);
@@ -2642,7 +2788,8 @@ pub fn DocumentStudio(
                             let (preview_url, rect, aspect) =
                                 match tauri_api::read_image_preview(&img_path).await {
                                     Ok(dto) => {
-                                        let aspect = dto.width.max(1) as f32 / dto.height.max(1) as f32;
+                                        let aspect =
+                                            dto.width.max(1) as f32 / dto.height.max(1) as f32;
                                         let rect = fit_aspect_rect(
                                             page_w,
                                             page_h,
@@ -2962,7 +3109,9 @@ pub fn DocumentStudio(
                 {
                     continue;
                 }
-                if let Ok(t) = tauri_api::render_page(&path, p, (0.34 * viewer_dpr()).clamp(0.34, 1.0)).await {
+                if let Ok(t) =
+                    tauri_api::render_page(&path, p, (0.34 * viewer_dpr()).clamp(0.34, 1.0)).await
+                {
                     if thumb_gen.try_get_value() != Some(my_gen) {
                         return;
                     }
@@ -4580,6 +4729,124 @@ pub fn DocumentStudio(
         });
     };
 
+    let handle_save_bookmarks = move |_| {
+        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let max_page = tab.with_untracked(|t| t.meta.page_count.max(1));
+        let mut cleaned: Vec<BookmarkItem> = bookmark_draft
+            .get_untracked()
+            .into_iter()
+            .filter_map(|mut bm| {
+                let title = bm.title.trim().to_string();
+                if title.is_empty() {
+                    return None;
+                }
+                bm.title = title;
+                bm.page_number = bm.page_number.map(|p| p.clamp(1, max_page));
+                Some(bm)
+            })
+            .collect();
+        normalize_bookmark_depths(&mut cleaned);
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::create_temp_output("bookmarks").await {
+                Ok(out) => match tauri_api::set_bookmarks(&path, &cleaned, &out).await {
+                    Ok(count) => {
+                        set_bookmark_editing.try_set(false);
+                        set_bookmarks.try_set(Some(cleaned));
+                        on_apply_edit.run((
+                            out,
+                            i18n.tf(
+                                "studio.status.saved_bookmarks",
+                                "Saved {count} bookmark(s)",
+                                &[("count", &count.to_string())],
+                            ),
+                        ));
+                    }
+                    Err(err) => on_status.run((StatusKind::Err, err)),
+                },
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.try_set(false);
+        });
+    };
+
+    let handle_redact_patterns = move |_| {
+        let mut presets = Vec::new();
+        if redact_preset_email.get_untracked() {
+            presets.push("email".to_string());
+        }
+        if redact_preset_phone.get_untracked() {
+            presets.push("phone".to_string());
+        }
+        if redact_preset_card.get_untracked() {
+            presets.push("credit-card".to_string());
+        }
+        if redact_preset_ssn.get_untracked() {
+            presets.push("ssn".to_string());
+        }
+        if redact_preset_ipv4.get_untracked() {
+            presets.push("ipv4".to_string());
+        }
+        let custom_terms = parse_custom_redact_terms(&redact_custom_terms.get_untracked());
+        if presets.is_empty() && custom_terms.is_empty() {
+            return;
+        }
+        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let case_sensitive = redact_case_sensitive.get_untracked();
+        let pages_opt = if redact_current_page_only.get_untracked() {
+            Some(vec![current_source_page.get_untracked()])
+        } else {
+            None
+        };
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::create_temp_output("redact-patterns").await {
+                Ok(out) => {
+                    match tauri_api::redact_patterns(
+                        &path,
+                        &presets,
+                        &custom_terms,
+                        case_sensitive,
+                        pages_opt.as_deref(),
+                        &out,
+                    )
+                    .await
+                    {
+                        Ok(report) => {
+                            let count = report.matches_redacted;
+                            let pages_affected = report.pages_affected;
+                            set_redact_pattern_report.try_set(Some(report));
+                            if count == 0 {
+                                on_status.run((
+                                    StatusKind::Ok,
+                                    i18n.t(
+                                        "studio.redact.no_matches",
+                                        "No matching patterns found",
+                                    ),
+                                ));
+                            } else {
+                                on_apply_edit.run((
+                                    out,
+                                    i18n.tf(
+                                        "studio.status.redacted_patterns",
+                                        "Redacted {count} match(es) across {pages} page(s)",
+                                        &[
+                                            ("count", &count.to_string()),
+                                            ("pages", &pages_affected.to_string()),
+                                        ],
+                                    ),
+                                ));
+                            }
+                        }
+                        Err(err) => on_status.run((StatusKind::Err, err)),
+                    }
+                }
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.try_set(false);
+        });
+    };
+
     let handle_save_forms = move |_| {
         let path = tab.with_untracked(|t| t.meta.file_path.clone());
         let values = form_draft.get_untracked();
@@ -4770,6 +5037,37 @@ pub fn DocumentStudio(
                     )),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.try_set(false);
+        });
+    };
+
+    let handle_rotate_image = move |degrees: i32| {
+        let Some(target) = selected_image_block.get_untracked() else {
+            return;
+        };
+        set_selected_image_block.set(None);
+        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let page = current_source_page.get_untracked();
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::create_temp_output("rotate-img").await {
+                Ok(out) => {
+                    match tauri_api::rotate_pdf_image(&path, page, target.op_index, degrees, &out)
+                        .await
+                    {
+                        Ok(()) => on_apply_edit.run((
+                            out,
+                            i18n.tf(
+                                "studio.status.rotated_image",
+                                "Rotated embedded image ({name})",
+                                &[("name", &target.xobject_name)],
+                            ),
+                        )),
+                        Err(err) => on_status.run((StatusKind::Err, err)),
+                    }
+                }
                 Err(err) => on_status.run((StatusKind::Err, err)),
             }
             set_busy.try_set(false);
@@ -5476,7 +5774,7 @@ pub fn DocumentStudio(
                             class="color-picker-input"
                             style="width:20px;height:20px"
                             title=move || i18n.t("editor.highlight_custom", "Custom highlight color")
-                            prop:value=move || edit_block_highlight.get().unwrap_or_else(|| "#fef08a".to_string())
+                            prop:value=move || edit_block_highlight.get().unwrap_or_else(|| HIGHLIGHT_SWATCHES[0].to_string())
                             on:input=move |ev| set_edit_block_highlight.set(Some(event_target_value(&ev)))
                         />
                         <button
@@ -5721,7 +6019,36 @@ pub fn DocumentStudio(
                             node_ref=search_input_ref
                             dir="auto"
                             prop:value=move || search_query.get()
-                            on:input=move |ev| set_search_query.set(event_target_value(&ev))
+                            on:input=move |ev| {
+                                let query = event_target_value(&ev);
+                                let emptied = query.trim().is_empty();
+                                set_search_query.set(query);
+                                if emptied {
+                                    // Emptying the find box ends the search and closes its panel.
+                                    set_search_hits.set(Vec::new());
+                                    set_right_tab.update(|t| {
+                                        if *t == Some(RightDrawerTab::Search) {
+                                            *t = None;
+                                        }
+                                    });
+                                }
+                            }
+                            on:keydown=move |ev: leptos::ev::KeyboardEvent| {
+                                if ev.key() == "Escape" {
+                                    ev.prevent_default();
+                                    ev.stop_propagation();
+                                    set_search_query.set(String::new());
+                                    set_search_hits.set(Vec::new());
+                                    set_right_tab.update(|t| {
+                                        if *t == Some(RightDrawerTab::Search) {
+                                            *t = None;
+                                        }
+                                    });
+                                    if let Some(el) = search_input_ref.get_untracked() {
+                                        let _ = el.blur();
+                                    }
+                                }
+                            }
                             placeholder=move || i18n.t("studio.find_placeholder", "Find text (Ctrl+F)")
                         />
                     </form>
@@ -6728,6 +7055,105 @@ pub fn DocumentStudio(
                                 </div>
                             }.into_any(),
 
+                            Some(StudioToolId::Redact) => view! {
+                                <div class="tool-config-box">
+                                    <div style="font-size:12px;color:var(--danger);font-weight:600">
+                                        {move || i18n.t("studio.redact.panel_title", "Offline Auto-Redact")}
+                                    </div>
+                                    <p style="font-size:11.5px;color:var(--text-muted);line-height:1.4">
+                                        {move || i18n.t("studio.redact.panel_hint", "Strips matching text directly from the PDF content stream on your device.")}
+                                    </p>
+                                    <div>
+                                        <label>{move || i18n.t("studio.redact.presets_label", "Presets")}</label>
+                                        <div style="display:flex;flex-wrap:wrap;gap:6px 12px;font-size:12px;margin-top:4px">
+                                            <label style="display:flex;align-items:center;gap:5px;margin:0;font-weight:400">
+                                                <input type="checkbox" prop:checked=move || redact_preset_email.get() on:change=move |ev| set_redact_preset_email.set(event_target_checked(&ev)) />
+                                                {move || i18n.t("studio.redact.preset_email", "Emails")}
+                                            </label>
+                                            <label style="display:flex;align-items:center;gap:5px;margin:0;font-weight:400">
+                                                <input type="checkbox" prop:checked=move || redact_preset_phone.get() on:change=move |ev| set_redact_preset_phone.set(event_target_checked(&ev)) />
+                                                {move || i18n.t("studio.redact.preset_phone", "Phones")}
+                                            </label>
+                                            <label style="display:flex;align-items:center;gap:5px;margin:0;font-weight:400">
+                                                <input type="checkbox" prop:checked=move || redact_preset_card.get() on:change=move |ev| set_redact_preset_card.set(event_target_checked(&ev)) />
+                                                {move || i18n.t("studio.redact.preset_card", "Credit Cards")}
+                                            </label>
+                                            <label style="display:flex;align-items:center;gap:5px;margin:0;font-weight:400">
+                                                <input type="checkbox" prop:checked=move || redact_preset_ssn.get() on:change=move |ev| set_redact_preset_ssn.set(event_target_checked(&ev)) />
+                                                {move || i18n.t("studio.redact.preset_ssn", "SSN")}
+                                            </label>
+                                            <label style="display:flex;align-items:center;gap:5px;margin:0;font-weight:400">
+                                                <input type="checkbox" prop:checked=move || redact_preset_ipv4.get() on:change=move |ev| set_redact_preset_ipv4.set(event_target_checked(&ev)) />
+                                                {move || i18n.t("studio.redact.preset_ipv4", "IPv4")}
+                                            </label>
+                                        </div>
+                                    </div>
+                                    <div>
+                                        <label>{move || i18n.t("studio.redact.custom_label", "Custom terms (comma or newline separated)")}</label>
+                                        <textarea
+                                            class="input"
+                                            rows="2"
+                                            dir="auto"
+                                            style="resize:vertical;font-size:12px"
+                                            placeholder=move || i18n.t("studio.redact.custom_ph", "e.g. Acme Corp, Account 1234")
+                                            prop:value=move || redact_custom_terms.get()
+                                            on:input=move |ev| set_redact_custom_terms.set(event_target_value(&ev))
+                                        />
+                                    </div>
+                                    <div style="display:flex;flex-wrap:wrap;gap:6px 12px;font-size:11.5px">
+                                        <label style="display:flex;align-items:center;gap:5px;margin:0;font-weight:400">
+                                            <input type="checkbox" prop:checked=move || redact_case_sensitive.get() on:change=move |ev| set_redact_case_sensitive.set(event_target_checked(&ev)) />
+                                            {move || i18n.t("studio.redact.case_sensitive", "Case-sensitive")}
+                                        </label>
+                                        <label style="display:flex;align-items:center;gap:5px;margin:0;font-weight:400">
+                                            <input type="checkbox" prop:checked=move || redact_current_page_only.get() on:change=move |ev| set_redact_current_page_only.set(event_target_checked(&ev)) />
+                                            {move || i18n.t("studio.redact.current_page_only", "Current page only")}
+                                        </label>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        class="btn btn-primary"
+                                        disabled=move || {
+                                            let any_preset = redact_preset_email.get()
+                                                || redact_preset_phone.get()
+                                                || redact_preset_card.get()
+                                                || redact_preset_ssn.get()
+                                                || redact_preset_ipv4.get();
+                                            let has_custom = !parse_custom_redact_terms(&redact_custom_terms.get()).is_empty();
+                                            busy.get() || (!any_preset && !has_custom)
+                                        }
+                                        on:click=handle_redact_patterns
+                                    >
+                                        {move || i18n.t("studio.redact.run_btn", "Auto-Redact Live")}
+                                    </button>
+                                    {move || redact_pattern_report.get().map(|rep| view! {
+                                        <div style="border-top:1px solid var(--border);padding-top:8px;font-size:11.5px;display:flex;flex-direction:column;gap:4px">
+                                            <div style="color:var(--text);font-weight:600">
+                                                {if rep.matches_redacted == 0 {
+                                                    i18n.t("studio.redact.no_matches", "No matching patterns found")
+                                                } else {
+                                                    i18n.tf(
+                                                        "studio.status.redacted_patterns",
+                                                        "Redacted {count} match(es) across {pages} page(s)",
+                                                        &[
+                                                            ("count", &rep.matches_redacted.to_string()),
+                                                            ("pages", &rep.pages_affected.to_string()),
+                                                        ],
+                                                    )
+                                                }}
+                                            </div>
+                                            {(!rep.matched_samples.is_empty()).then(|| view! {
+                                                <div style="display:flex;flex-wrap:wrap;gap:4px;max-height:84px;overflow-y:auto">
+                                                    {rep.matched_samples.into_iter().map(|s| view! {
+                                                        <span style="padding:2px 6px;border-radius:4px;background:var(--surface-2,rgba(128,128,128,0.14));color:var(--text-muted);font-family:monospace;font-size:11px">{s}</span>
+                                                    }).collect_view()}
+                                                </div>
+                                            })}
+                                        </div>
+                                    })}
+                                </div>
+                            }.into_any(),
+
                             _ => ().into_any(),
                         }}
                         </div>
@@ -6783,6 +7209,25 @@ pub fn DocumentStudio(
                                     >
                                         {move || i18n.t("studio.comments.blink", "Blink")}
                                     </button>
+                                    <select
+                                        class="select"
+                                        style="width:auto;height:22px;font-size:11px;padding:0 4px"
+                                        title=move || i18n.t("studio.comments.icon_style", "Sticky note icon style")
+                                        aria-label=move || i18n.t("studio.comments.icon_style", "Sticky note icon style")
+                                        prop:value=move || comment_icon_style.get()
+                                        on:change=move |ev| {
+                                            let norm = normalize_comment_icon_style(&event_target_value(&ev)).to_string();
+                                            tauri_api::storage_set("paperbat.comments.icon_style", &norm);
+                                            set_comment_icon_style.set(norm);
+                                        }
+                                    >
+                                        <option value="badge">{move || i18n.t("studio.comments.icon_badge", "Badge (!)")}</option>
+                                        <option value="note">{move || i18n.t("studio.comments.icon_note", "Note")}</option>
+                                        <option value="pin">{move || i18n.t("studio.comments.icon_pin", "Pin")}</option>
+                                        <option value="flag">{move || i18n.t("studio.comments.icon_flag", "Flag")}</option>
+                                        <option value="star">{move || i18n.t("studio.comments.icon_star", "Star")}</option>
+                                        <option value="dot">{move || i18n.t("studio.comments.icon_dot", "Dot")}</option>
+                                    </select>
                                 </div>
 
                                 <div class="comments-list-scroll">
@@ -6942,7 +7387,10 @@ pub fn DocumentStudio(
                                                 let annot_focus = annot.clone();
                                                 // Highlights can be removed again: delete_annotation
                                                 // also strips the tagged fill from the page content.
-                                                let can_remove = annot.subtype == "Highlight";
+                                                let can_remove = matches!(
+                                                    annot.subtype.as_str(),
+                                                    "Highlight" | "Underline" | "StrikeOut"
+                                                );
                                                 let annot_del = annot.clone();
                                                 view! {
                                                     <div
@@ -7152,6 +7600,26 @@ pub fn DocumentStudio(
                                                 </button>
                                                 <button
                                                     type="button"
+                                                    class="btn"
+                                                    disabled=move || busy.get()
+                                                    title=move || i18n.t("studio.rotate_image_left", "Rotate Left 90°")
+                                                    aria-label=move || i18n.t("studio.rotate_image_left", "Rotate Left 90°")
+                                                    on:click=move |_| handle_rotate_image(-90)
+                                                >
+                                                    {svg_icon(IC_ROTATE_CCW, 13, "currentColor")}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="btn"
+                                                    disabled=move || busy.get()
+                                                    title=move || i18n.t("studio.rotate_image_right", "Rotate Right 90°")
+                                                    aria-label=move || i18n.t("studio.rotate_image_right", "Rotate Right 90°")
+                                                    on:click=move |_| handle_rotate_image(90)
+                                                >
+                                                    {svg_icon(IC_ROTATE_CW, 13, "currentColor")}
+                                                </button>
+                                                <button
+                                                    type="button"
                                                     class="btn btn-danger"
                                                     disabled=move || busy.get()
                                                     on:click=handle_delete_image
@@ -7283,7 +7751,7 @@ pub fn DocumentStudio(
                                             type="button"
                                             class=move || if text_highlight.with(Option::is_some) { "wb-btn active" } else { "wb-btn" }
                                             title=move || i18n.t("editor.highlight", "Highlight")
-                                            on:click=move |_| set_text_highlight.update(|h| *h = if h.is_some() { None } else { Some("#fef08a".to_string()) })
+                                            on:click=move |_| set_text_highlight.update(|h| *h = if h.is_some() { None } else { Some(HIGHLIGHT_SWATCHES[0].to_string()) })
                                         >"▟"</button>
                                     </>
                                 }.into_any(),
@@ -7345,6 +7813,20 @@ pub fn DocumentStudio(
                                                 />
                                             }
                                         }).collect_view()}
+                                        <input
+                                            type="color"
+                                            class="wb-swatch"
+                                            style="padding:0;border:1px solid var(--border-strong);cursor:pointer;background:transparent"
+                                            title=move || i18n.t("editor.custom_color", "Custom highlight color")
+                                            aria-label=move || i18n.t("editor.custom_color", "Custom highlight color")
+                                            prop:value=move || custom_highlight_hex.get()
+                                            on:input=move |ev| {
+                                                let hex = normalize_custom_hex_color(&event_target_value(&ev));
+                                                tauri_api::storage_set("paperbat.studio.custom_highlight_hex", &hex);
+                                                set_custom_highlight_hex.set(hex.clone());
+                                                set_region_highlight_hex.set(hex);
+                                            }
+                                        />
                                     </>
                                 }.into_any(),
                                 QuickMode::Redact => view! {
@@ -8343,6 +8825,43 @@ pub fn DocumentStudio(
                                                                             />
                                                                         }
                                                                     }).collect_view()}
+                                                                    <input
+                                                                        type="color"
+                                                                        class="wb-swatch"
+                                                                        style="padding:0;border:1px solid var(--border-strong);cursor:pointer;background:transparent"
+                                                                        title=move || i18n.t("editor.custom_color", "Custom highlight color")
+                                                                        aria-label=move || i18n.t("editor.custom_color", "Custom highlight color")
+                                                                        prop:value=move || custom_highlight_hex.get()
+                                                                        on:input=move |ev| {
+                                                                            let hex = normalize_custom_hex_color(&event_target_value(&ev));
+                                                                            tauri_api::storage_set("paperbat.studio.custom_highlight_hex", &hex);
+                                                                            set_custom_highlight_hex.set(hex.clone());
+                                                                            set_marker_hex.set(hex);
+                                                                        }
+                                                                    />
+                                                                    <span style="width:1px;height:16px;background:var(--border-strong);margin:0 2px" />
+                                                                    <button
+                                                                        type="button"
+                                                                        class="btn btn-sm"
+                                                                        style="min-width:22px;height:22px;padding:0 5px;font-weight:700;text-decoration:underline"
+                                                                        title=move || i18n.t("editor.underline", "Underline")
+                                                                        aria-label=move || i18n.t("editor.underline", "Underline")
+                                                                        on:click=move |ev: leptos::ev::MouseEvent| {
+                                                                            ev.stop_propagation();
+                                                                            apply_text_markup(marker_hex.get_untracked(), "underline");
+                                                                        }
+                                                                    >"U"</button>
+                                                                    <button
+                                                                        type="button"
+                                                                        class="btn btn-sm"
+                                                                        style="min-width:22px;height:22px;padding:0 5px;font-weight:700;text-decoration:line-through"
+                                                                        title=move || i18n.t("editor.strikethrough", "Strikethrough")
+                                                                        aria-label=move || i18n.t("editor.strikethrough", "Strikethrough")
+                                                                        on:click=move |ev: leptos::ev::MouseEvent| {
+                                                                            ev.stop_propagation();
+                                                                            apply_text_markup(marker_hex.get_untracked(), "strikeout");
+                                                                        }
+                                                                    >"S"</button>
                                                                 </div>
                                                             }
                                                         })
@@ -8401,7 +8920,19 @@ pub fn DocumentStudio(
                                                                             focus_annotation(annot_click.clone(), true);
                                                                         }
                                                                     >
-                                                                        {if is_done { "v" } else { "!" }}
+                                                                        {move || if is_done {
+                                                                            "v".into_any()
+                                                                        } else {
+                                                                            let icon_sz = ((box_sz as f32) * 0.56).round().max(10.0) as u16;
+                                                                            match comment_icon_style.get().as_str() {
+                                                                                "note" => svg_icon(IC_COMMENT, icon_sz, "currentColor").into_any(),
+                                                                                "pin" => svg_icon(IC_PIN, icon_sz, "currentColor").into_any(),
+                                                                                "flag" => svg_icon(IC_BOOKMARK, icon_sz, "currentColor").into_any(),
+                                                                                "star" => svg_icon(IC_STAR, icon_sz, "currentColor").into_any(),
+                                                                                "dot" => "•".into_any(),
+                                                                                _ => "!".into_any(),
+                                                                            }
+                                                                        }}
                                                                     </button>
                                                                 }.into_any()
                                                             } else {
@@ -8410,9 +8941,12 @@ pub fn DocumentStudio(
                                                                 } else {
                                                                     annot.subtype.clone()
                                                                 };
-                                                                // Highlights are painted into the page content; their
-                                                                // marker box must not swallow text-selection drags.
-                                                                let passive = annot.subtype == "Highlight";
+                                                                // Highlights/underlines/strikeouts are painted into the page content;
+                                                                // their marker box must not swallow text-selection drags.
+                                                                let passive = matches!(
+                                                                    annot.subtype.as_str(),
+                                                                    "Highlight" | "Underline" | "StrikeOut"
+                                                                );
                                                                 let style_str = format!(
                                                                     "left:{:.3}%;top:{:.3}%;width:{:.3}%;height:{:.3}%;",
                                                                     annot.rect.x * 100.0,
@@ -8712,43 +9246,256 @@ pub fn DocumentStudio(
                             }.into_any(),
 
                             Some(RightDrawerTab::Bookmarks) => view! {
-                                <div style="padding:10px;overflow-y:auto;display:flex;flex-direction:column;gap:4px">
-                                    {move || match bookmarks.get() {
-                                        None => view! {
-                                            <p style="color:var(--text-muted);font-size:12px">{move || i18n.t("studio.bookmarks.loading", "Loading bookmarks…")}</p>
-                                        }.into_any(),
-                                        Some(list) if list.is_empty() => view! {
-                                            <p style="color:var(--text-muted);font-size:12px">
-                                                {move || i18n.t("studio.bookmarks.empty", "This PDF has no embedded outline bookmarks.")}
-                                            </p>
-                                        }.into_any(),
-                                        Some(list) => list.into_iter().map(|bm| {
-                                            let pad_left = 10 + bm.depth * 14;
-                                            let page_opt = bm.page_number;
-                                            let title = bm.title;
+                                <div style="padding:10px;overflow-y:auto;display:flex;flex-direction:column;gap:6px">
+                                    <div style="display:flex;align-items:center;gap:6px;padding-bottom:4px;border-bottom:1px solid var(--border)">
+                                        {move || if bookmark_editing.get() {
                                             view! {
                                                 <button
                                                     type="button"
-                                                    class="tool-row"
-                                                    style=format!("padding-left:{pad_left}px;font-size:12px")
+                                                    class="btn btn-sm btn-primary"
+                                                    disabled=move || busy.get()
+                                                    on:click=handle_save_bookmarks
+                                                >
+                                                    {move || i18n.t("studio.bookmarks.save", "Save")}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-sm"
+                                                    disabled=move || busy.get()
+                                                    on:click=move |_| set_bookmark_editing.set(false)
+                                                >
+                                                    {move || i18n.t("studio.bookmarks.cancel", "Cancel")}
+                                                </button>
+                                            }.into_any()
+                                        } else {
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-sm"
                                                     on:click=move |_| {
-                                                        if let Some(pnum) = page_opt
-                                                            && let Some(idx) = pages.with_untracked(|pl| pl.iter().position(|x| x.source_page == pnum))
-                                                        {
-                                                            scroll_to_page(idx);
-                                                        }
+                                                        let current = bookmarks.get_untracked().unwrap_or_default();
+                                                        set_bookmark_draft.set(current);
+                                                        set_new_bookmark_title.set(String::new());
+                                                        set_new_bookmark_page.set(current_source_page.get_untracked().to_string());
+                                                        set_bookmark_editing.set(true);
                                                     }
                                                 >
-                                                    {svg_icon(IC_BOOKMARK, 12, "var(--blue)")}
-                                                    <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
-                                                        {title}
-                                                    </span>
-                                                    {page_opt.map(|pn| view! {
-                                                        <span style="color:var(--text-muted);font-size:11px">{format!("p.{pn}")}</span>
-                                                    })}
+                                                    {svg_icon(IC_EDIT, 12, "currentColor")}
+                                                    " "
+                                                    {move || i18n.t("studio.bookmarks.edit", "Edit")}
                                                 </button>
-                                            }
-                                        }).collect_view().into_any(),
+                                            }.into_any()
+                                        }}
+                                    </div>
+                                    {move || if bookmark_editing.get() {
+                                        view! {
+                                            <div style="display:flex;flex-direction:column;gap:8px">
+                                                <div style="display:flex;gap:4px;align-items:center">
+                                                    <input
+                                                        class="input"
+                                                        dir="auto"
+                                                        style="flex:1;min-width:0;font-size:12px"
+                                                        placeholder=move || i18n.t("studio.bookmarks.title_ph", "Bookmark title…")
+                                                        prop:value=move || new_bookmark_title.get()
+                                                        on:input=move |ev| set_new_bookmark_title.set(event_target_value(&ev))
+                                                    />
+                                                    <input
+                                                        type="number"
+                                                        min="1"
+                                                        class="input"
+                                                        style="width:58px;font-size:12px"
+                                                        title=move || i18n.t("studio.bookmarks.page_label", "Page")
+                                                        aria-label=move || i18n.t("studio.bookmarks.page_label", "Page")
+                                                        prop:value=move || new_bookmark_page.get()
+                                                        on:input=move |ev| set_new_bookmark_page.set(event_target_value(&ev))
+                                                    />
+                                                    <button
+                                                        type="button"
+                                                        class="btn btn-sm"
+                                                        disabled=move || new_bookmark_title.get().trim().is_empty()
+                                                        on:click=move |_| {
+                                                            let title = new_bookmark_title.get_untracked().trim().to_string();
+                                                            if title.is_empty() {
+                                                                return;
+                                                            }
+                                                            let max_page = tab.with_untracked(|t| t.meta.page_count.max(1));
+                                                            let pnum = new_bookmark_page
+                                                                .get_untracked()
+                                                                .trim()
+                                                                .parse::<u32>()
+                                                                .ok()
+                                                                .unwrap_or_else(|| current_source_page.get_untracked())
+                                                                .clamp(1, max_page);
+                                                            set_bookmark_draft.update(|items| {
+                                                                items.push(BookmarkItem {
+                                                                    title,
+                                                                    page_number: Some(pnum),
+                                                                    depth: 0,
+                                                                });
+                                                                normalize_bookmark_depths(items);
+                                                            });
+                                                            set_new_bookmark_title.set(String::new());
+                                                            set_new_bookmark_page.set(current_source_page.get_untracked().to_string());
+                                                        }
+                                                    >
+                                                        {svg_icon(IC_PLUS, 12, "currentColor")}
+                                                        " "
+                                                        {move || i18n.t("studio.bookmarks.add_btn", "Add")}
+                                                    </button>
+                                                </div>
+                                                <div style="display:flex;flex-direction:column;gap:5px">
+                                                    {move || {
+                                                        let items = bookmark_draft.get();
+                                                        let len = items.len();
+                                                        if items.is_empty() {
+                                                            return view! {
+                                                                <p style="color:var(--text-muted);font-size:12px">
+                                                                    {move || i18n.t("studio.bookmarks.empty", "This PDF has no embedded outline bookmarks.")}
+                                                                </p>
+                                                            }.into_any();
+                                                        }
+                                                        items.into_iter().enumerate().map(|(idx, bm)| {
+                                                            let pad_left = bm.depth * 14;
+                                                            let page_str = bm.page_number.map(|p| p.to_string()).unwrap_or_default();
+                                                            let is_first = idx == 0;
+                                                            let is_last = idx + 1 >= len;
+                                                            let is_root = bm.depth == 0;
+                                                            view! {
+                                                                <div style=format!("display:flex;flex-direction:column;gap:3px;padding-left:{pad_left}px;padding-bottom:5px;border-bottom:1px solid var(--border)")>
+                                                                    <div style="display:flex;gap:4px;align-items:center">
+                                                                        <input
+                                                                            class="input"
+                                                                            dir="auto"
+                                                                            style="flex:1;min-width:0;font-size:12px;padding:3px 6px"
+                                                                            prop:value=bm.title
+                                                                            on:input=move |ev| {
+                                                                                let val = event_target_value(&ev);
+                                                                                set_bookmark_draft.update(|list| {
+                                                                                    if let Some(item) = list.get_mut(idx) {
+                                                                                        item.title = val;
+                                                                                    }
+                                                                                });
+                                                                            }
+                                                                        />
+                                                                        <input
+                                                                            type="number"
+                                                                            min="1"
+                                                                            class="input"
+                                                                            style="width:54px;font-size:12px;padding:3px 4px"
+                                                                            title=move || i18n.t("studio.bookmarks.page_label", "Page")
+                                                                            aria-label=move || i18n.t("studio.bookmarks.page_label", "Page")
+                                                                            prop:value=page_str
+                                                                            on:input=move |ev| {
+                                                                                let parsed = event_target_value(&ev).trim().parse::<u32>().ok().filter(|&p| p >= 1);
+                                                                                set_bookmark_draft.update(|list| {
+                                                                                    if let Some(item) = list.get_mut(idx) {
+                                                                                        item.page_number = parsed;
+                                                                                    }
+                                                                                });
+                                                                            }
+                                                                        />
+                                                                    </div>
+                                                                    <div style="display:flex;gap:3px;align-items:center">
+                                                                        <button
+                                                                            type="button"
+                                                                            class="btn btn-sm"
+                                                                            style="padding:2px 4px;height:22px"
+                                                                            disabled=is_first
+                                                                            title=move || i18n.t("studio.bookmarks.move_up", "Move up")
+                                                                            aria-label=move || i18n.t("studio.bookmarks.move_up", "Move up")
+                                                                            on:click=move |_| set_bookmark_draft.update(|list| bookmark_move_up(list, idx))
+                                                                        >
+                                                                            {svg_icon(IC_CHEVRON_UP, 11, "currentColor")}
+                                                                        </button>
+                                                                        <button
+                                                                            type="button"
+                                                                            class="btn btn-sm"
+                                                                            style="padding:2px 4px;height:22px"
+                                                                            disabled=is_last
+                                                                            title=move || i18n.t("studio.bookmarks.move_down", "Move down")
+                                                                            aria-label=move || i18n.t("studio.bookmarks.move_down", "Move down")
+                                                                            on:click=move |_| set_bookmark_draft.update(|list| bookmark_move_down(list, idx))
+                                                                        >
+                                                                            {svg_icon(IC_CHEVRON_DOWN, 11, "currentColor")}
+                                                                        </button>
+                                                                        <button
+                                                                            type="button"
+                                                                            class="btn btn-sm"
+                                                                            style="padding:2px 4px;height:22px"
+                                                                            disabled=is_root
+                                                                            title=move || i18n.t("studio.bookmarks.outdent", "Outdent")
+                                                                            aria-label=move || i18n.t("studio.bookmarks.outdent", "Outdent")
+                                                                            on:click=move |_| set_bookmark_draft.update(|list| bookmark_outdent(list, idx))
+                                                                        >
+                                                                            {svg_icon(IC_ARROW_LEFT, 11, "currentColor")}
+                                                                        </button>
+                                                                        <button
+                                                                            type="button"
+                                                                            class="btn btn-sm"
+                                                                            style="padding:2px 4px;height:22px"
+                                                                            disabled=is_first
+                                                                            title=move || i18n.t("studio.bookmarks.indent", "Indent")
+                                                                            aria-label=move || i18n.t("studio.bookmarks.indent", "Indent")
+                                                                            on:click=move |_| set_bookmark_draft.update(|list| bookmark_indent(list, idx))
+                                                                        >
+                                                                            {svg_icon(IC_ARROW_RIGHT, 11, "currentColor")}
+                                                                        </button>
+                                                                        <button
+                                                                            type="button"
+                                                                            class="btn btn-sm"
+                                                                            style="padding:2px 4px;height:22px;margin-inline-start:auto;color:var(--danger)"
+                                                                            title=move || i18n.t("studio.bookmarks.delete", "Delete bookmark")
+                                                                            aria-label=move || i18n.t("studio.bookmarks.delete", "Delete bookmark")
+                                                                            on:click=move |_| set_bookmark_draft.update(|list| bookmark_remove(list, idx))
+                                                                        >
+                                                                            {svg_icon(IC_TRASH, 11, "currentColor")}
+                                                                        </button>
+                                                                    </div>
+                                                                </div>
+                                                            }
+                                                        }).collect_view().into_any()
+                                                    }}
+                                                </div>
+                                            </div>
+                                        }.into_any()
+                                    } else {
+                                        match bookmarks.get() {
+                                            None => view! {
+                                                <p style="color:var(--text-muted);font-size:12px">{move || i18n.t("studio.bookmarks.loading", "Loading bookmarks…")}</p>
+                                            }.into_any(),
+                                            Some(list) if list.is_empty() => view! {
+                                                <p style="color:var(--text-muted);font-size:12px">
+                                                    {move || i18n.t("studio.bookmarks.empty", "This PDF has no embedded outline bookmarks.")}
+                                                </p>
+                                            }.into_any(),
+                                            Some(list) => list.into_iter().map(|bm| {
+                                                let pad_left = 10 + bm.depth * 14;
+                                                let page_opt = bm.page_number;
+                                                let title = bm.title;
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        class="tool-row"
+                                                        style=format!("padding-left:{pad_left}px;font-size:12px")
+                                                        on:click=move |_| {
+                                                            if let Some(pnum) = page_opt
+                                                                && let Some(idx) = pages.with_untracked(|pl| pl.iter().position(|x| x.source_page == pnum))
+                                                            {
+                                                                scroll_to_page(idx);
+                                                            }
+                                                        }
+                                                    >
+                                                        {svg_icon(IC_BOOKMARK, 12, "var(--blue)")}
+                                                        <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+                                                            {title}
+                                                        </span>
+                                                        {page_opt.map(|pn| view! {
+                                                            <span style="color:var(--text-muted);font-size:11px">{format!("p.{pn}")}</span>
+                                                        })}
+                                                    </button>
+                                                }
+                                            }).collect_view().into_any(),
+                                        }
                                     }}
                                 </div>
                             }.into_any(),
@@ -10477,15 +11224,7 @@ mod zoom_anchor_tests {
     #[test]
     fn resolved_stage_css_size_locks_to_bitmap_only_when_settled_and_unrotated() {
         // Settled, unrotated, within 4 px: locks 1:1 to rendered bitmap.
-        let (w, h) = resolved_stage_css_size(
-            595.28,
-            841.89,
-            1.0,
-            1.0,
-            1.25,
-            0,
-            Some((743, 1052)),
-        );
+        let (w, h) = resolved_stage_css_size(595.28, 841.89, 1.0, 1.0, 1.25, 0, Some((743, 1052)));
         assert!((w - 594.4).abs() < 1e-4);
         assert!((h - 841.6).abs() < 1e-4);
 
@@ -10508,5 +11247,80 @@ mod zoom_anchor_tests {
             resolved_stage_css_size(595.28, 841.89, 1.0, 1.0, 1.25, 90, Some((743, 1052))),
             snap_one
         );
+    }
+}
+
+#[cfg(test)]
+mod bookmark_and_redact_ui_tests {
+    use super::{
+        BookmarkItem, bookmark_indent, bookmark_move_down, bookmark_move_up, bookmark_outdent,
+        bookmark_remove, normalize_bookmark_depths, parse_custom_redact_terms,
+    };
+
+    fn bm(title: &str, page: u32, depth: u32) -> BookmarkItem {
+        BookmarkItem {
+            title: title.to_string(),
+            page_number: Some(page),
+            depth,
+        }
+    }
+
+    #[test]
+    fn bookmark_depth_normalization_clamps_invalid_jumps() {
+        let mut items = vec![bm("A", 1, 2), bm("B", 2, 4), bm("C", 3, 2)];
+        normalize_bookmark_depths(&mut items);
+        assert_eq!(items[0].depth, 0);
+        assert_eq!(items[1].depth, 1);
+        assert_eq!(items[2].depth, 2);
+    }
+
+    #[test]
+    fn bookmark_indent_outdent_move_and_remove_preserve_valid_hierarchy() {
+        let mut items = vec![bm("Ch1", 1, 0), bm("Sec1", 2, 0), bm("Sub1", 3, 0)];
+        bookmark_indent(&mut items, 0);
+        assert_eq!(items[0].depth, 0);
+        bookmark_indent(&mut items, 1);
+        assert_eq!(items[1].depth, 1);
+        bookmark_indent(&mut items, 1);
+        assert_eq!(items[1].depth, 1);
+        bookmark_indent(&mut items, 2);
+        assert_eq!(items[2].depth, 1);
+        bookmark_indent(&mut items, 2);
+        assert_eq!(items[2].depth, 2);
+
+        bookmark_move_up(&mut items, 1);
+        assert_eq!(items[0].title, "Sec1");
+        assert_eq!(items[0].depth, 0);
+        assert_eq!(items[2].depth, 1);
+
+        bookmark_move_down(&mut items, 0);
+        assert_eq!(items[0].title, "Ch1");
+        assert_eq!(items[0].depth, 0);
+
+        bookmark_outdent(&mut items, 1);
+        assert_eq!(items[1].depth, 0);
+        assert_eq!(items[2].depth, 1);
+
+        bookmark_remove(&mut items, 0);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].depth, 0);
+        assert_eq!(items[1].depth, 1);
+    }
+
+    #[test]
+    fn parse_custom_redact_terms_trims_splits_and_dedupes() {
+        let parsed = parse_custom_redact_terms(" Acme Corp,  \nsecret-1\r\nAcme Corp,  secret-2  ");
+        assert_eq!(parsed, vec!["Acme Corp", "secret-1", "secret-2"]);
+        assert!(parse_custom_redact_terms(" , \n ").is_empty());
+    }
+
+    #[test]
+    fn custom_hex_and_comment_icon_style_normalize_safely() {
+        assert_eq!(super::normalize_custom_hex_color(" #FF00AA "), "#ff00aa");
+        assert_eq!(super::normalize_custom_hex_color("bad"), "#a855f7");
+        assert_eq!(super::normalize_custom_hex_color("#12345z"), "#a855f7");
+        assert_eq!(super::normalize_comment_icon_style("PIN"), "pin");
+        assert_eq!(super::normalize_comment_icon_style("star"), "star");
+        assert_eq!(super::normalize_comment_icon_style("unknown"), "badge");
     }
 }

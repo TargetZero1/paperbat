@@ -1,6 +1,7 @@
 use crate::rtl::is_rtl_dominant;
-use crate::Result;
+use crate::{PdfError, Result};
 use lopdf::{Document, Object, ObjectId};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as FmtWrite;
 use std::io::Write as IoWrite;
@@ -409,4 +410,256 @@ pub fn export_to_docx(input: &Path, output: &Path) -> Result<usize> {
 
     zip.finish()?;
     Ok(total as usize)
+}
+
+/// A rectangular table detected on a PDF page from aligned geometric column gaps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractedTable {
+    pub page_number: u32,
+    pub rows: Vec<Vec<String>>,
+}
+
+/// Detect multi-row, multi-column tables across selected pages (or all pages when `pages` is `None`).
+/// Uses the layout engine's collision-free synthetic gap separator so literal `|` glyphs stay intact.
+pub fn extract_tables(input: &Path, pages: Option<&[u32]>) -> Result<Vec<ExtractedTable>> {
+    let doc = crate::load::document(input)?;
+    let page_map = doc.get_pages();
+    let total = page_map.len() as u32;
+    let selected: Vec<u32> = match pages {
+        Some(list) if !list.is_empty() => {
+            for &p in list {
+                if p == 0 || p > total {
+                    return Err(PdfError::PageOutOfRange { page: p, total });
+                }
+            }
+            list.to_vec()
+        }
+        _ => page_map.keys().copied().collect(),
+    };
+
+    let mut tables = Vec::new();
+    for page_num in selected {
+        let Some(&page_id) = page_map.get(&page_num) else {
+            continue;
+        };
+        let (text, sep_opt) = crate::layout::extract_page_search_text(&doc, page_id, "");
+        let sep = sep_opt.unwrap_or('|');
+        let mut current_rows: Vec<Vec<String>> = Vec::new();
+
+        let flush = |rows: &mut Vec<Vec<String>>, out: &mut Vec<ExtractedTable>| {
+            if rows.len() >= 2 {
+                let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+                if max_cols >= 2 {
+                    for r in rows.iter_mut() {
+                        r.resize(max_cols, String::new());
+                    }
+                    out.push(ExtractedTable {
+                        page_number: page_num,
+                        rows: std::mem::take(rows),
+                    });
+                    return;
+                }
+            }
+            rows.clear();
+        };
+
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                flush(&mut current_rows, &mut tables);
+                continue;
+            }
+            if trimmed.contains(sep) {
+                let cells: Vec<String> = trimmed.split(sep).map(|c| c.trim().to_string()).collect();
+                if cells.len() >= 2 && cells.iter().any(|c| !c.is_empty()) {
+                    current_rows.push(cells);
+                    continue;
+                }
+            }
+            flush(&mut current_rows, &mut tables);
+        }
+        flush(&mut current_rows, &mut tables);
+    }
+
+    Ok(tables)
+}
+
+fn csv_escape_field(val: &str) -> String {
+    if val.contains([',', '"', '\n', '\r']) {
+        let escaped = val.replace('"', "\"\"");
+        format!("\"{escaped}\"")
+    } else {
+        val.to_string()
+    }
+}
+
+/// Export detected PDF tables to an RFC 4180 CSV file (blank line between multiple tables).
+pub fn export_tables_to_csv(input: &Path, pages: Option<&[u32]>, output: &Path) -> Result<usize> {
+    let tables = extract_tables(input, pages)?;
+    if tables.is_empty() {
+        return Err(PdfError::InvalidInput(
+            "No tables detected in the selected pages".into(),
+        ));
+    }
+    let mut out = String::new();
+    for (ti, table) in tables.iter().enumerate() {
+        if ti > 0 {
+            out.push('\n');
+        }
+        for row in &table.rows {
+            for (ci, cell) in row.iter().enumerate() {
+                if ci > 0 {
+                    out.push(',');
+                }
+                out.push_str(&csv_escape_field(cell));
+            }
+            out.push_str("\r\n");
+        }
+    }
+    crate::write_atomic(output, |file| Ok(file.write_all(out.as_bytes())?))?;
+    Ok(tables.len())
+}
+
+fn excel_col_letter(mut col_0based: usize) -> String {
+    let mut buf = Vec::new();
+    loop {
+        buf.push((b'A' + (col_0based % 26) as u8) as char);
+        if col_0based < 26 {
+            break;
+        }
+        col_0based = col_0based / 26 - 1;
+    }
+    buf.into_iter().rev().collect()
+}
+
+fn is_excel_numeric(s: &str) -> bool {
+    let t = s.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let unsigned = t.strip_prefix('-').unwrap_or(t);
+    if unsigned.is_empty() {
+        return false;
+    }
+    // Preserve leading-zero identifiers like "007" or postal codes as strings.
+    let int_part = unsigned.split('.').next().unwrap_or(unsigned);
+    if int_part.len() > 1 && int_part.starts_with('0') {
+        return false;
+    }
+    t.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+/// Export detected PDF tables to an OOXML Excel workbook (`.xlsx`), one worksheet per table.
+pub fn export_tables_to_xlsx(input: &Path, pages: Option<&[u32]>, output: &Path) -> Result<usize> {
+    let tables = extract_tables(input, pages)?;
+    if tables.is_empty() {
+        return Err(PdfError::InvalidInput(
+            "No tables detected in the selected pages".into(),
+        ));
+    }
+
+    let mut content_types = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+"#,
+    );
+    let mut wb_rels = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+"#,
+    );
+    let mut workbook = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+"#,
+    );
+
+    let mut sheets: Vec<(String, String)> = Vec::with_capacity(tables.len());
+    for (idx, table) in tables.iter().enumerate() {
+        let num = idx + 1;
+        let _ = writeln!(
+            content_types,
+            r#"  <Override PartName="/xl/worksheets/sheet{num}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>"#
+        );
+        let _ = writeln!(
+            wb_rels,
+            r#"  <Relationship Id="rId{num}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{num}.xml"/>"#
+        );
+        let sheet_name = format!("Table {num} p{}", table.page_number);
+        let _ = writeln!(
+            workbook,
+            r#"    <sheet name="{sheet_name}" sheetId="{num}" r:id="rId{num}"/>"#
+        );
+
+        let mut ws = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+"#,
+        );
+        for (ri, row) in table.rows.iter().enumerate() {
+            let rnum = ri + 1;
+            let _ = writeln!(ws, r#"    <row r="{rnum}">"#);
+            for (ci, cell) in row.iter().enumerate() {
+                let col = excel_col_letter(ci);
+                let cell_ref = format!("{col}{rnum}");
+                if is_excel_numeric(cell) {
+                    let _ = writeln!(ws, r#"      <c r="{cell_ref}"><v>{}</v></c>"#, cell.trim());
+                } else {
+                    let esc = escape_xml_and_strip_ctrl(cell);
+                    let _ = writeln!(
+                        ws,
+                        r#"      <c r="{cell_ref}" t="inlineStr"><is><t xml:space="preserve">{esc}</t></is></c>"#
+                    );
+                }
+            }
+            ws.push_str("    </row>\n");
+        }
+        ws.push_str("  </sheetData>\n</worksheet>\n");
+        sheets.push((format!("xl/worksheets/sheet{num}.xml"), ws));
+    }
+
+    content_types.push_str("</Types>\n");
+    wb_rels.push_str("</Relationships>\n");
+    workbook.push_str("  </sheets>\n</workbook>\n");
+
+    const XLSX_ROOT_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>
+"#;
+    const XLSX_STYLES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
+  <fills count="1"><fill><patternFill patternType="none"/></fill></fills>
+  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+  <cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellXfs>
+</styleSheet>
+"#;
+
+    let file = std::fs::File::create(output)?;
+    let mut zip = ZipWriter::new(file);
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    zip.start_file("[Content_Types].xml", options)?;
+    zip.write_all(content_types.as_bytes())?;
+    zip.start_file("_rels/.rels", options)?;
+    zip.write_all(XLSX_ROOT_RELS.as_bytes())?;
+    zip.start_file("xl/workbook.xml", options)?;
+    zip.write_all(workbook.as_bytes())?;
+    zip.start_file("xl/_rels/workbook.xml.rels", options)?;
+    zip.write_all(wb_rels.as_bytes())?;
+    zip.start_file("xl/styles.xml", options)?;
+    zip.write_all(XLSX_STYLES.as_bytes())?;
+    for (name, xml) in sheets {
+        zip.start_file(name, options)?;
+        zip.write_all(xml.as_bytes())?;
+    }
+    zip.finish()?;
+    Ok(tables.len())
 }

@@ -1,17 +1,21 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pdf_core::{
-    CertSignOptions, CompressOptions, CompressPreset, CropMargins, HeaderFooterConfig,
-    ImageExportFormat, NormalizedRect, OcrRunOptions, ProtectPermissions, RgbColor,
-    SignatureExtractOptions, SigningIdentity, SigningTime, add_header_footer_bates,
-    add_highlight_rect, add_redact_rect, add_stamp, add_sticky_note, add_text_annotation,
-    add_watermark, burst_pdf, compare_pdfs, compress_pdf, create_template_pdf_localized,
-    crop_pages, docx_to_pdf, export_pages_to_images, export_to_docx, export_to_html,
-    export_to_markdown, extract_signature_image, extract_text, fill_form_fields, images_to_pdf,
-    insert_blank_page, insert_file_pages_after, insert_image_on_page, inspect_pdf,
+    CertSignOptions, CompressOptions, CompressPreset, CropMargins, FormFieldKind,
+    HeaderFooterConfig, ImageExportFormat, NewFormField, NormalizedRect, OcrRunOptions,
+    PageSizePreset, PdfALevel, PreflightProfile, ProtectPermissions, RedactPreset, RgbColor,
+    SignatureExtractOptions, SigningIdentity, SigningTime, add_bookmark, add_form_field,
+    add_header_footer_bates, add_highlight_rect, add_redact_rect, add_stamp, add_sticky_note,
+    add_text_annotation, add_watermark, build_or_update_search_index, burst_pdf, compare_pdfs,
+    compare_pdfs_all_pages, compress_pdf, create_template_pdf_localized, crop_pages,
+    delete_bookmark, docx_to_pdf, export_pages_to_images, export_tables_to_csv,
+    export_tables_to_xlsx, export_to_docx, export_to_html, export_to_markdown,
+    extract_signature_image, extract_tables, extract_text, fill_form_fields, flatten_pdf,
+    images_to_pdf, insert_blank_page, insert_file_pages_after, insert_image_on_page, inspect_pdf,
     inspect_signatures, list_bookmarks, list_form_fields, merge_pdfs, ocr_pdf_with_options,
-    parse_page_ranges, preflight_audit, protect_pdf_with_permissions, render_page_png,
-    rotate_pages, sanitize_metadata, search_text, sign_pdf_with_certificate, split_pdf,
-    split_pdf_by_bookmarks, stamp_signature_png_pages, summarize_pdf, unlock_pdf,
+    parse_page_ranges, preflight_audit_with_profile, protect_pdf_with_permissions,
+    redact_text_patterns, render_page_png, resize_pages, rotate_pages, sanitize_pdf_deep,
+    search_local_index, search_text, sign_pdf_with_certificate, split_pdf, split_pdf_by_bookmarks,
+    stamp_signature_png_pages, summarize_pdf, unlock_pdf, validate_pdfa,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -29,10 +33,14 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "pdf_bookmarks",
     "pdf_list_forms",
     "pdf_preflight",
+    "pdf_validate_pdfa",
     "pdf_compare",
+    "pdf_compare_all",
+    "pdf_extract_tables",
     "pdf_summary",
     "pdf_signatures",
     "pdf_search",
+    "pdf_index_search",
 ];
 
 /// Access-control policy for the opt-in stdio MCP server.
@@ -88,6 +96,23 @@ impl McpSecurityPolicy {
                 p.display(),
                 meta.len(),
                 self.max_file_bytes
+            ));
+        }
+        Ok(canon)
+    }
+
+    /// Validate and canonicalize an existing input directory path against `--read-root`.
+    pub fn check_read_dir(&self, raw: &str) -> Result<PathBuf, String> {
+        let p = Path::new(raw);
+        let canon = std::fs::canonicalize(p)
+            .map_err(|e| format!("Cannot access directory '{}': {e}", p.display()))?;
+        if !canon.is_dir() {
+            return Err(format!("Input path is not a directory: {}", p.display()));
+        }
+        if !self.read_roots.is_empty() && !self.read_roots.iter().any(|r| canon.starts_with(r)) {
+            return Err(format!(
+                "Access denied: '{}' is outside allowed --read-root directories",
+                p.display()
             ));
         }
         Ok(canon)
@@ -512,11 +537,56 @@ fn tool_definitions_part1() -> Value {
                 }
             },
             {
-                "name": "pdf_preflight",
-                "description": "Run a print & archival preflight audit checking fonts, image resolution, metadata, encryption, and page size consistency.",
+                "name": "pdf_extract_tables",
+                "description": "Detect multi-column tables in a PDF and return structured JSON rows per page.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": { "path": { "type": "string" } },
+                    "properties": {
+                        "input": { "type": "string" },
+                        "pages": { "type": "string" }
+                    },
+                    "required": ["input"]
+                }
+            },
+            {
+                "name": "pdf_export_tables",
+                "description": "Detect tables in a PDF and export them to CSV or Excel (.xlsx).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "input": { "type": "string" },
+                        "format": { "type": "string", "enum": ["csv", "xlsx"], "default": "csv" },
+                        "pages": { "type": "string" },
+                        "output": { "type": "string" }
+                    },
+                    "required": ["input", "output"]
+                }
+            },
+            {
+                "name": "pdf_preflight",
+                "description": "Run a configurable print & archival preflight audit checking fonts, image resolution, metadata, encryption, and page size consistency.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "profile": {
+                            "type": "string",
+                            "enum": ["standard", "screen", "print-300dpi", "pdfa-1b", "pdfa-2b", "pdfa-3b"],
+                            "default": "standard"
+                        }
+                    },
+                    "required": ["path"]
+                }
+            },
+            {
+                "name": "pdf_validate_pdfa",
+                "description": "Validate a PDF against core ISO 19005 PDF/A-1b, PDF/A-2b, or PDF/A-3b archival compliance rules.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string" },
+                        "level": { "type": "string", "enum": ["1b", "2b", "3b"], "default": "1b" }
+                    },
                     "required": ["path"]
                 }
             },
@@ -588,7 +658,7 @@ fn tool_definitions_part1() -> Value {
             },
             {
                 "name": "pdf_sanitize",
-                "description": "Strip hidden /Info dictionary and XMP /Metadata streams for privacy hygiene.",
+                "description": "Deeply strip hidden /Info, XMP /Metadata streams, embedded files, JavaScript, auto-actions, and private app data for privacy hygiene.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -596,6 +666,18 @@ fn tool_definitions_part1() -> Value {
                         "output": { "type": "string" }
                     },
                     "required": ["input", "output"]
+                }
+            },
+            {
+                "name": "pdf_compare_all",
+                "description": "Structured cross-page text diff across every page of two PDFs (unchanged, modified, added, removed).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "a": { "type": "string" },
+                        "b": { "type": "string" }
+                    },
+                    "required": ["a", "b"]
                 }
             },
             {
@@ -728,6 +810,101 @@ fn tool_definitions_part2() -> Value {
                             "kind",
                             "output"
                     ]
+            }
+    },
+    {
+            "name": "pdf_add_bookmark",
+            "description": "Append a bookmark (outline entry) pointing at a 1-based page number.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "input": { "type": "string" },
+                            "title": { "type": "string" },
+                            "page": { "type": "integer", "minimum": 1, "default": 1 },
+                            "depth": { "type": "integer", "minimum": 0, "default": 0 },
+                            "output": { "type": "string" }
+                    },
+                    "required": ["input", "title", "output"]
+            }
+    },
+    {
+            "name": "pdf_delete_bookmark",
+            "description": "Delete a bookmark by its 0-based index from pdf_bookmarks.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "input": { "type": "string" },
+                            "index": { "type": "integer", "minimum": 0 },
+                            "output": { "type": "string" }
+                    },
+                    "required": ["input", "index", "output"]
+            }
+    },
+    {
+            "name": "pdf_redact_pattern",
+            "description": "Automatically detect and permanently redact sensitive text patterns offline (presets: email, phone, credit-card, ssn, ipv4; and/or custom terms).",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "input": { "type": "string" },
+                            "presets": { "type": "array", "items": { "type": "string" } },
+                            "terms": { "type": "array", "items": { "type": "string" } },
+                            "case_sensitive": { "type": "boolean", "default": false },
+                            "pages": { "type": "string" },
+                            "output": { "type": "string" }
+                    },
+                    "required": ["input", "output"]
+            }
+    },
+    {
+            "name": "pdf_add_form_field",
+            "description": "Add an interactive AcroForm field (text, checkbox, radio, or dropdown) to a PDF page using normalized x/y/width/height coordinates.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "input": { "type": "string" },
+                            "page": { "type": "integer", "minimum": 1, "default": 1 },
+                            "name": { "type": "string" },
+                            "kind": { "type": "string", "enum": ["text", "checkbox", "radio", "dropdown"], "default": "text" },
+                            "x": { "type": "number", "default": 0.1 },
+                            "y": { "type": "number", "default": 0.1 },
+                            "width": { "type": "number", "default": 0.3 },
+                            "height": { "type": "number", "default": 0.045 },
+                            "value": { "type": "string" },
+                            "options": { "type": "array", "items": { "type": "string" } },
+                            "multiline": { "type": "boolean", "default": false },
+                            "read_only": { "type": "boolean", "default": false },
+                            "font_size": { "type": "number" },
+                            "output": { "type": "string" }
+                    },
+                    "required": ["input", "name", "output"]
+            }
+    },
+    {
+            "name": "pdf_flatten",
+            "description": "Flatten interactive form fields and markup annotations into static page content while keeping links clickable.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "input": { "type": "string" },
+                            "output": { "type": "string" }
+                    },
+                    "required": ["input", "output"]
+            }
+    },
+    {
+            "name": "pdf_resize_pages",
+            "description": "Resize selected pages (or all pages) to a preset (a3, a4, a5, letter, legal, tabloid) or custom WxH points, optionally scaling content uniformly.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "input": { "type": "string" },
+                            "size": { "type": "string", "default": "a4" },
+                            "pages": { "type": "string" },
+                            "scale_content": { "type": "boolean", "default": true },
+                            "output": { "type": "string" }
+                    },
+                    "required": ["input", "output"]
             }
     },
     {
@@ -1324,6 +1501,32 @@ fn tool_definitions_part2() -> Value {
             }
     },
     {
+            "name": "pdf_index_build",
+            "description": "Build or incrementally update a persistent JSON full-text search index for PDFs in a folder.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "dir": { "type": "string" },
+                            "index": { "type": "string" },
+                            "recursive": { "type": "boolean", "default": true }
+                    },
+                    "required": ["dir", "index"]
+            }
+    },
+    {
+            "name": "pdf_index_search",
+            "description": "Search a persistent local JSON full-text index created by pdf_index_build.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "index": { "type": "string" },
+                            "query": { "type": "string" },
+                            "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 20 }
+                    },
+                    "required": ["index", "query"]
+            }
+    },
+    {
             "name": "pdf_search",
             "description": "Search for text across all pages of a PDF.",
             "inputSchema": {
@@ -1541,15 +1744,251 @@ fn dispatch_tool(name: &str, args: &Value, policy: &McpSecurityPolicy) -> Result
                 json!([{ "type": "text", "text": format!("Exported {pages} pages to HTML at {}", output.display()) }]),
             )
         }
+        "pdf_extract_tables" => {
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let meta = inspect_pdf(&input).map_err(|e| e.to_string())?;
+            let selected = match args.get("pages").and_then(Value::as_str) {
+                Some(spec) if !spec.trim().is_empty() => {
+                    Some(parse_page_ranges(spec, meta.page_count).map_err(|e| e.to_string())?)
+                }
+                _ => None,
+            };
+            let tables = extract_tables(&input, selected.as_deref()).map_err(|e| e.to_string())?;
+            Ok(
+                json!([{ "type": "text", "text": serde_json::to_string_pretty(&tables).unwrap_or_default() }]),
+            )
+        }
+        "pdf_export_tables" => {
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let output = policy.check_write_file(&get_str("output")?)?;
+            let fmt = args
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("csv")
+                .trim()
+                .to_ascii_lowercase();
+            let meta = inspect_pdf(&input).map_err(|e| e.to_string())?;
+            let selected = match args.get("pages").and_then(Value::as_str) {
+                Some(spec) if !spec.trim().is_empty() => {
+                    Some(parse_page_ranges(spec, meta.page_count).map_err(|e| e.to_string())?)
+                }
+                _ => None,
+            };
+            let count = match fmt.as_str() {
+                "csv" => export_tables_to_csv(&input, selected.as_deref(), &output),
+                "xlsx" | "excel" => export_tables_to_xlsx(&input, selected.as_deref(), &output),
+                _ => {
+                    return Err(format!("Unknown format '{fmt}'. Expected 'csv' or 'xlsx'."));
+                }
+            }
+            .map_err(|e| e.to_string())?;
+            Ok(
+                json!([{ "type": "text", "text": format!("Exported {count} table(s) as {fmt} -> {}", output.display()) }]),
+            )
+        }
         "pdf_preflight" => {
             let path = policy.check_read_path(&get_str("path")?)?;
-            let report = preflight_audit(&path).map_err(|e| e.to_string())?;
+            let profile_name = args
+                .get("profile")
+                .and_then(Value::as_str)
+                .unwrap_or("standard");
+            let profile = PreflightProfile::from_name(profile_name).ok_or_else(|| {
+                format!(
+                    "Unknown preflight profile '{profile_name}'. Expected: standard, screen, print-300dpi, pdfa-1b, pdfa-2b, or pdfa-3b"
+                )
+            })?;
+            let report = preflight_audit_with_profile(&path, profile).map_err(|e| e.to_string())?;
+            Ok(json!([{ "type": "text", "text": to_pretty_json(&report)? }]))
+        }
+        "pdf_validate_pdfa" => {
+            let path = policy.check_read_path(&get_str("path")?)?;
+            let level_name = args.get("level").and_then(Value::as_str).unwrap_or("1b");
+            let level = PdfALevel::from_name(level_name).ok_or_else(|| {
+                format!("Unknown PDF/A level '{level_name}'. Expected: 1b, 2b, or 3b")
+            })?;
+            let report = validate_pdfa(&path, level).map_err(|e| e.to_string())?;
             Ok(json!([{ "type": "text", "text": to_pretty_json(&report)? }]))
         }
         "pdf_bookmarks" => {
             let path = policy.check_read_path(&get_str("path")?)?;
             let items = list_bookmarks(&path).map_err(|e| e.to_string())?;
             Ok(json!([{ "type": "text", "text": to_pretty_json(&items)? }]))
+        }
+        "pdf_add_bookmark" => {
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let output = policy.check_write_file(&get_str("output")?)?;
+            let title = get_str("title")?;
+            let page = args.get("page").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let total =
+                add_bookmark(&input, &title, page, depth, &output).map_err(|e| e.to_string())?;
+            Ok(
+                json!([{ "type": "text", "text": format!("Added bookmark '{title}' -> page {page} ({total} total) -> {}", output.display()) }]),
+            )
+        }
+        "pdf_delete_bookmark" => {
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let output = policy.check_write_file(&get_str("output")?)?;
+            let index = args
+                .get("index")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "Missing integer argument 'index'".to_string())?
+                as usize;
+            let total = delete_bookmark(&input, index, &output).map_err(|e| e.to_string())?;
+            Ok(
+                json!([{ "type": "text", "text": format!("Deleted bookmark #{index} ({total} remaining) -> {}", output.display()) }]),
+            )
+        }
+        "pdf_add_form_field" => {
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let output = policy.check_write_file(&get_str("output")?)?;
+            let name = get_str("name")?;
+            let page = args.get("page").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let kind_str = args.get("kind").and_then(Value::as_str).unwrap_or("text");
+            let kind = FormFieldKind::from_name(kind_str).ok_or_else(|| {
+                format!(
+                    "Unknown field kind '{kind_str}'. Expected: text, checkbox, radio, or dropdown"
+                )
+            })?;
+            let options: Vec<String> = args
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let field = NewFormField {
+                page_number: page,
+                name: name.clone(),
+                kind,
+                rect: NormalizedRect {
+                    x: args.get("x").and_then(Value::as_f64).unwrap_or(0.1) as f32,
+                    y: args.get("y").and_then(Value::as_f64).unwrap_or(0.1) as f32,
+                    width: args.get("width").and_then(Value::as_f64).unwrap_or(0.3) as f32,
+                    height: args.get("height").and_then(Value::as_f64).unwrap_or(0.045) as f32,
+                },
+                default_value: args
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+                options,
+                multiline: args
+                    .get("multiline")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                read_only: args
+                    .get("read_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                font_size: args
+                    .get("font_size")
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32),
+            };
+            add_form_field(&input, &field, &output).map_err(|e| e.to_string())?;
+            Ok(json!([{
+                "type": "text",
+                "text": format!("Added {kind_str} field '{name}' on page {page} -> {}", output.display())
+            }]))
+        }
+        "pdf_flatten" => {
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let output = policy.check_write_file(&get_str("output")?)?;
+            let count = flatten_pdf(&input, &output).map_err(|e| e.to_string())?;
+            Ok(
+                json!([{ "type": "text", "text": format!("Flattened {count} annotation(s)/form field(s) -> {}", output.display()) }]),
+            )
+        }
+        "pdf_resize_pages" => {
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let output = policy.check_write_file(&get_str("output")?)?;
+            let size = args.get("size").and_then(Value::as_str).unwrap_or("a4");
+            let (w, h) = if let Some(preset) = PageSizePreset::from_name(size) {
+                preset.points()
+            } else {
+                let norm = size.trim().to_ascii_lowercase();
+                let (ws, hs) = norm
+                    .split_once('x')
+                    .ok_or_else(|| format!("Unknown page size '{size}'. Use a3, a4, a5, letter, legal, tabloid, or WxH points."))?;
+                let w = ws
+                    .trim()
+                    .parse::<f32>()
+                    .map_err(|_| format!("Invalid width in '{size}'"))?;
+                let h = hs
+                    .trim()
+                    .parse::<f32>()
+                    .map_err(|_| format!("Invalid height in '{size}'"))?;
+                (w, h)
+            };
+            let meta = inspect_pdf(&input).map_err(|e| e.to_string())?;
+            let selected = match args.get("pages").and_then(Value::as_str) {
+                Some(spec) if !spec.trim().is_empty() => {
+                    Some(parse_page_ranges(spec, meta.page_count).map_err(|e| e.to_string())?)
+                }
+                _ => None,
+            };
+            let scale_content = args
+                .get("scale_content")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let count = resize_pages(&input, selected.as_deref(), w, h, scale_content, &output)
+                .map_err(|e| e.to_string())?;
+            Ok(
+                json!([{ "type": "text", "text": format!("Resized {count} page(s) to {w:.2}x{h:.2} pt -> {}", output.display()) }]),
+            )
+        }
+        "pdf_redact_pattern" => {
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let output = policy.check_write_file(&get_str("output")?)?;
+            let mut presets = Vec::new();
+            if let Some(arr) = args.get("presets").and_then(Value::as_array) {
+                for item in arr {
+                    let raw = item
+                        .as_str()
+                        .ok_or_else(|| "Each item in 'presets' must be a string".to_string())?;
+                    let preset = RedactPreset::from_name(raw).ok_or_else(|| {
+                        format!(
+                            "Unknown redaction preset '{raw}'. Expected: email, phone, credit-card, ssn, ipv4"
+                        )
+                    })?;
+                    presets.push(preset);
+                }
+            }
+            let mut terms = Vec::new();
+            if let Some(arr) = args.get("terms").and_then(Value::as_array) {
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .ok_or_else(|| "Each item in 'terms' must be a string".to_string())?;
+                    terms.push(s.to_string());
+                }
+            }
+            let case_sensitive = args
+                .get("case_sensitive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let target_pages = match args.get("pages").and_then(Value::as_str) {
+                Some(spec) => {
+                    let meta = inspect_pdf(&input).map_err(|e| e.to_string())?;
+                    Some(parse_page_ranges(spec, meta.page_count).map_err(|e| e.to_string())?)
+                }
+                None => None,
+            };
+            let report = redact_text_patterns(
+                &input,
+                &presets,
+                &terms,
+                case_sensitive,
+                target_pages.as_deref(),
+                &output,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(json!([{ "type": "text", "text": to_pretty_json(&report)? }]))
         }
         "pdf_list_forms" => {
             let path = policy.check_read_path(&get_str("path")?)?;
@@ -1630,9 +2069,17 @@ fn dispatch_tool(name: &str, args: &Value, policy: &McpSecurityPolicy) -> Result
         "pdf_sanitize" => {
             let input = policy.check_read_path(&get_str("input")?)?;
             let output = policy.check_write_file(&get_str("output")?)?;
-            let stripped = sanitize_metadata(&input, &output).map_err(|e| e.to_string())?;
+            let report = sanitize_pdf_deep(&input, &output).map_err(|e| e.to_string())?;
             Ok(
-                json!([{ "type": "text", "text": format!("Stripped {stripped} metadata object(s) -> {}", output.display()) }]),
+                json!([{ "type": "text", "text": serde_json::to_string_pretty(&report).unwrap_or_default() }]),
+            )
+        }
+        "pdf_compare_all" => {
+            let a = policy.check_read_path(&get_str("a")?)?;
+            let b = policy.check_read_path(&get_str("b")?)?;
+            let report = compare_pdfs_all_pages(&a, &b).map_err(|e| e.to_string())?;
+            Ok(
+                json!([{ "type": "text", "text": serde_json::to_string_pretty(&report).unwrap_or_default() }]),
             )
         }
         "pdf_ocr" => {
@@ -2048,6 +2495,24 @@ fn dispatch_tool(name: &str, args: &Value, policy: &McpSecurityPolicy) -> Result
                 json!([{ "type": "text", "text": format!("Watermarked {count} pages -> {}", output.display()) }]),
             )
         }
+        "pdf_index_build" => {
+            let dir = policy.check_read_dir(&get_str("dir")?)?;
+            let index = policy.check_write_file(&get_str("index")?)?;
+            let recursive = args
+                .get("recursive")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let report =
+                build_or_update_search_index(&dir, &index, recursive).map_err(|e| e.to_string())?;
+            Ok(json!([{ "type": "text", "text": to_pretty_json(&report)? }]))
+        }
+        "pdf_index_search" => {
+            let index = policy.check_read_path(&get_str("index")?)?;
+            let query = get_str("query")?;
+            let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+            let hits = search_local_index(&index, &query, limit).map_err(|e| e.to_string())?;
+            Ok(json!([{ "type": "text", "text": to_pretty_json(&hits)? }]))
+        }
         "pdf_search" => {
             let path = policy.check_read_path(&get_str("path")?)?;
             let hits = search_text(&path, &get_str("query")?).map_err(|e| e.to_string())?;
@@ -2135,11 +2600,23 @@ mod tests {
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
-        assert_eq!(names.len(), 44);
+        assert_eq!(names.len(), 56);
         for expected in [
             "pdf_word_to_pdf",
             "pdf_template",
             "pdf_redact",
+            "pdf_redact_pattern",
+            "pdf_add_form_field",
+            "pdf_flatten",
+            "pdf_resize_pages",
+            "pdf_compare_all",
+            "pdf_extract_tables",
+            "pdf_export_tables",
+            "pdf_validate_pdfa",
+            "pdf_index_build",
+            "pdf_index_search",
+            "pdf_add_bookmark",
+            "pdf_delete_bookmark",
             "pdf_protect",
             "pdf_search",
         ] {
@@ -2172,6 +2649,22 @@ mod tests {
 
         let ro = McpSecurityPolicy::new(vec![], vec![], true, 10).unwrap();
         assert!(dispatch_tool("pdf_redact", &json!({}), &ro).is_err());
+        assert!(dispatch_tool("pdf_redact_pattern", &json!({}), &ro).is_err());
+        assert!(dispatch_tool("pdf_add_form_field", &json!({}), &ro).is_err());
+        assert!(dispatch_tool("pdf_flatten", &json!({}), &ro).is_err());
+        assert!(dispatch_tool("pdf_resize_pages", &json!({}), &ro).is_err());
+        assert!(dispatch_tool("pdf_export_tables", &json!({}), &ro).is_err());
+        assert!(dispatch_tool("pdf_index_build", &json!({}), &ro).is_err());
+        assert!(dispatch_tool("pdf_add_bookmark", &json!({}), &ro).is_err());
+        assert!(dispatch_tool("pdf_delete_bookmark", &json!({}), &ro).is_err());
+        assert!(
+            dispatch_tool(
+                "pdf_validate_pdfa",
+                &json!({ "path": template.to_str().unwrap(), "level": "1b" }),
+                &ro
+            )
+            .is_ok()
+        );
         assert!(
             dispatch_tool(
                 "pdf_search",

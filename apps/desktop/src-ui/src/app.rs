@@ -1509,6 +1509,9 @@ pub fn App() -> impl IntoView {
                             || lo.ends_with(".jpg")
                             || lo.ends_with(".jpeg")
                             || lo.ends_with(".webp")
+                            || lo.ends_with(".bmp")
+                            || lo.ends_with(".tif")
+                            || lo.ends_with(".tiff")
                     })
                     .cloned()
                     .collect();

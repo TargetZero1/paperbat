@@ -140,13 +140,14 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 - **Opt-in in-place updates:** Paperbat never phones home unless you click **Check for Updates** or turn on the startup check toggle in **Settings -> Updates & Privacy** (off by default). It contacts only `github.com/TargetZero1/paperbat`, verifies `SHA256SUMS.txt` before applying any update, upgrades NSIS/MSI installs in place without a setup wizard, and waits for unsaved documents before restarting.
 - **Portable mode:** `Paperbat-Portable.exe` runs directly from any folder or USB drive with zero installation required.
 - **macOS:** Native macOS window styling, expanded menu bar, and trackpad pinch-to-zoom are already in the codebase. Prebuilt `.dmg` releases for Apple Silicon and Intel are tracked in [#15](https://github.com/TargetZero1/paperbat/issues/15). Until a Mac release host is wired up, build locally with [`scripts/build-macos.sh`](scripts/build-macos.sh), which detects `arm64` and `x86_64` automatically and refuses Rosetta shells.
+- **Linux (NVIDIA + Wayland):** If Paperbat crashes on exit inside WebKitGTK on a system using the proprietary NVIDIA driver, try launching it with `WEBKIT_DISABLE_DMABUF_RENDERER=1 paperbat`. This disables WebKitGTK's DMA-BUF renderer path, not Paperbat's PDF page renderer (which rasterizes pages on the CPU). Keep this workaround specific to affected NVIDIA/Wayland systems; it is not recommended as a global default. See [issue #94](https://github.com/TargetZero1/paperbat/issues/94).
 - **Other Linux / Windows manifests:** Chocolatey, AUR, and Flatpak definitions live in [`packaging/`](packaging/).
 
 </details>
 
 ## SmartScreen and antivirus warnings
 
-Because Paperbat Windows executables are not code-signed yet (our application to the SignPath Foundation for free open-source code signing is under review), Windows SmartScreen or strict heuristic scanners may occasionally show an "Unknown publisher" warning on new releases.
+Paperbat was approved for the SignPath Foundation open-source code signing program on 2026-12-30. Until production signing is active on releases, Windows SmartScreen or strict heuristic scanners may occasionally show an "Unknown publisher" warning on new builds. Once production signing goes live, free code signing is provided by SignPath.io, certificate by SignPath Foundation (see [`SECURITY.md`](SECURITY.md#code-signing-policy)).
 
 To confirm a download is genuine:
 
@@ -332,7 +333,7 @@ People open tax returns, contracts, IDs, and medical forms in PDF editors, so Pa
 
 - **Questions, ideas, and feedback:** [GitHub Discussions](https://github.com/TargetZero1/paperbat/discussions)
 - **Bug reports and feature requests:** [Open an issue](https://github.com/TargetZero1/paperbat/issues/new/choose)
-- **Active tracks:** Prebuilt macOS `.dmg` releases ([#15](https://github.com/TargetZero1/paperbat/issues/15)), phased Android APK exploration ([#78](https://github.com/TargetZero1/paperbat/issues/78)), commercial-parity roadmap ([#44](https://github.com/TargetZero1/paperbat/issues/44)), and stricter default MCP roots planned for `v1.2.0` ([#67](https://github.com/TargetZero1/paperbat/issues/67)).
+- **Active tracks:** Phased roadmap in [`ROADMAP.md`](ROADMAP.md) (tracking [#44](https://github.com/TargetZero1/paperbat/issues/44)), prebuilt macOS `.dmg` releases ([#15](https://github.com/TargetZero1/paperbat/issues/15)), phased Android APK exploration ([#78](https://github.com/TargetZero1/paperbat/issues/78)), and stricter default MCP roots planned for `v1.2.0` ([#67](https://github.com/TargetZero1/paperbat/issues/67)).
 - **Changes and contributing:** See [`CHANGELOG.md`](CHANGELOG.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ## Star History

@@ -4,20 +4,24 @@ mod mcp;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use pdf_core::{
-    CertSignOptions, CompressOptions, CompressPreset, CropMargins, HeaderFooterConfig,
-    ImageExportFormat, NewIdentity, NormalizedRect, PageTransform, ProtectPermissions, RgbColor,
-    SignatureExtractOptions, SigningIdentity, SigningTime, TemplateKind, add_header_footer_bates,
-    add_highlight_rect, add_redact_rect, add_stamp, add_sticky_note, add_text_annotation,
-    add_watermark, burst_pdf, compare_pdfs, compress_pdf, create_identity_pkcs12,
-    create_sample_pdf, create_template_pdf_localized, crop_pages, docx_to_pdf,
-    export_pages_to_images, export_to_docx, export_to_html, export_to_markdown,
-    extract_signature_image, extract_text, fill_form_fields, images_to_pdf, insert_blank_page,
-    insert_file_pages_after, insert_image_on_page, inspect_pdf, inspect_signatures, list_bookmarks,
-    list_form_fields, merge_pdfs, ocr_pdf_with_options, ocr_status_with_models_dir,
-    parse_page_ranges, preflight_audit, protect_pdf_with_permissions, reorder_and_transform,
-    rotate_pages, sanitize_metadata, search_text, sign_pdf_with_certificate, split_pdf,
-    split_pdf_by_bookmarks, stamp_signature_png_pages, summarize_pdf, unlock_pdf,
-    write_identity_file,
+    CertSignOptions, CompressOptions, CompressPreset, CropMargins, FormFieldKind,
+    HeaderFooterConfig, ImageExportFormat, NewFormField, NewIdentity, NormalizedRect,
+    PageSizePreset, PageTransform, PdfALevel, PreflightProfile, ProtectPermissions, RedactPreset,
+    RgbColor, SignatureExtractOptions, SigningIdentity, SigningTime, TemplateKind, TextEditStyle,
+    add_bookmark, add_form_field, add_header_footer_bates, add_highlight_rect, add_redact_rect,
+    add_stamp, add_sticky_note, add_text_annotation, add_watermark, build_or_update_search_index,
+    burst_pdf, compare_pdfs, compare_pdfs_all_pages, compress_pdf, create_identity_pkcs12,
+    create_sample_pdf, create_template_pdf_localized, crop_pages, delete_bookmark, docx_to_pdf,
+    edit_text_block_styled, export_pages_to_images, export_tables_to_csv, export_tables_to_xlsx,
+    export_to_docx, export_to_html, export_to_markdown, extract_signature_image, extract_tables,
+    extract_text, fill_form_fields, find_and_replace_text, flatten_pdf, images_to_pdf,
+    insert_blank_page, insert_file_pages_after, insert_image_on_page, inspect_page_elements,
+    inspect_pdf, inspect_signatures, list_bookmarks, list_form_fields, merge_pdfs,
+    ocr_pdf_with_options, ocr_status_with_models_dir, parse_page_ranges,
+    preflight_audit_with_profile, protect_pdf_with_permissions, redact_text_patterns,
+    reorder_and_transform, resize_pages, rotate_pages, sanitize_pdf_deep, search_local_index,
+    search_text, sign_pdf_with_certificate, split_pdf, split_pdf_by_bookmarks,
+    stamp_signature_png_pages, summarize_pdf, unlock_pdf, validate_pdfa, write_identity_file,
 };
 use pdf_core::{DETECTION_MODEL_FILE, OCRS_MODELS_URL, OcrRunOptions, RECOGNITION_MODEL_FILE};
 use std::collections::HashMap;
@@ -138,6 +142,38 @@ enum Commands {
         file: PathBuf,
         #[arg(long, default_value_t = 0)]
         after: u32,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// List the editable text lines of one page, with their position, as JSON
+    TextBlocks {
+        input: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+    },
+    /// Rewrite one text line of a page in place; an empty text deletes it
+    EditText {
+        input: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+        /// `op_index` given by `text-blocks`
+        #[arg(long)]
+        block: usize,
+        #[arg(long, allow_hyphen_values = true)]
+        text: String,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Find and replace text across the document or on a single page
+    ReplaceText {
+        input: PathBuf,
+        #[arg(long, allow_hyphen_values = true)]
+        find: String,
+        #[arg(long, allow_hyphen_values = true)]
+        replace: String,
+        /// Optional 1-based page number to scope replacement (default: all pages)
+        #[arg(long)]
+        page: Option<u32>,
         #[arg(short, long)]
         output: PathBuf,
     },
@@ -291,6 +327,24 @@ enum Commands {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Detect multi-column tables in a PDF and print them
+    Tables {
+        input: PathBuf,
+        #[arg(long)]
+        pages: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export detected PDF tables to CSV or Excel (.xlsx)
+    ExportTables {
+        input: PathBuf,
+        #[arg(long, default_value = "csv")]
+        format: String,
+        #[arg(long)]
+        pages: Option<String>,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Convert one or more images (PNG, JPG, WebP) into a PDF
     FromImages {
         #[arg(short, long)]
@@ -381,11 +435,13 @@ enum Commands {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Strip hidden /Info and XMP /Metadata for privacy hygiene
+    /// Strip hidden /Info, XMP /Metadata, embedded files, JavaScript, actions, and private app data
     Sanitize {
         input: PathBuf,
         #[arg(short, long)]
         output: PathBuf,
+        #[arg(long)]
+        json: bool,
     },
     /// Run offline OCR (ocrs pure-Rust, Tesseract, or native Windows OCR) and optionally write a searchable PDF
     Ocr {
@@ -429,6 +485,13 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Produce a structured cross-page text diff across every page of two PDFs
+    CompareAll {
+        a: PathBuf,
+        b: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Offline extractive summary with word count, reading time, and key points
     Summary {
         input: PathBuf,
@@ -440,6 +503,18 @@ enum Commands {
     /// Run a print & archival preflight audit (fonts, images, metadata, encryption, score)
     Preflight {
         input: PathBuf,
+        /// Profile: standard, screen, print-300dpi, pdfa-1b, pdfa-2b, or pdfa-3b
+        #[arg(long, default_value = "standard")]
+        profile: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate a PDF against core ISO 19005 PDF/A-1b, PDF/A-2b, or PDF/A-3b rules
+    ValidatePdfa {
+        input: PathBuf,
+        /// PDF/A level: 1b, 2b, or 3b
+        #[arg(long, default_value = "1b")]
+        level: String,
         #[arg(long)]
         json: bool,
     },
@@ -465,6 +540,24 @@ enum Commands {
     },
     /// Search for text across all pages of a PDF
     Search { input: PathBuf, query: String },
+    /// Build or incrementally update a persistent JSON full-text search index for a PDF folder
+    IndexBuild {
+        dir: PathBuf,
+        #[arg(long)]
+        index: PathBuf,
+        #[arg(long)]
+        recursive: bool,
+    },
+    /// Query a persistent JSON full-text search index built with index-build
+    IndexSearch {
+        #[arg(long)]
+        index: PathBuf,
+        query: String,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Convert a Word (.docx) document to PDF with the built-in converter
     WordToPdf {
@@ -490,6 +583,97 @@ enum Commands {
         page: u32,
         #[arg(long)]
         rect: String,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Automatically detect and permanently redact sensitive text patterns offline
+    RedactPattern {
+        input: PathBuf,
+        /// Built-in presets (comma-separated or repeatable): email, phone, credit-card, ssn, ipv4
+        #[arg(long = "preset", value_delimiter = ',')]
+        presets: Vec<String>,
+        /// Custom text terms to redact (repeatable)
+        #[arg(long = "text", allow_hyphen_values = true)]
+        text: Vec<String>,
+        /// Match custom text case-sensitively
+        #[arg(long)]
+        case_sensitive: bool,
+        /// Optional page list or range (e.g. "1,3-5")
+        #[arg(long)]
+        pages: Option<String>,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Append a bookmark (outline entry) pointing at a 1-based page
+    AddBookmark {
+        input: PathBuf,
+        #[arg(long, allow_hyphen_values = true)]
+        title: String,
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+        #[arg(long, default_value_t = 0)]
+        depth: u32,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Delete a bookmark by its 0-based index from `bookmarks`
+    DeleteBookmark {
+        input: PathBuf,
+        #[arg(long)]
+        index: usize,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Add an interactive AcroForm field (text, checkbox, radio, or dropdown) to a page
+    AddFormField {
+        input: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+        #[arg(long)]
+        name: String,
+        /// Field kind: text, checkbox, radio, or dropdown
+        #[arg(long, default_value = "text")]
+        kind: String,
+        #[arg(long, default_value_t = 0.1)]
+        x: f32,
+        #[arg(long, default_value_t = 0.1)]
+        y: f32,
+        #[arg(long, default_value_t = 0.3)]
+        width: f32,
+        #[arg(long, default_value_t = 0.045)]
+        height: f32,
+        /// Optional default value (for checkbox use yes/off; for radio use option label)
+        #[arg(long)]
+        value: Option<String>,
+        /// Comma-separated options for radio or dropdown fields
+        #[arg(long)]
+        options: Option<String>,
+        #[arg(long)]
+        multiline: bool,
+        #[arg(long)]
+        read_only: bool,
+        #[arg(long)]
+        font_size: Option<f32>,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Flatten form fields and markup annotations into static page content (keeps links)
+    Flatten {
+        input: PathBuf,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+    /// Resize selected pages (or all pages) to a preset (a3, a4, a5, letter, legal, tabloid) or WxH points
+    ResizePages {
+        input: PathBuf,
+        #[arg(long, default_value = "a4")]
+        size: String,
+        /// Optional 1-based page range spec (e.g. "1-3,5"); defaults to all pages
+        #[arg(long)]
+        pages: Option<String>,
+        /// Change page box without scaling existing page content
+        #[arg(long)]
+        no_scale: bool,
         #[arg(short, long)]
         output: PathBuf,
     },
@@ -562,7 +746,7 @@ enum Commands {
     /// Add free-form text onto a page at normalized coordinates
     AddText {
         input: PathBuf,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         text: String,
         #[arg(long, default_value_t = 1)]
         page: u32,
@@ -631,6 +815,25 @@ fn parse_hex_color(hex: &str) -> Result<RgbColor, String> {
         }
         _ => Err(format!("Invalid color '{hex}', expected RRGGBB")),
     }
+}
+
+fn parse_page_size_spec(raw: &str) -> Result<(f32, f32), String> {
+    if let Some(preset) = PageSizePreset::from_name(raw) {
+        return Ok(preset.points());
+    }
+    let normalized = raw.trim().to_ascii_lowercase();
+    let (ws, hs) = normalized.split_once('x').ok_or_else(|| {
+        format!("Unknown page size '{raw}'. Use a3, a4, a5, letter, legal, tabloid, or WxH points.")
+    })?;
+    let w = ws
+        .trim()
+        .parse::<f32>()
+        .map_err(|_| format!("Invalid width in page size '{raw}'"))?;
+    let h = hs
+        .trim()
+        .parse::<f32>()
+        .map_err(|_| format!("Invalid height in page size '{raw}'"))?;
+    Ok((w, h))
 }
 
 fn parse_rect(spec: &str) -> Result<NormalizedRect, String> {
@@ -857,6 +1060,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 file.display(),
                 output.display()
             );
+        }
+        Commands::TextBlocks { input, page } => {
+            let content = inspect_page_elements(&input, page)?;
+            println!("{}", serde_json::to_string_pretty(&content.text_blocks)?);
+        }
+        Commands::EditText {
+            input,
+            page,
+            block,
+            text,
+            output,
+        } => {
+            let style = TextEditStyle::default();
+            edit_text_block_styled(&input, page, block, &text, &style, &output)?;
+            println!("Edited text on page {page} -> {}", output.display());
+        }
+        Commands::ReplaceText {
+            input,
+            find,
+            replace,
+            page,
+            output,
+        } => {
+            let count = find_and_replace_text(&input, &find, &replace, page, &output)?;
+            println!("Replaced {count} match(es) -> {}", output.display());
         }
         Commands::InsertImage {
             input,
@@ -1101,6 +1329,55 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let pages = export_to_html(&input, &output)?;
             println!("Exported {pages} pages to HTML -> {}", output.display());
         }
+        Commands::Tables { input, pages, json } => {
+            let meta = inspect_pdf(&input)?;
+            let selected = match pages {
+                Some(spec) => Some(parse_page_ranges(&spec, meta.page_count)?),
+                None => None,
+            };
+            let tables = extract_tables(&input, selected.as_deref())?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&tables)?);
+            } else if tables.is_empty() {
+                println!("No tables detected.");
+            } else {
+                for (i, t) in tables.iter().enumerate() {
+                    println!(
+                        "Table {} (page {}, {} rows x {} cols):",
+                        i + 1,
+                        t.page_number,
+                        t.rows.len(),
+                        t.rows.first().map(Vec::len).unwrap_or(0)
+                    );
+                    for row in &t.rows {
+                        println!("  {}", row.join(" | "));
+                    }
+                }
+            }
+        }
+        Commands::ExportTables {
+            input,
+            format,
+            pages,
+            output,
+        } => {
+            let meta = inspect_pdf(&input)?;
+            let selected = match pages {
+                Some(spec) => Some(parse_page_ranges(&spec, meta.page_count)?),
+                None => None,
+            };
+            let fmt = format.trim().to_ascii_lowercase();
+            let count = match fmt.as_str() {
+                "csv" => export_tables_to_csv(&input, selected.as_deref(), &output)?,
+                "xlsx" | "excel" => export_tables_to_xlsx(&input, selected.as_deref(), &output)?,
+                _ => {
+                    return Err(
+                        format!("Unknown format '{format}'. Expected 'csv' or 'xlsx'.").into(),
+                    );
+                }
+            };
+            println!("Exported {count} table(s) as {fmt} -> {}", output.display());
+        }
         Commands::FromImages { output, images } => {
             let count = images_to_pdf(&images, &output)?;
             println!("Created {count}-page PDF -> {}", output.display());
@@ -1208,12 +1485,53 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 output.display()
             );
         }
-        Commands::Sanitize { input, output } => {
-            let stripped = sanitize_metadata(&input, &output)?;
-            println!(
-                "Stripped {stripped} metadata object(s) -> {}",
-                output.display()
-            );
+        Commands::Sanitize {
+            input,
+            output,
+            json,
+        } => {
+            let report = sanitize_pdf_deep(&input, &output)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Sanitized {} item(s) (info:{}, xmp:{}, embedded:{}, js:{}, actions:{}, piece_info:{}) -> {}",
+                    report.total_removed,
+                    report.info_removed,
+                    report.xmp_streams_removed,
+                    report.embedded_files_removed,
+                    report.javascript_removed,
+                    report.actions_removed,
+                    report.piece_info_removed,
+                    output.display()
+                );
+            }
+        }
+        Commands::CompareAll { a, b, json } => {
+            let report = compare_pdfs_all_pages(&a, &b)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "Compared {} vs {} pages: {} changed (+{} / -{} lines)",
+                    report.pages_a,
+                    report.pages_b,
+                    report.pages_changed,
+                    report.total_added_lines,
+                    report.total_removed_lines
+                );
+                for p in &report.pages {
+                    if p.status != "unchanged" {
+                        println!(
+                            "  Page {} [{}]: +{} / -{}",
+                            p.page_number,
+                            p.status,
+                            p.added_lines.len(),
+                            p.removed_lines.len()
+                        );
+                    }
+                }
+            }
         }
         Commands::Compare {
             a,
@@ -1278,12 +1596,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Commands::Preflight { input, json } => {
-            let report = preflight_audit(&input)?;
+        Commands::Preflight {
+            input,
+            profile,
+            json,
+        } => {
+            let prof = PreflightProfile::from_name(&profile).ok_or_else(|| {
+                format!(
+                    "Unknown preflight profile '{profile}'. Expected: standard, screen, print-300dpi, pdfa-1b, pdfa-2b, or pdfa-3b"
+                )
+            })?;
+            let report = preflight_audit_with_profile(&input, prof)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                println!("Preflight Score: {}/100", report.score);
+                println!("Preflight Score: {}/100 (profile: {profile})", report.score);
                 println!(
                     "PDF {} | {} pages | {} | Encrypted: {}",
                     report.pdf_version,
@@ -1305,6 +1632,38 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     println!("Issues:");
                     for issue in &report.issues {
                         println!("  - {issue}");
+                    }
+                }
+            }
+        }
+        Commands::ValidatePdfa { input, level, json } => {
+            let parsed = PdfALevel::from_name(&level)
+                .ok_or_else(|| format!("Unknown PDF/A level '{level}'. Expected: 1b, 2b, or 3b"))?;
+            let report = validate_pdfa(&input, parsed)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "PDF/A-{level}: {} | PDF {} | XMP: {} | OutputIntent: {}",
+                    if report.compliant {
+                        "COMPLIANT"
+                    } else {
+                        "NON-COMPLIANT"
+                    },
+                    report.pdf_version,
+                    report.has_xmp_metadata,
+                    report.has_output_intent
+                );
+                if !report.errors.is_empty() {
+                    println!("Errors ({}):", report.errors.len());
+                    for err in &report.errors {
+                        println!("  - [{}] {} ({})", err.code, err.message, err.clause);
+                    }
+                }
+                if !report.warnings.is_empty() {
+                    println!("Warnings ({}):", report.warnings.len());
+                    for warn in &report.warnings {
+                        println!("  - [{}] {} ({})", warn.code, warn.message, warn.clause);
                     }
                 }
             }
@@ -1366,6 +1725,45 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Commands::IndexBuild {
+            dir,
+            index,
+            recursive,
+        } => {
+            let report = build_or_update_search_index(&dir, &index, recursive)?;
+            println!(
+                "Index ready -> {} ({} total, {} indexed, {} unchanged, {} pruned, {} failed)",
+                report.index_path,
+                report.total_documents,
+                report.indexed_documents,
+                report.skipped_unchanged,
+                report.pruned_documents,
+                report.failed_files.len()
+            );
+            for err in &report.failed_files {
+                eprintln!("  warning: {err}");
+            }
+        }
+        Commands::IndexSearch {
+            index,
+            query,
+            limit,
+            json,
+        } => {
+            let hits = search_local_index(&index, &query, limit)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&hits)?);
+            } else if hits.is_empty() {
+                println!("No matches found for '{query}'.");
+            } else {
+                for h in hits {
+                    println!(
+                        "{} (p.{}, score {:.1}): ...{}...",
+                        h.path, h.page_number, h.score, h.snippet
+                    );
+                }
+            }
+        }
 
         Commands::WordToPdf { input, output } => {
             let pages = docx_to_pdf(&input, &output)?;
@@ -1386,6 +1784,145 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             add_redact_rect(&input, page, parse_rect(&rect)?, &output)?;
             println!("Redacted region on page {page} -> {}", output.display());
+        }
+        Commands::RedactPattern {
+            input,
+            presets,
+            text,
+            case_sensitive,
+            pages,
+            output,
+        } => {
+            let mut parsed_presets = Vec::new();
+            for raw in presets {
+                let p = RedactPreset::from_name(&raw).ok_or_else(|| {
+                    format!(
+                        "Unknown redaction preset '{raw}'. Expected: email, phone, credit-card, ssn, ipv4"
+                    )
+                })?;
+                parsed_presets.push(p);
+            }
+            let target_pages = match pages.as_deref() {
+                Some(spec) => {
+                    let meta = inspect_pdf(&input)?;
+                    Some(parse_page_ranges(spec, meta.page_count)?)
+                }
+                None => None,
+            };
+            let report = redact_text_patterns(
+                &input,
+                &parsed_presets,
+                &text,
+                case_sensitive,
+                target_pages.as_deref(),
+                &output,
+            )?;
+            println!(
+                "Redacted {} match(es) across {} page(s) -> {}",
+                report.matches_redacted,
+                report.pages_affected,
+                output.display()
+            );
+        }
+        Commands::AddBookmark {
+            input,
+            title,
+            page,
+            depth,
+            output,
+        } => {
+            let total = add_bookmark(&input, &title, page, depth, &output)?;
+            println!(
+                "Added bookmark '{title}' -> page {page} ({total} total) -> {}",
+                output.display()
+            );
+        }
+        Commands::DeleteBookmark {
+            input,
+            index,
+            output,
+        } => {
+            let total = delete_bookmark(&input, index, &output)?;
+            println!(
+                "Deleted bookmark #{index} ({total} remaining) -> {}",
+                output.display()
+            );
+        }
+        Commands::AddFormField {
+            input,
+            page,
+            name,
+            kind,
+            x,
+            y,
+            width,
+            height,
+            value,
+            options,
+            multiline,
+            read_only,
+            font_size,
+            output,
+        } => {
+            let field_kind = FormFieldKind::from_name(&kind).ok_or_else(|| {
+                format!("Unknown field kind '{kind}'. Expected: text, checkbox, radio, or dropdown")
+            })?;
+            let opts: Vec<String> = options
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let field = NewFormField {
+                page_number: page,
+                name: name.clone(),
+                kind: field_kind,
+                rect: NormalizedRect {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+                default_value: value,
+                options: opts,
+                multiline,
+                read_only,
+                font_size,
+            };
+            add_form_field(&input, &field, &output)?;
+            println!(
+                "Added {kind} field '{name}' on page {page} -> {}",
+                output.display()
+            );
+        }
+        Commands::Flatten { input, output } => {
+            let count = flatten_pdf(&input, &output)?;
+            println!(
+                "Flattened {count} annotation(s)/form field(s) -> {}",
+                output.display()
+            );
+        }
+        Commands::ResizePages {
+            input,
+            size,
+            pages,
+            no_scale,
+            output,
+        } => {
+            let (w, h) = parse_page_size_spec(&size)?;
+            let meta = inspect_pdf(&input)?;
+            let selected = match pages {
+                Some(spec) => Some(parse_page_ranges(&spec, meta.page_count)?),
+                None => None,
+            };
+            let count = resize_pages(&input, selected.as_deref(), w, h, !no_scale, &output)?;
+            println!(
+                "Resized {count} page(s) to {w:.2}x{h:.2} pt -> {}",
+                output.display()
+            );
         }
         Commands::Stamp {
             input,

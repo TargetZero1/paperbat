@@ -525,7 +525,7 @@ pub async fn pick_images() -> Vec<String> {
         "options": {
             "multiple": true,
             "directory": false,
-            "filters": [{ "name": "Images", "extensions": ["png", "jpg", "jpeg", "webp", "bmp"] }]
+            "filters": [{ "name": "Images", "extensions": ["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"] }]
         }
     });
     let Ok(val) = tauri_invoke::<serde_json::Value, _>("plugin:dialog|open", &args).await else {
@@ -548,7 +548,7 @@ pub async fn pick_single_image() -> Option<String> {
         "options": {
             "multiple": false,
             "directory": false,
-            "filters": [{ "name": "Images", "extensions": ["png", "jpg", "jpeg", "webp", "bmp"] }]
+            "filters": [{ "name": "Images", "extensions": ["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"] }]
         }
     });
     let val: serde_json::Value = tauri_invoke("plugin:dialog|open", &args).await.ok()?;
@@ -562,10 +562,10 @@ pub async fn pick_insertable_files() -> Vec<String> {
             "multiple": true,
             "directory": false,
             "filters": [
-                { "name": "PDF, Word & Images", "extensions": ["pdf", "docx", "png", "jpg", "jpeg", "webp", "bmp"] },
+                { "name": "PDF, Word & Images", "extensions": ["pdf", "docx", "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"] },
                 { "name": "PDF Documents", "extensions": ["pdf"] },
                 { "name": "Word Documents (.docx)", "extensions": ["docx"] },
-                { "name": "Images", "extensions": ["png", "jpg", "jpeg", "webp", "bmp"] }
+                { "name": "Images", "extensions": ["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"] }
             ]
         }
     });
@@ -988,23 +988,26 @@ pub async fn add_highlight(
     .await
 }
 
-/// Marker-highlight selected text: `rects` are the per-line selection rectangles in normalized
-/// page coordinates and `text` is the selected words stored in the annotation's `/Contents`.
-pub async fn add_text_highlight(
+/// Apply a standard text-markup annotation (`highlight`, `underline`, or `strikeout`) to
+/// selected text: `rects` are the per-line selection rectangles in normalized page coordinates
+/// and `text` is the selected words stored in the annotation's `/Contents`.
+pub async fn add_text_markup(
     input: &str,
     page: u32,
     rects: &[NormalizedRect],
     color: RgbColor,
+    kind: &str,
     text: &str,
     output: &str,
 ) -> Result<(), String> {
     tauri_invoke_unit(
-        "cmd_add_text_highlight",
+        "cmd_add_text_markup",
         &serde_json::json!({
             "input": input,
             "page": page,
             "rects": rects,
             "color": color,
+            "kind": kind,
             "text": text,
             "output": output
         }),
@@ -1409,6 +1412,47 @@ pub async fn list_bookmarks(path: &str) -> Result<Vec<BookmarkItem>, String> {
     tauri_invoke("cmd_list_bookmarks", &serde_json::json!({ "path": path })).await
 }
 
+pub async fn set_bookmarks(
+    input: &str,
+    items: &[BookmarkItem],
+    output: &str,
+) -> Result<usize, String> {
+    tauri_invoke(
+        "cmd_set_bookmarks",
+        &serde_json::json!({ "input": input, "items": items, "output": output }),
+    )
+    .await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PatternRedactReport {
+    pub matches_redacted: usize,
+    pub pages_affected: usize,
+    pub matched_samples: Vec<String>,
+}
+
+pub async fn redact_patterns(
+    input: &str,
+    presets: &[String],
+    custom_terms: &[String],
+    case_sensitive: bool,
+    pages: Option<&[u32]>,
+    output: &str,
+) -> Result<PatternRedactReport, String> {
+    tauri_invoke(
+        "cmd_redact_patterns",
+        &serde_json::json!({
+            "input": input,
+            "presets": presets,
+            "customTerms": custom_terms,
+            "caseSensitive": case_sensitive,
+            "pages": pages,
+            "output": output
+        }),
+    )
+    .await
+}
+
 pub async fn list_form_fields(path: &str) -> Result<Vec<FormFieldInfo>, String> {
     tauri_invoke("cmd_list_form_fields", &serde_json::json!({ "path": path })).await
 }
@@ -1802,6 +1846,26 @@ pub async fn delete_pdf_image(
     .await
 }
 
+pub async fn rotate_pdf_image(
+    input: &str,
+    page: u32,
+    op_index: usize,
+    degrees: i32,
+    output: &str,
+) -> Result<(), String> {
+    tauri_invoke_unit(
+        "cmd_rotate_pdf_image",
+        &serde_json::json!({
+            "input": input,
+            "page": page,
+            "opIndex": op_index,
+            "degrees": degrees,
+            "output": output
+        }),
+    )
+    .await
+}
+
 // ---------------------------------------------------------------------------
 // Browser localStorage Helpers (Recent files, Themes, Spaces, Crash Recovery)
 // ---------------------------------------------------------------------------
@@ -1858,7 +1922,7 @@ pub fn now_hhmm() -> String {
 
 #[cfg(test)]
 mod insert_wire_tests {
-    use super::{InsertDestination, InsertSource};
+    use super::{BookmarkItem, InsertDestination, InsertSource, PatternRedactReport};
 
     #[test]
     fn insert_dtos_match_backend_wire_shape() {
@@ -1872,5 +1936,26 @@ mod insert_wire_tests {
         })
         .unwrap();
         assert_eq!(source, r#"{"path":"/tmp/a.pdf","pages":"1,3"}"#);
+    }
+
+    #[test]
+    fn bookmark_and_pattern_redact_dtos_match_backend_wire_shape() {
+        let bm = BookmarkItem {
+            title: "Chapter 1".to_string(),
+            page_number: Some(3),
+            depth: 1,
+        };
+        let bm_json = serde_json::to_string(&bm).unwrap();
+        assert_eq!(
+            bm_json,
+            r#"{"title":"Chapter 1","page_number":3,"depth":1}"#
+        );
+        let report: PatternRedactReport = serde_json::from_str(
+            r#"{"matches_redacted":4,"pages_affected":2,"matched_samples":["a***@b.com"]}"#,
+        )
+        .unwrap();
+        assert_eq!(report.matches_redacted, 4);
+        assert_eq!(report.pages_affected, 2);
+        assert_eq!(report.matched_samples, vec!["a***@b.com"]);
     }
 }

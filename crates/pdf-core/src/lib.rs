@@ -16,14 +16,16 @@ pub mod ocr_ppocr;
 pub mod organize;
 mod page;
 pub mod pro_tools;
-mod template_strings;
-mod template_strings_ru;
 pub mod protect;
 pub mod redact;
 pub mod render;
 pub mod rtl;
+pub mod search_index;
 pub mod sign;
 pub mod signature_image;
+mod template_strings;
+mod template_strings_ru;
+mod text_encoding;
 
 use thiserror::Error;
 
@@ -99,8 +101,9 @@ pub(crate) fn write_atomic(
 }
 
 pub use annotate::{
-    AddTextOptions, RgbColor, add_highlight_rect, add_stamp, add_text_annotation,
-    add_text_annotation_rich, add_text_annotation_styled, add_text_highlight, add_watermark,
+    AddTextOptions, RgbColor, TextMarkupKind, add_highlight_rect, add_stamp, add_text_annotation,
+    add_text_annotation_rich, add_text_annotation_styled, add_text_highlight, add_text_markup,
+    add_watermark,
 };
 pub use cert_sign::{
     AppearanceLabels, CertSignOptions, NewIdentity, SigningIdentity, SigningIdentityInfo,
@@ -111,14 +114,20 @@ pub use convert::{create_sample_pdf, docx_to_pdf, images_to_pdf};
 pub use edit_in_place::{
     EditableImageBlock, EditableTextBlock, PageEditableContent, TextEditStyle, delete_pdf_image,
     edit_text_block_in_place, edit_text_block_styled, find_and_replace_text, inspect_page_elements,
-    replace_pdf_image,
+    replace_pdf_image, rotate_pdf_image,
 };
-pub use export_docs::{export_to_docx, export_to_html, export_to_markdown};
+pub use export_docs::{
+    ExtractedTable, export_tables_to_csv, export_tables_to_xlsx, export_to_docx, export_to_html,
+    export_to_markdown, extract_tables,
+};
 pub use fonts::{SystemFontFamily, list_system_fonts};
 pub use forms_bookmarks::{
-    BookmarkItem, BookmarkSplitFile, FormFieldInfo, PreflightReport, burst_pdf, fill_form_fields,
+    BookmarkItem, BookmarkSplitFile, FormFieldInfo, FormFieldKind, NewFormField, PdfAIssue,
+    PdfALevel, PdfAReport, PdfASeverity, PreflightProfile, PreflightReport, add_bookmark,
+    add_form_field, add_form_fields, burst_pdf, delete_bookmark, fill_form_fields, flatten_pdf,
     insert_blank_page, insert_image_on_page, list_bookmarks, list_form_fields, preflight_audit,
-    read_image_preview_png, split_pdf_by_bookmarks,
+    preflight_audit_with_profile, read_image_preview_png, set_bookmarks, split_pdf_by_bookmarks,
+    validate_pdfa,
 };
 pub use inspect::{
     PageInfo, PdfMetadata, SearchHighlight, SearchHit, SearchMatch, extract_text, inspect_pdf,
@@ -143,18 +152,24 @@ pub use ocr_ppocr::{
     verify_ppocr_file,
 };
 pub use organize::{
-    InsertDestination, InsertFileInfo, InsertSource, PageTransform, insert_file_pages_after,
-    insert_pages_from_files, merge_pdfs, parse_page_ranges, probe_insert_file,
-    reorder_and_transform, rotate_pages, split_pdf,
+    InsertDestination, InsertFileInfo, InsertSource, PageSizePreset, PageTransform,
+    insert_file_pages_after, insert_pages_from_files, merge_pdfs, parse_page_ranges,
+    probe_insert_file, reorder_and_transform, resize_pages, rotate_pages, split_pdf,
 };
 pub use pro_tools::{
-    CompareReport, CropMargins, DocumentAnnotation, HeaderFooterConfig, NormPoint, PdfSummary,
-    TemplateKind, add_freehand_ink, add_header_footer_bates, add_sticky_note, compare_pdfs,
-    create_template_pdf, create_template_pdf_localized, crop_page_to_rect, crop_pages, delete_annotation, list_annotations,
-    sanitize_metadata, summarize_pdf, update_annotation, update_metadata,
+    CompareReport, CropMargins, DocumentAnnotation, DocumentDiffReport, HeaderFooterConfig,
+    NormPoint, PageDiffSummary, PdfSummary, SanitizeReport, TemplateKind, add_freehand_ink,
+    add_header_footer_bates, add_sticky_note, compare_pdfs, compare_pdfs_all_pages,
+    create_template_pdf, create_template_pdf_localized, crop_page_to_rect, crop_pages,
+    delete_annotation, list_annotations, sanitize_metadata, sanitize_pdf_deep, summarize_pdf,
+    update_annotation, update_metadata,
 };
 pub use protect::{ProtectPermissions, protect_pdf, protect_pdf_with_permissions};
-pub use redact::add_redact_rect;
+pub use redact::{PatternRedactReport, RedactPreset, add_redact_rect, redact_text_patterns};
+pub use search_index::{
+    IndexSearchHit, IndexUpdateReport, IndexedDocument, IndexedPage, SEARCH_INDEX_VERSION,
+    SearchIndex, build_or_update_search_index, search_local_index,
+};
 pub use render::{
     ImageExportFormat, PdfRenderCache, RenderCacheStats, RenderedPage, export_pages_to_images,
     render_page_png, render_page_png_from_bytes,

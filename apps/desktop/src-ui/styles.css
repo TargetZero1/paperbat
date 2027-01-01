@@ -351,8 +351,10 @@ kbd,
   display: inline-flex;
   align-items: center;
   gap: 7px;
+  flex: 0 1 224px;
+  min-width: 96px;
+  max-width: 240px;
   height: 30px;
-  max-width: 224px;
   padding: 0 10px;
   border-radius: 7px;
   background: var(--bg-panel);

@@ -256,6 +256,14 @@ fn find_tesseract_bin() -> Option<PathBuf> {
             r"C:\Program Files\Tesseract-OCR\tesseract.exe",
             r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
         ]
+    } else if cfg!(target_os = "macos") {
+        // Apps opened from Finder or the Dock do not inherit the shell PATH, so
+        // Homebrew's folders (Apple Silicon, then Intel) are checked explicitly.
+        &[
+            "tesseract",
+            "/opt/homebrew/bin/tesseract",
+            "/usr/local/bin/tesseract",
+        ]
     } else {
         &["tesseract"]
     };

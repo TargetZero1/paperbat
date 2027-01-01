@@ -8,7 +8,7 @@ use lopdf::{
 };
 use std::path::{Path, PathBuf};
 
-/// Convert one or more images (PNG, JPEG, WebP, BMP) into a multi-page PDF.
+/// Convert one or more images (PNG, JPEG, WebP, BMP, TIFF) into a multi-page PDF.
 pub fn images_to_pdf(images: &[PathBuf], output: &Path) -> Result<u32> {
     if images.is_empty() {
         return Err(PdfError::InvalidInput(
@@ -442,6 +442,12 @@ enum DocxAlign {
     Justify,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DocxField {
+    Page,
+    NumPages,
+}
+
 #[derive(Clone, Debug)]
 struct DocxWord {
     text: String,
@@ -449,6 +455,8 @@ struct DocxWord {
     italic: bool,
     size: f32,
     color: Option<(f32, f32, f32)>,
+    /// PAGE / NUMPAGES field, evaluated at render time.
+    field: Option<DocxField>,
 }
 
 #[derive(Clone, Debug)]
@@ -473,6 +481,8 @@ struct DocxParagraph {
     space_after: f32,
     line_spacing: f32, // multiplier, 1.0 = single
     page_break_before: bool,
+    /// Footnote ids referenced from this paragraph, in order.
+    footnotes: Vec<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -736,6 +746,38 @@ fn parse_docx_paragraph(
     let default_size = heading.map(heading_size).unwrap_or(10.5);
     let mut words: Vec<DocxWord> = Vec::new();
     let mut images: Vec<DocxImageRef> = Vec::new();
+    let mut footnotes: Vec<i64> = Vec::new();
+    // Simple fields (<w:fldSimple w:instr=" PAGE ">) wrap cached runs;
+    // record their spans so cached text is replaced by the live value.
+    let mut simple_fields: Vec<(usize, usize, DocxField, bool)> = Vec::new();
+    {
+        let mut rest = block;
+        let mut base = 0usize;
+        while let Some(at) = find_element_start(rest, "w:fldSimple") {
+            let Some(tag) = xml_tag(&rest[at..], "w:fldSimple") else {
+                break;
+            };
+            let start = base + at;
+            if !tag.ends_with("/>") {
+                let end = block[start..]
+                    .find("</w:fldSimple>")
+                    .map(|e| start + e)
+                    .unwrap_or(block.len());
+                if let Some(instr) = xml_attr(tag, "w:instr")
+                    && let Some(field) = parse_field_instr(&instr)
+                {
+                    simple_fields.push((start, end, field, false));
+                }
+            }
+            let adv = at + tag.len();
+            base += adv;
+            rest = &rest[adv..];
+        }
+    }
+    // Complex-field state across runs (begin / instrText / separate / end).
+    let mut complex_instr = String::new();
+    let mut in_complex = false;
+    let mut complex_separated = false;
     for run in xml_blocks(block, "w:r") {
         let rpr = xml_inner(run, "w:rPr").unwrap_or("");
         let bold = heading.is_some() || style_bold || xml_flag(rpr, "w:b");
@@ -747,6 +789,32 @@ fn parse_docx_paragraph(
             .unwrap_or(default_size)
             .clamp(5.0, 72.0);
         let color = xml_val(rpr, "w:color").and_then(|v| parse_hex_color(&v));
+        // Run inside a simple field: first run emits the live value,
+        // cached-result runs are skipped.
+        {
+            let run_at = run.as_ptr() as usize - block.as_ptr() as usize;
+            let mut handled = false;
+            for (start, end, field, emitted) in simple_fields.iter_mut() {
+                if run_at >= *start && run_at < *end {
+                    if !*emitted {
+                        words.push(DocxWord {
+                            text: String::new(),
+                            bold,
+                            italic,
+                            size,
+                            color,
+                            field: Some(*field),
+                        });
+                        *emitted = true;
+                    }
+                    handled = true;
+                    break;
+                }
+            }
+            if handled {
+                continue;
+            }
+        }
         // Embedded image(s) in this run.
         let mut run_rest = run;
         while let Some(blip) = xml_tag(run_rest, "a:blip") {
@@ -761,6 +829,53 @@ fn parse_docx_paragraph(
             }
             let Some(at) = run_rest.find(blip) else { break };
             run_rest = &run_rest[at + blip.len()..];
+        }
+        // Footnote references in this run.
+        {
+            let mut rest = run;
+            while let Some(tag) = xml_tag(rest, "w:footnoteReference") {
+                if let Some(id) = xml_attr(tag, "w:id").and_then(|v| v.parse::<i64>().ok()) {
+                    footnotes.push(id);
+                }
+                let Some(at) = rest.find(tag) else { break };
+                rest = &rest[at + tag.len()..];
+            }
+        }
+        // Field runs: emit one evaluated word, skip cached result text.
+        if let Some(tag) = xml_tag(run, "w:fldChar") {
+            match xml_attr(tag, "w:fldCharType").as_deref() {
+                Some("begin") => {
+                    in_complex = true;
+                    complex_separated = false;
+                    complex_instr.clear();
+                }
+                Some("separate") => complex_separated = true,
+                Some("end") => {
+                    if in_complex && let Some(field) = parse_field_instr(&complex_instr) {
+                        words.push(DocxWord {
+                            text: String::new(),
+                            bold,
+                            italic,
+                            size,
+                            color,
+                            field: Some(field),
+                        });
+                    }
+                    in_complex = false;
+                    complex_separated = false;
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if in_complex && !complex_separated {
+            if let Some(instr) = xml_inner(run, "w:instrText") {
+                complex_instr.push_str(&unescape_xml_entities(instr));
+            }
+            continue;
+        }
+        if in_complex && complex_separated {
+            continue; // cached field result; live value emitted at end
         }
         // Text pieces in document order (w:t, tabs and breaks as spaces).
         let mut cursor = run;
@@ -789,6 +904,7 @@ fn parse_docx_paragraph(
                                 italic,
                                 size,
                                 color,
+                                field: None,
                             });
                         }
                         cursor = &cursor[start + end_rel + 6..];
@@ -823,6 +939,22 @@ fn parse_docx_paragraph(
         space_after: spacing("w:after"),
         line_spacing,
         page_break_before: xml_flag(ppr, "w:pageBreakBefore"),
+        footnotes,
+    }
+}
+
+/// Recognise PAGE / NUMPAGES field instructions; other fields keep
+/// their cached result text.
+fn parse_field_instr(instr: &str) -> Option<DocxField> {
+    let name = instr
+        .split_whitespace()
+        .next()?
+        .trim_matches(|c: char| !c.is_ascii_alphabetic())
+        .to_ascii_uppercase();
+    match name.as_str() {
+        "PAGE" => Some(DocxField::Page),
+        "NUMPAGES" => Some(DocxField::NumPages),
+        _ => None,
     }
 }
 
@@ -941,36 +1073,121 @@ fn find_element_start(xml: &str, name: &str) -> Option<usize> {
     None
 }
 
-/// Section page size and margins in points (A4 defaults).
-fn parse_docx_section(xml: &str) -> (f32, f32, f32, f32, f32, f32) {
-    let (mut w, mut h) = (595.0f32, 842.0f32);
-    let (mut top, mut bottom, mut left, mut right) = (56.0f32, 56.0f32, 56.0f32, 56.0f32);
-    if let Some(sect) = xml_inner(xml, "w:sectPr") {
+/// Section geometry plus header/footer references and page numbering.
+#[derive(Default)]
+struct DocxSection {
+    page_w: f32,
+    page_h: f32,
+    margin_top: f32,
+    margin_bottom: f32,
+    margin_left: f32,
+    margin_right: f32,
+    header_margin: f32,
+    footer_margin: f32,
+    /// (kind, rel id) kinds: default / first / even.
+    header_refs: Vec<(String, String)>,
+    footer_refs: Vec<(String, String)>,
+    title_page: bool,
+    page_num_start: Option<u32>,
+    page_num_fmt: String,
+}
+
+fn parse_docx_section(xml: &str) -> DocxSection {
+    let mut sec = DocxSection {
+        page_w: 595.0,
+        page_h: 842.0,
+        margin_top: 56.0,
+        margin_bottom: 56.0,
+        margin_left: 56.0,
+        margin_right: 56.0,
+        header_margin: 36.0,
+        footer_margin: 36.0,
+        page_num_fmt: "decimal".to_string(),
+        ..Default::default()
+    };
+    // The body-level sectPr is the last one; earlier ones end sections.
+    let sect = xml
+        .rfind("<w:sectPr")
+        .and_then(|at| xml_inner(&xml[at..], "w:sectPr"))
+        .or_else(|| xml_inner(xml, "w:sectPr"));
+    if let Some(sect) = sect {
         if let Some(tag) = xml_tag(sect, "w:pgSz") {
             if let Some(v) = xml_attr(tag, "w:w").and_then(|v| v.parse::<f32>().ok()) {
-                w = (v / 20.0).clamp(200.0, 2000.0);
+                sec.page_w = (v / 20.0).clamp(200.0, 2000.0);
             }
             if let Some(v) = xml_attr(tag, "w:h").and_then(|v| v.parse::<f32>().ok()) {
-                h = (v / 20.0).clamp(200.0, 2000.0);
+                sec.page_h = (v / 20.0).clamp(200.0, 2000.0);
             }
-            if xml_attr(tag, "w:orient").as_deref() == Some("landscape") && w < h {
-                std::mem::swap(&mut w, &mut h);
+            if xml_attr(tag, "w:orient").as_deref() == Some("landscape") && sec.page_w < sec.page_h
+            {
+                std::mem::swap(&mut sec.page_w, &mut sec.page_h);
             }
         }
         if let Some(tag) = xml_tag(sect, "w:pgMar") {
             let get = |name: &str, cur: f32| {
                 xml_attr(tag, name)
                     .and_then(|v| v.parse::<f32>().ok())
-                    .map(|t| (t / 20.0).clamp(18.0, 200.0))
+                    .map(|t| (t / 20.0).clamp(0.0, 200.0))
                     .unwrap_or(cur)
             };
-            top = get("w:top", top);
-            bottom = get("w:bottom", bottom);
-            left = get("w:left", left);
-            right = get("w:right", right);
+            sec.margin_top = get("w:top", sec.margin_top).max(18.0);
+            sec.margin_bottom = get("w:bottom", sec.margin_bottom).max(18.0);
+            sec.margin_left = get("w:left", sec.margin_left).max(18.0);
+            sec.margin_right = get("w:right", sec.margin_right).max(18.0);
+            sec.header_margin = get("w:header", sec.header_margin);
+            sec.footer_margin = get("w:footer", sec.footer_margin);
+        }
+        for (name, refs) in [
+            ("w:headerReference", &mut sec.header_refs),
+            ("w:footerReference", &mut sec.footer_refs),
+        ] {
+            let mut rest = sect;
+            while let Some(tag) = xml_tag(rest, name) {
+                if let Some(id) = xml_attr(tag, "r:id") {
+                    let kind = xml_attr(tag, "w:type").unwrap_or_else(|| "default".into());
+                    refs.push((kind, id));
+                }
+                let Some(at) = rest.find(tag) else { break };
+                rest = &rest[at + tag.len()..];
+            }
+        }
+        sec.title_page = xml_flag(sect, "w:titlePg");
+        if let Some(tag) = xml_tag(sect, "w:pgNumType") {
+            sec.page_num_start = xml_attr(tag, "w:start").and_then(|v| v.parse().ok());
+            if let Some(fmt) = xml_attr(tag, "w:fmt") {
+                sec.page_num_fmt = fmt;
+            }
         }
     }
-    (w, h, top, bottom, left, right)
+    sec
+}
+
+/// footnotes.xml: id -> paragraphs (separator entries skipped).
+fn parse_docx_footnotes(
+    xml: &str,
+    styles: &std::collections::HashMap<String, DocxStyle>,
+) -> std::collections::HashMap<i64, Vec<DocxParagraph>> {
+    let mut notes = std::collections::HashMap::new();
+    for block in xml_blocks(xml, "w:footnote") {
+        let Some(tag) = xml_tag(block, "w:footnote") else {
+            continue;
+        };
+        if xml_attr(tag, "w:type").is_some() {
+            continue; // separator / continuationSeparator / continuationNotice
+        }
+        let Some(id) = xml_attr(tag, "w:id").and_then(|v| v.parse::<i64>().ok()) else {
+            continue;
+        };
+        let paragraphs = xml_blocks(block, "w:p")
+            .into_iter()
+            .map(|p| parse_docx_paragraph(p, styles))
+            .filter(|p| !p.words.is_empty())
+            .collect::<Vec<_>>();
+        if !paragraphs.is_empty() {
+            notes.insert(id, paragraphs);
+        }
+    }
+    notes
 }
 
 fn format_list_number(fmt: &str, n: u32) -> String {
@@ -1066,6 +1283,24 @@ struct DocxRenderer {
     rels: std::collections::HashMap<String, String>,
     numbering: DocxNumbering,
     counters: std::collections::HashMap<(u32, u8), u32>,
+    // Headers/footers by kind (default/first/even), title-page and
+    // even/odd selection, page-number start/format, footnote bodies.
+    headers: std::collections::HashMap<String, Vec<DocxBlock>>,
+    footers: std::collections::HashMap<String, Vec<DocxBlock>>,
+    title_page: bool,
+    even_odd: bool,
+    header_margin: f32,
+    footer_margin: f32,
+    page_num_start: u32,
+    page_num_fmt: String,
+    footnotes: std::collections::HashMap<i64, Vec<DocxParagraph>>,
+    /// Per page: (display number, footnote id, reserved height).
+    page_footnotes: Vec<Vec<(u32, i64, f32)>>,
+    footnote_counter: u32,
+    /// Total pages from a first pass, for NUMPAGES evaluation.
+    total_pages_hint: Option<u32>,
+    /// Page currently being drawn into (header/footer/footnote pass).
+    draw_page: Option<usize>,
 }
 
 impl DocxRenderer {
@@ -1074,6 +1309,7 @@ impl DocxRenderer {
     }
 
     fn new_page(&mut self) {
+        self.page_footnotes.push(Vec::new());
         self.pages.push(DocxPage {
             ops: Vec::new(),
             fonts: self.base_fonts.clone(),
@@ -1082,17 +1318,58 @@ impl DocxRenderer {
         self.y = self.page_h - self.margin_top;
     }
 
+    fn footnote_reserve(&self) -> f32 {
+        self.page_footnotes
+            .last()
+            .map(|notes| notes.iter().map(|(_, _, h)| *h).sum::<f32>())
+            .unwrap_or(0.0)
+    }
+
     fn ensure_space(&mut self, height: f32) {
-        if self.y - height < self.margin_bottom && self.y < self.page_h - self.margin_top - 1.0 {
+        if self.draw_page.is_some() {
+            return; // furniture pass never paginates
+        }
+        let floor = self.margin_bottom + self.footnote_reserve();
+        if self.y - height < floor && self.y < self.page_h - self.margin_top - 1.0 {
             self.new_page();
         }
+    }
+
+    /// Displayed page number for a physical page index.
+    fn display_page(&self, index: usize) -> u32 {
+        self.page_num_start.saturating_add(index as u32)
+    }
+
+    fn format_page_num(&self, n: u32) -> String {
+        format_list_number(&self.page_num_fmt, n)
+    }
+
+    /// Substitute PAGE/NUMPAGES field words for a physical page index.
+    fn eval_fields(&self, para: &DocxParagraph, index: usize) -> DocxParagraph {
+        let mut out = para.clone();
+        for word in &mut out.words {
+            if let Some(field) = word.field {
+                word.text = match field {
+                    DocxField::Page => self.format_page_num(self.display_page(index)),
+                    DocxField::NumPages => {
+                        let total = self.total_pages_hint.unwrap_or(self.pages.len() as u32);
+                        self.format_page_num(total)
+                    }
+                };
+                word.field = None;
+            }
+        }
+        out
     }
 
     fn page_mut(&mut self) -> &mut DocxPage {
         if self.pages.is_empty() {
             self.new_page();
         }
-        self.pages.last_mut().expect("page exists")
+        match self.draw_page {
+            Some(index) if index < self.pages.len() => &mut self.pages[index],
+            _ => self.pages.last_mut().expect("page exists"),
+        }
     }
 
     fn needs_unicode(word: &DocxWord) -> bool {
@@ -1406,6 +1683,7 @@ impl DocxRenderer {
             italic: false,
             size,
             color: None,
+            field: None,
         }
     }
 
@@ -1413,6 +1691,62 @@ impl DocxRenderer {
         if para.page_break_before && self.y < self.page_h - self.margin_top - 1.0 {
             self.new_page();
         }
+        // Footnotes referenced here: reserve their height at the foot of
+        // this page (moving to a fresh page when they cannot fit) and
+        // append superscript-style markers to the paragraph.
+        let owned;
+        let para = if para.footnotes.is_empty() && self.draw_page.is_none() {
+            para
+        } else {
+            let index = self.draw_page.unwrap_or(self.pages.len().saturating_sub(1));
+            let mut evaluated = self.eval_fields(para, index);
+            if self.draw_page.is_none() && !para.footnotes.is_empty() {
+                let mut heights: Vec<(i64, f32)> = Vec::new();
+                for id in &para.footnotes {
+                    if let Some(note) = self.footnotes.get(id) {
+                        let chars: usize = note
+                            .iter()
+                            .flat_map(|p| &p.words)
+                            .map(|w| w.text.chars().count() + 1)
+                            .sum();
+                        let lines = (chars as f32 * 4.6 / self.content_width().max(60.0))
+                            .ceil()
+                            .max(1.0);
+                        heights.push((*id, lines * 12.0 + 4.0));
+                    }
+                }
+                let needed: f32 = heights.iter().map(|(_, h)| *h).sum::<f32>()
+                    + if self.footnote_reserve() == 0.0 && !heights.is_empty() {
+                        16.0
+                    } else {
+                        0.0
+                    };
+                if needed > 0.0
+                    && self.y - 20.0 < self.margin_bottom + self.footnote_reserve() + needed
+                    && self.y < self.page_h - self.margin_top - 1.0
+                {
+                    self.new_page();
+                }
+                let size = evaluated.words.first().map(|w| w.size).unwrap_or(10.5);
+                for (id, height) in heights {
+                    self.footnote_counter += 1;
+                    let number = self.footnote_counter;
+                    if let Some(page_notes) = self.page_footnotes.last_mut() {
+                        page_notes.push((number, id, height));
+                    }
+                    evaluated.words.push(DocxWord {
+                        text: number.to_string(),
+                        bold: false,
+                        italic: false,
+                        size: (size * 0.72).max(7.0),
+                        color: None,
+                        field: None,
+                    });
+                }
+            }
+            owned = evaluated;
+            &owned
+        };
         let size = para
             .words
             .first()
@@ -1722,10 +2056,126 @@ impl DocxRenderer {
         self.y -= 8.0;
     }
 
+    fn pick_part(
+        parts: &std::collections::HashMap<String, Vec<DocxBlock>>,
+        index: usize,
+        title_page: bool,
+        even_odd: bool,
+    ) -> Option<&Vec<DocxBlock>> {
+        if index == 0 && title_page {
+            // A missing first-page part falls back to the default one,
+            // so page numbers still show when only the header differs.
+            return parts.get("first").or_else(|| parts.get("default"));
+        }
+        if even_odd
+            && index % 2 == 1
+            && let Some(even) = parts.get("even")
+        {
+            return Some(even);
+        }
+        parts.get("default")
+    }
+
+    /// Draw headers, footers, and footnotes on every page once the
+    /// total page count (NUMPAGES) is known.
+    fn draw_page_furniture(&mut self) {
+        let total = self.pages.len();
+        if self.total_pages_hint.is_none() {
+            self.total_pages_hint = Some(total as u32);
+        }
+        for index in 0..total {
+            self.draw_page = Some(index);
+            if let Some(blocks) =
+                Self::pick_part(&self.headers, index, self.title_page, self.even_odd).cloned()
+            {
+                self.y = self.page_h - self.header_margin;
+                for block in &blocks {
+                    match block {
+                        DocxBlock::Paragraph(para) => self.render_paragraph(para),
+                        DocxBlock::Table(table) => self.render_table(table),
+                    }
+                }
+            }
+            if let Some(blocks) =
+                Self::pick_part(&self.footers, index, self.title_page, self.even_odd).cloned()
+            {
+                // Estimate footer height so it sits above the footer margin.
+                let lines: usize = blocks
+                    .iter()
+                    .map(|b| match b {
+                        DocxBlock::Paragraph(p) => {
+                            let chars: usize =
+                                p.words.iter().map(|w| w.text.chars().count() + 1).sum();
+                            ((chars as f32 * 5.2 / self.content_width().max(60.0)).ceil() as usize)
+                                .max(1)
+                        }
+                        DocxBlock::Table(t) => t.rows.len(),
+                    })
+                    .sum();
+                self.y = self.footer_margin + lines as f32 * 15.0 + 6.0;
+                for block in &blocks {
+                    match block {
+                        DocxBlock::Paragraph(para) => self.render_paragraph(para),
+                        DocxBlock::Table(table) => self.render_table(table),
+                    }
+                }
+            }
+            // Footnotes at the foot of their reference page.
+            let notes = self.page_footnotes.get(index).cloned().unwrap_or_default();
+            if !notes.is_empty() {
+                let reserve: f32 = notes.iter().map(|(_, _, h)| *h).sum();
+                let top = self.margin_bottom + reserve + 10.0;
+                let margin_left = self.margin_left;
+                let page = self.page_mut();
+                page.ops.push(Operation::new(
+                    "RG",
+                    vec![0.45.into(), 0.47.into(), 0.52.into()],
+                ));
+                page.ops.push(Operation::new("w", vec![0.6.into()]));
+                page.ops
+                    .push(Operation::new("m", vec![margin_left.into(), top.into()]));
+                page.ops.push(Operation::new(
+                    "l",
+                    vec![(margin_left + 110.0).into(), top.into()],
+                ));
+                page.ops.push(Operation::new("S", vec![]));
+                self.y = top - 4.0;
+                for (number, id, _) in &notes {
+                    if let Some(paragraphs) = self.footnotes.get(id).cloned() {
+                        for (i, para) in paragraphs.iter().enumerate() {
+                            let mut note_para = para.clone();
+                            for word in &mut note_para.words {
+                                word.size = word.size.min(9.0);
+                            }
+                            if i == 0 {
+                                note_para.words.insert(
+                                    0,
+                                    DocxWord {
+                                        text: format!("{number}."),
+                                        bold: false,
+                                        italic: false,
+                                        size: 9.0,
+                                        color: None,
+                                        field: None,
+                                    },
+                                );
+                            }
+                            note_para.space_before = 0.0;
+                            note_para.space_after = 2.0;
+                            self.render_paragraph(&note_para);
+                        }
+                    }
+                }
+            }
+        }
+        self.draw_page = None;
+    }
+
     fn finish(mut self, input: &Path, output: &Path) -> Result<u32> {
         if self.pages.is_empty() {
             self.new_page();
         }
+        self.draw_page_furniture();
         let page_count = self.pages.len() as u32;
         let mut kids = Vec::with_capacity(self.pages.len());
         for page in self.pages {
@@ -1801,7 +2251,10 @@ fn read_docx_entry(
     use std::io::Read;
     let entry = archive.by_name(name).ok()?;
     let mut buf = Vec::new();
-    entry.take(cap.saturating_add(1)).read_to_end(&mut buf).ok()?;
+    entry
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
     if (buf.len() as u64) > cap {
         return None;
     }
@@ -1810,9 +2263,23 @@ fn read_docx_entry(
 
 /// Convert a Microsoft Word `.docx` document into a multi-page selectable
 /// PDF (100% pure Rust). Headings, lists, alignment, RTL paragraphs,
-/// simple tables, and embedded images are carried over; everything is
+/// simple tables, embedded images, headers/footers with PAGE/NUMPAGES
+/// fields, and footnotes are carried over; everything is
 /// read in memory with size caps (zero disk extraction).
 pub fn docx_to_pdf(input: &Path, output: &Path) -> Result<u32> {
+    let (pages, has_numpages) = docx_to_pdf_inner(input, output, None)?;
+    if !has_numpages {
+        return Ok(pages);
+    }
+    // Second pass with the known total so NUMPAGES is exact everywhere.
+    docx_to_pdf_inner(input, output, Some(pages)).map(|(pages, _)| pages)
+}
+
+fn docx_to_pdf_inner(
+    input: &Path,
+    output: &Path,
+    total_pages_hint: Option<u32>,
+) -> Result<(u32, bool)> {
     let file = std::fs::File::open(input)?;
     let mut archive = zip::ZipArchive::new(file)?;
     let document_xml = read_docx_entry(&mut archive, "word/document.xml", MAX_DOCX_XML_BYTES)
@@ -1853,9 +2320,49 @@ pub fn docx_to_pdf(input: &Path, output: &Path) -> Result<u32> {
         }
     }
 
-    let (page_w, page_h, margin_top, margin_bottom, margin_left, margin_right) =
-        parse_docx_section(&document_xml);
+    let section = parse_docx_section(&document_xml);
     let blocks = parse_docx_blocks(&document_xml, &styles);
+    let even_odd = read_docx_entry(&mut archive, "word/settings.xml", MAX_DOCX_XML_BYTES)
+        .map(|b| xml_flag(&String::from_utf8_lossy(&b), "w:evenAndOddHeaders"))
+        .unwrap_or(false);
+    // Header/footer parts via section references + document rels.
+    let load_parts = |archive: &mut zip::ZipArchive<std::fs::File>,
+                      refs: &[(String, String)]|
+     -> std::collections::HashMap<String, Vec<DocxBlock>> {
+        let mut parts = std::collections::HashMap::new();
+        for (kind, rel_id) in refs {
+            if let Some(path) = rels.get(rel_id)
+                && let Some(bytes) = read_docx_entry(archive, path, MAX_DOCX_XML_BYTES)
+            {
+                let xml = String::from_utf8_lossy(&bytes).into_owned();
+                parts.insert(kind.clone(), parse_docx_blocks(&xml, &styles));
+            }
+        }
+        parts
+    };
+    let headers = load_parts(&mut archive, &section.header_refs);
+    let footers = load_parts(&mut archive, &section.footer_refs);
+    let footnotes = read_docx_entry(&mut archive, "word/footnotes.xml", MAX_DOCX_XML_BYTES)
+        .map(|b| parse_docx_footnotes(&String::from_utf8_lossy(&b), &styles))
+        .unwrap_or_default();
+    // NUMPAGES anywhere needs the total before rendering: two passes.
+    let has_numpages = {
+        fn blocks_have(blocks: &[DocxBlock]) -> bool {
+            blocks.iter().any(|b| match b {
+                DocxBlock::Paragraph(p) => {
+                    p.words.iter().any(|w| w.field == Some(DocxField::NumPages))
+                }
+                DocxBlock::Table(t) => t.rows.iter().flatten().any(|c| {
+                    c.paragraphs
+                        .iter()
+                        .any(|p| p.words.iter().any(|w| w.field == Some(DocxField::NumPages)))
+                }),
+            })
+        }
+        blocks_have(&blocks)
+            || headers.values().any(|b| blocks_have(b))
+            || footers.values().any(|b| blocks_have(b))
+    };
 
     let mut doc = Document::with_version("1.7");
     let pages_id = doc.new_object_id();
@@ -1874,17 +2381,18 @@ pub fn docx_to_pdf(input: &Path, output: &Path) -> Result<u32> {
         base_fonts.insert(key.to_string(), id);
     }
 
+    let (page_w, page_h) = (section.page_w, section.page_h);
     let mut renderer = DocxRenderer {
         doc,
         pages_id,
         page_w,
         page_h,
-        margin_top,
-        margin_bottom,
-        margin_left,
-        margin_right,
+        margin_top: section.margin_top,
+        margin_bottom: section.margin_bottom,
+        margin_left: section.margin_left,
+        margin_right: section.margin_right,
         pages: Vec::new(),
-        y: page_h - margin_top,
+        y: page_h - section.margin_top,
         base_fonts,
         unicode_cache: std::collections::HashMap::new(),
         image_cache: std::collections::HashMap::new(),
@@ -1892,6 +2400,19 @@ pub fn docx_to_pdf(input: &Path, output: &Path) -> Result<u32> {
         rels,
         numbering,
         counters: std::collections::HashMap::new(),
+        headers,
+        footers,
+        title_page: section.title_page,
+        even_odd,
+        header_margin: section.header_margin,
+        footer_margin: section.footer_margin,
+        page_num_start: section.page_num_start.unwrap_or(1),
+        page_num_fmt: section.page_num_fmt.clone(),
+        footnotes,
+        page_footnotes: Vec::new(),
+        footnote_counter: 0,
+        total_pages_hint,
+        draw_page: None,
     };
     renderer.new_page();
 
@@ -1909,6 +2430,7 @@ pub fn docx_to_pdf(input: &Path, output: &Path) -> Result<u32> {
                     italic: false,
                     size: 11.0,
                     color: None,
+                    field: None,
                 })
                 .collect(),
             line_spacing: 1.0,
@@ -1923,5 +2445,6 @@ pub fn docx_to_pdf(input: &Path, output: &Path) -> Result<u32> {
             }
         }
     }
-    renderer.finish(input, output)
+    let pages = renderer.finish(input, output)?;
+    Ok((pages, has_numpages))
 }

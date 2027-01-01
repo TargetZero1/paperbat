@@ -22,6 +22,32 @@ Paperbat is built for sensitive documents (contracts, tax filings, medical recor
 - **Local Print & Scan Helpers**: Windows `PrintDocument` / `WIA.CommonDialog` (PowerShell) and Linux/macOS `lp` / `scanimage` run strictly locally on explicit user action, write temporary files only inside the session temp folder (deleted right after use), and make zero network connections.
 - **Verified Checksums**: Every GitHub Release includes `SHA256SUMS.txt` so installers and binaries can be verified before execution.
 
+## Code Signing Policy
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+### Signed Artifacts
+
+The Windows release artifacts covered by this policy are:
+
+- `Paperbat_*_x64-setup.exe` (Windows NSIS installer)
+- `Paperbat_*_x64_en-US.msi` (Windows MSI installer)
+- `Paperbat-Portable.exe` (Windows portable desktop binary)
+- `paperbat-cli.exe` (Windows CLI and stdio MCP server binary)
+
+### Build Provenance
+
+All signed Windows binaries are built directly from public commits in `TargetZero1/paperbat` on hosted Azure Pipelines runners via [`azure-pipelines.yml`](azure-pipelines.yml), with SignPath Origin Verification enabled. The artifact signing definition is maintained publicly in [`packaging/signpath/artifact-configuration.xml`](packaging/signpath/artifact-configuration.xml).
+
+### Team Roles and Security
+
+- **Committers and reviewers:** Project maintainers led by `TargetZero1`, with changes reviewed in public pull requests before integration onto `main`.
+- **Signing approvers:** Project maintainers led by `TargetZero1`. Accounts with commit, CI, or signing approval access are protected by two-factor authentication.
+
+### Privacy
+
+This program does not transfer user documents or telemetry to any remote service. All PDF reading, editing, OCR, redaction, signing, and conversion run strictly locally on the user's machine. Any network access is limited to explicit opt-in update checks against `github.com/TargetZero1/paperbat` and optional user-initiated model pack downloads verified by SHA-256.
+
 ## Reporting a Vulnerability
 
 Please **do not** open a public GitHub issue for security vulnerabilities.

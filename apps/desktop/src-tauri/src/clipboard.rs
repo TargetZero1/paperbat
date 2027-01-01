@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 fn is_image_file(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        ["png", "jpg", "jpeg", "webp", "bmp"]
+        ["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff"]
             .iter()
             .any(|known| e.eq_ignore_ascii_case(known))
     })

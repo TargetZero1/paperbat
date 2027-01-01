@@ -5,8 +5,8 @@
 use image::ImageFormat;
 use lopdf::{Document, Object, Stream, dictionary};
 use pdf_core::{
-    NormalizedRect, RgbColor, add_highlight_rect, add_text_highlight, delete_annotation,
-    list_annotations, render_page_png,
+    NormalizedRect, RgbColor, TextMarkupKind, add_highlight_rect, add_text_highlight,
+    add_text_markup, delete_annotation, list_annotations, render_page_png,
 };
 use std::path::{Path, PathBuf};
 
@@ -560,4 +560,63 @@ fn text_highlight_rejects_empty_selection_and_out_of_range_pages() {
         !output.exists(),
         "failed highlights must not write an output file"
     );
+}
+
+#[test]
+fn text_underline_and_strikeout_draw_and_delete_cleanly() {
+    let dir = temp_dir("markup_kinds");
+    let input = dir.join("in.pdf");
+    text_page_pdf(&input, 0, "Review line");
+    let original = render(&input, 1);
+    let sel = [rect(0.10, 0.30, 0.50, 0.08)];
+    let red = RgbColor {
+        r: 0.9,
+        g: 0.1,
+        b: 0.1,
+    };
+
+    for (kind, expected_subtype, out_name) in [
+        (TextMarkupKind::Underline, b"Underline".as_slice(), "ul.pdf"),
+        (TextMarkupKind::StrikeOut, b"StrikeOut".as_slice(), "st.pdf"),
+    ] {
+        let out = dir.join(out_name);
+        add_text_markup(&input, 1, &sel, red, kind, "Review line", &out).unwrap();
+        let annot = last_annotation(&out);
+        assert_eq!(
+            annot.get(b"Subtype").unwrap().as_name().unwrap(),
+            expected_subtype
+        );
+        assert!(annot.get(b"PBTextMarkup").unwrap().as_bool().unwrap());
+        assert_eq!(as_f32_list(annot.get(b"QuadPoints").unwrap()).len(), 8);
+        assert_eq!(
+            decode_pdf_string(annot.get(b"Contents").unwrap()),
+            "Review line"
+        );
+
+        let after = render(&out, 1);
+        let changed_pixels = after
+            .pixels()
+            .zip(original.pixels())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            changed_pixels > 20,
+            "{out_name} should visibly draw onto the rendered page"
+        );
+
+        let listed = list_annotations(&out).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].kind, "drawing");
+        let deleted = dir.join(format!("del_{out_name}"));
+        delete_annotation(&out, 1, listed[0].annot_index, &deleted).unwrap();
+        assert!(list_annotations(&deleted).unwrap().is_empty());
+        let restored = render(&deleted, 1);
+        assert!(
+            restored
+                .pixels()
+                .zip(original.pixels())
+                .all(|(a, b)| a == b),
+            "removing {out_name} must restore original pixels exactly"
+        );
+    }
 }

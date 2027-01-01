@@ -242,3 +242,90 @@ fn docx_long_document_paginates() {
     assert!(text.contains("Paragraph number 120"), "{text:.200?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn docx_headers_footers_page_fields_and_footnotes() {
+    let dir = temp_dir("furniture");
+    let docx = dir.join("letter.docx");
+    let pdf = dir.join("letter.pdf");
+    let document = r#"<?xml version="1.0"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>
+<w:p><w:r><w:t>Body of page one with a note</w:t></w:r>
+  <w:r><w:footnoteReference w:id="1"/></w:r><w:r><w:t>after the marker.</w:t></w:r></w:p>
+<w:p><w:pPr><w:pageBreakBefore/></w:pPr><w:r><w:t>Body of page two.</w:t></w:r></w:p>
+<w:sectPr>
+  <w:headerReference w:type="default" r:id="rId10"/>
+  <w:headerReference w:type="first" r:id="rId11"/>
+  <w:footerReference w:type="default" r:id="rId12"/>
+  <w:titlePg/>
+  <w:pgNumType w:start="5"/>
+  <w:pgSz w:w="11906" w:h="16838"/>
+  <w:pgMar w:top="1134" w:bottom="1134" w:left="1134" w:right="1134" w:header="567" w:footer="567"/>
+</w:sectPr>
+</w:body></w:document>"#;
+    let rels = r#"<?xml version="1.0"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId10" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>
+  <Relationship Id="rId11" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header2.xml"/>
+  <Relationship Id="rId12" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>
+</Relationships>"#;
+    let header = r#"<?xml version="1.0"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>Official Letterhead</w:t></w:r></w:p></w:hdr>"#;
+    let first_header = r#"<?xml version="1.0"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:p><w:pPr><w:jc w:val="center"/></w:pPr><w:r><w:t>First Page Banner</w:t></w:r></w:p></w:hdr>"#;
+    // Footer with a simple PAGE field and a complex NUMPAGES field;
+    // cached results (99) must be replaced by live values.
+    let footer = r#"<?xml version="1.0"?>
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:p><w:pPr><w:jc w:val="center"/></w:pPr>
+<w:r><w:t>Page</w:t></w:r>
+<w:fldSimple w:instr=" PAGE "><w:r><w:t>99</w:t></w:r></w:fldSimple>
+<w:r><w:t>of</w:t></w:r>
+<w:r><w:fldChar w:fldCharType="begin"/></w:r>
+<w:r><w:instrText> NUMPAGES </w:instrText></w:r>
+<w:r><w:fldChar w:fldCharType="separate"/></w:r>
+<w:r><w:t>99</w:t></w:r>
+<w:r><w:fldChar w:fldCharType="end"/></w:r>
+</w:p></w:ftr>"#;
+    let footnotes = r#"<?xml version="1.0"?>
+<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:footnote w:type="separator" w:id="0"><w:p><w:r><w:separator/></w:r></w:p></w:footnote>
+<w:footnote w:id="1"><w:p><w:r><w:t>Source note from the archive office.</w:t></w:r></w:p></w:footnote>
+</w:footnotes>"#;
+    write_docx(
+        &docx,
+        &[
+            ("word/document.xml", document.as_bytes().to_vec()),
+            ("word/_rels/document.xml.rels", rels.as_bytes().to_vec()),
+            ("word/header1.xml", header.as_bytes().to_vec()),
+            ("word/header2.xml", first_header.as_bytes().to_vec()),
+            ("word/footer1.xml", footer.as_bytes().to_vec()),
+            ("word/footnotes.xml", footnotes.as_bytes().to_vec()),
+        ],
+    );
+    let pages = docx_to_pdf(&docx, &pdf).expect("convert letter docx");
+    assert_eq!(pages, 2);
+    let page1 = extract_text(&pdf, Some(&[1])).unwrap();
+    let page2 = extract_text(&pdf, Some(&[2])).unwrap();
+    // Title page uses the first header; later pages the default one.
+    assert!(page1.contains("First Page Banner"), "{page1:?}");
+    assert!(!page1.contains("Official Letterhead"), "{page1:?}");
+    assert!(page2.contains("Official Letterhead"), "{page2:?}");
+    // Page numbering starts at 5; NUMPAGES is the real total (2).
+    assert!(page1.contains("Page 5 of 2"), "{page1:?}");
+    assert!(page2.contains("Page 6 of 2"), "{page2:?}");
+    assert!(
+        !page1.contains("99"),
+        "cached field result leaked: {page1:?}"
+    );
+    // Footnote text lands on its reference page only.
+    assert!(
+        page1.contains("Source note from the archive office."),
+        "{page1:?}"
+    );
+    assert!(!page2.contains("Source note"), "{page2:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

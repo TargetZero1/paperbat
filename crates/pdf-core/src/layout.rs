@@ -23,6 +23,7 @@
 //! its origin only.
 
 use crate::rtl::{fix_rtl_line, is_rtl_dominant, visual_to_logical};
+use crate::text_encoding::TextEncoding;
 use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -140,7 +141,7 @@ fn parse_cid_font_widths(doc: &Document, font_dict: &Dictionary) -> Option<CidFo
 
 /// Decode a show-text operand list into (text, TJ adjustment in em, optional exact Type0 width in em).
 fn decode_operands(
-    encoding: &lopdf::Encoding,
+    encoding: &TextEncoding<'_>,
     cid_widths: Option<&CidFontWidths>,
     operands: &[Object],
     text: &mut String,
@@ -242,9 +243,11 @@ fn extract_stream_fragments(
         return;
     };
     let merged_fonts = merge_font_dicts(doc, resources, parent_fonts);
-    let encodings: BTreeMap<Vec<u8>, lopdf::Encoding> = merged_fonts
+    let encodings: BTreeMap<Vec<u8>, TextEncoding<'_>> = merged_fonts
         .iter()
-        .filter_map(|(name, fd)| fd.get_font_encoding(doc).ok().map(|e| (name.clone(), e)))
+        .filter_map(|(name, fd)| {
+            crate::text_encoding::font_text_encoding(doc, fd).map(|e| (name.clone(), e))
+        })
         .collect();
     let cid_widths_map: BTreeMap<Vec<u8>, CidFontWidths> = merged_fonts
         .iter()
@@ -259,7 +262,7 @@ fn extract_stream_fragments(
     let mut char_spacing = 0.0f32;
     let mut word_spacing = 0.0f32;
     let mut h_scale = 100.0f32;
-    let mut encoding: Option<&lopdf::Encoding> = None;
+    let mut encoding: Option<&TextEncoding<'_>> = None;
     let mut active_widths: Option<&CidFontWidths> = None;
 
     macro_rules! show {
@@ -653,8 +656,16 @@ fn assemble_line(mut frags: Vec<&TextFragment>, assembly: LineAssembly) -> Strin
         return line.trim().to_string();
     }
 
-    let has_explicit_space = rtl && frags.iter().any(|f| f.is_space);
-    let mut ordered = if rtl { frags } else { non_space };
+    // Producers that draw each glyph with its own show operator also draw the space as a
+    // glyph (calibre does). That space's advance can be narrower than the geometric gap
+    // threshold, so keep the drawn space fragments in reading order instead of discarding
+    // them and guessing from gaps.
+    let has_explicit_space = frags.iter().any(|f| f.is_space);
+    let mut ordered = if rtl || has_explicit_space {
+        frags
+    } else {
+        non_space
+    };
     ordered.sort_by(|a, b| {
         if rtl {
             b.x.partial_cmp(&a.x).unwrap_or(std::cmp::Ordering::Equal)
@@ -962,6 +973,20 @@ mod tests {
     fn lines_sort_top_to_bottom() {
         let frags = vec![frag("second", 72.0, 700.0), frag("first", 72.0, 720.0)];
         assert_eq!(fragments_to_text(&frags), "first\nsecond");
+    }
+
+    #[test]
+    fn drawn_space_glyphs_survive_narrow_word_gaps() {
+        // Glyph-by-glyph producers (calibre) draw every glyph, the space included, as its own
+        // show operator. "gr a": the drawn space sits at x=21 and its 5pt advance is narrower
+        // than the 0.4em (4.8pt) geometric gap threshold, yet the space must be kept.
+        let frags = vec![
+            frag("g", 10.0, 700.0),
+            frag("r", 16.0, 700.0),
+            frag(" ", 21.0, 700.0),
+            frag("a", 24.0, 700.0),
+        ];
+        assert_eq!(fragments_to_text(&frags), "gr a");
     }
 
     #[test]

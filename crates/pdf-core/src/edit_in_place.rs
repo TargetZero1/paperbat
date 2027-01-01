@@ -1,3 +1,4 @@
+use crate::text_encoding::TextEncoding;
 use crate::{PdfError, Result, RgbColor};
 use image::{ColorType, codecs::jpeg::JpegEncoder};
 use lopdf::{
@@ -223,6 +224,21 @@ pub(crate) fn mat_mul(m1: [f32; 6], m2: [f32; 6]) -> [f32; 6] {
 
 pub(crate) fn mat_point(m: [f32; 6], x: f32, y: f32) -> (f32, f32) {
     (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+
+fn mat_inv(m: [f32; 6]) -> Option<[f32; 6]> {
+    let det = m[0] * m[3] - m[1] * m[2];
+    if !det.is_finite() || det.abs() < 1e-8 {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let a = m[3] * inv;
+    let b = -m[1] * inv;
+    let c = -m[2] * inv;
+    let d = m[0] * inv;
+    let e = -(a * m[4] + c * m[5]);
+    let f = -(b * m[4] + d * m[5]);
+    Some([a, b, c, d, e, f])
 }
 
 /// Strip a 6-uppercase-letter PDF font subset prefix like `ABCDEE+TimesNewRomanPSMT`.
@@ -653,7 +669,9 @@ impl FontMetrics {
         if self.is_composite_2byte
             && bytes.len() >= 2
             && bytes.len().is_multiple_of(2)
-            && (!self.cid_widths.is_empty() || !self.cid_ranges.is_empty())
+            && (!self.cid_widths.is_empty()
+                || !self.cid_ranges.is_empty()
+                || self.default_width.is_some())
         {
             let mut decoded_chars = decoded.chars();
             for pair in bytes.as_chunks::<2>().0 {
@@ -691,9 +709,9 @@ impl FontMetrics {
     }
 }
 
-fn decode_bytes_with_enc(bytes: &[u8], encoding: Option<&lopdf::Encoding<'_>>) -> String {
+fn decode_bytes_with_enc(bytes: &[u8], encoding: Option<&TextEncoding<'_>>) -> String {
     if let Some(enc) = encoding
-        && let Ok(s) = Document::decode_text(enc, bytes)
+        && let Ok(s) = enc.decode_to_string(bytes)
     {
         return s;
     }
@@ -716,7 +734,7 @@ pub(crate) struct MeasuredTextOp {
 
 pub(crate) fn measure_and_decode_text_op(
     op: &Operation,
-    encoding: Option<&lopdf::Encoding<'_>>,
+    encoding: Option<&TextEncoding<'_>>,
     metrics: &FontMetrics,
     font_size: f32,
     tc: f32,
@@ -952,10 +970,10 @@ fn inspect_page_internal(
 
     // Collect page font encodings and exact glyph width tables
     let fonts_map = doc.get_page_fonts(page_id).unwrap_or_default();
-    let mut encodings: BTreeMap<Vec<u8>, lopdf::Encoding<'_>> = BTreeMap::new();
+    let mut encodings: BTreeMap<Vec<u8>, TextEncoding<'_>> = BTreeMap::new();
     let mut font_metrics_map: BTreeMap<Vec<u8>, FontMetrics> = BTreeMap::new();
     for (name, font_dict) in &fonts_map {
-        if let Ok(enc) = font_dict.get_font_encoding(doc) {
+        if let Some(enc) = crate::text_encoding::font_text_encoding(doc, font_dict) {
             encodings.insert(name.clone(), enc);
         }
         let key_str = String::from_utf8_lossy(name);
@@ -1137,7 +1155,11 @@ fn inspect_page_internal(
                 }
             }
             "Tr" => {
-                gs.tr = op.operands.first().and_then(|o| o.as_i64().ok()).unwrap_or(0);
+                gs.tr = op
+                    .operands
+                    .first()
+                    .and_then(|o| o.as_i64().ok())
+                    .unwrap_or(0);
             }
             "TL" => {
                 if let Some(tl) = op.operands.first().and_then(num_from_obj) {
@@ -1696,6 +1718,14 @@ fn detect_line_alignment(
 /// lines and embedded images with exact glyph-metric bounding boxes.
 pub fn inspect_page_elements(path: &Path, page_1based: u32) -> Result<PageEditableContent> {
     let doc = crate::load::document(path)?;
+    inspect_page_elements_in_doc(&doc, page_1based)
+}
+
+/// Inspect a page inside an already-loaded document without reparsing the PDF.
+pub(crate) fn inspect_page_elements_in_doc(
+    doc: &Document,
+    page_1based: u32,
+) -> Result<PageEditableContent> {
     let pages = doc.get_pages();
     let total = pages.len() as u32;
     let Some(&page_id) = pages.get(&page_1based) else {
@@ -1705,7 +1735,7 @@ pub fn inspect_page_elements(path: &Path, page_1based: u32) -> Result<PageEditab
         });
     };
 
-    let (content, _) = inspect_page_internal(&doc, page_id, page_1based)?;
+    let (content, _) = inspect_page_internal(doc, page_id, page_1based)?;
     Ok(content)
 }
 
@@ -1852,13 +1882,13 @@ fn encode_pdf_font_lines(
     }
     let fonts_map = doc.get_page_fonts(page_id).ok()?;
     let font_dict = fonts_map.get(font_key.as_bytes())?;
-    let enc = font_dict.get_font_encoding(doc).ok()?;
+    let enc = crate::text_encoding::font_text_encoding(doc, font_dict)?;
     let is_hex = font_dict
         .get(b"Subtype")
         .ok()
         .and_then(|o| o.as_name().ok())
         == Some(b"Type0")
-        || matches!(enc, lopdf::Encoding::UnicodeMapEncoding(_));
+        || enc.is_unicode_map();
     let mut encoded_lines = Vec::new();
     for raw_line in text.split('\n') {
         let clean = raw_line.trim_end_matches('\r');
@@ -3119,6 +3149,111 @@ pub fn delete_pdf_image(
     let _ = crate::redact::delete_undrawn_xobjects(&mut doc, &image_id.into_iter().collect());
     doc.prune_objects();
 
+    crate::save_doc_atomic(&mut doc, output)?;
+    Ok(())
+}
+
+/// Losslessly rotate a single image drawing operation (`Do`) in place around its rendered
+/// center by a multiple of 90 degrees clockwise (positive = clockwise, negative = counter-clockwise).
+/// Because only the content-stream CTM around that single `Do` operator is wrapped in `q ... Q`,
+/// image bytes, alpha masks, color spaces, and other occurrences of a shared XObject are untouched.
+pub fn rotate_pdf_image(
+    input: &Path,
+    page_1based: u32,
+    op_index: usize,
+    degrees: i32,
+    output: &Path,
+) -> Result<()> {
+    let norm_deg = degrees.rem_euclid(360);
+    let (cos_a, sin_a) = match norm_deg {
+        0 => (1.0f32, 0.0f32),
+        // PDF user-space y points up, so clockwise rotation by 90 deg is -90 deg mathematically.
+        90 => (0.0, -1.0),
+        180 => (-1.0, 0.0),
+        270 => (0.0, 1.0),
+        _ => {
+            return Err(PdfError::InvalidInput(format!(
+                "Image rotation must be a multiple of 90 degrees (got {degrees})"
+            )));
+        }
+    };
+
+    let mut doc = crate::load::document(input)?;
+    let pages = doc.get_pages();
+    let total = pages.len() as u32;
+    let Some(&page_id) = pages.get(&page_1based) else {
+        return Err(PdfError::PageOutOfRange {
+            page: page_1based,
+            total,
+        });
+    };
+
+    let mut content = doc.get_and_decode_page_content(page_id)?;
+    if op_index >= content.operations.len() || content.operations[op_index].operator != "Do" {
+        return Err(PdfError::InvalidInput(format!(
+            "Operation {op_index} is not an image drawing operator"
+        )));
+    }
+    if norm_deg == 0 {
+        crate::save_doc_atomic(&mut doc, output)?;
+        return Ok(());
+    }
+
+    let mut ctm = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut stack = Vec::new();
+    for op in &content.operations[..op_index] {
+        match op.operator.as_str() {
+            "q" => stack.push(ctm),
+            "Q" => {
+                if let Some(prev) = stack.pop() {
+                    ctm = prev;
+                }
+            }
+            "cm" if op.operands.len() == 6 => {
+                let vals: Vec<f32> = op.operands.iter().filter_map(num_from_obj).collect();
+                if vals.len() == 6 {
+                    ctm = mat_mul(ctm, [vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let inv_ctm = mat_inv(ctm)
+        .ok_or_else(|| PdfError::InvalidInput("Image transform matrix is singular".into()))?;
+    let (cx, cy) = mat_point(ctm, 0.5, 0.5);
+    let rot_about_center = [
+        cos_a,
+        sin_a,
+        -sin_a,
+        cos_a,
+        cx - cos_a * cx + sin_a * cy,
+        cy - sin_a * cx - cos_a * cy,
+    ];
+    let delta = mat_mul(inv_ctm, mat_mul(rot_about_center, ctm));
+
+    let do_op = content.operations.remove(op_index);
+    let cm_op = Operation::new(
+        "cm",
+        vec![
+            delta[0].into(),
+            delta[1].into(),
+            delta[2].into(),
+            delta[3].into(),
+            delta[4].into(),
+            delta[5].into(),
+        ],
+    );
+    content.operations.splice(
+        op_index..op_index,
+        [
+            Operation::new("q", vec![]),
+            cm_op,
+            do_op,
+            Operation::new("Q", vec![]),
+        ],
+    );
+    doc.change_page_content(page_id, content.encode()?)?;
     crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
 }

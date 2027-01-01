@@ -21,23 +21,24 @@ use pdf_core::{
     HeaderFooterConfig, ImageExportFormat, InsertDestination, InsertFileInfo, InsertSource,
     NewIdentity, NormPoint, NormalizedRect, OcrResult, OcrRunOptions, OcrStatus,
     PageEditableContent, PageTransform, PdfError, PdfMetadata, PdfRenderCache, PdfSummary,
-    PreflightReport, RgbColor, SearchHit, SignatureExtractOptions, SignatureInfo, SigningIdentity,
-    SigningIdentityInfo, SigningTime, SystemFontFamily, TemplateKind, TextEditStyle,
-    add_freehand_ink, add_header_footer_bates, add_highlight_rect, add_redact_rect, add_stamp,
-    add_sticky_note, add_text_annotation_rich, add_text_highlight, add_watermark, burst_pdf,
-    compare_pdfs,
-    compress_pdf, create_identity_pkcs12, create_sample_pdf, create_template_pdf_localized,
-    crop_page_to_rect, crop_pages, delete_annotation, delete_pdf_image, docx_to_pdf,
-    edit_text_block_styled, export_pages_to_images, export_to_docx, export_to_html,
-    export_to_markdown, extract_signature_image, extract_text, fill_form_fields,
-    find_and_replace_text, images_to_pdf, insert_blank_page, insert_image_on_page,
-    insert_pages_from_files, inspect_page_elements, inspect_pdf, inspect_pdf_unlocked,
-    inspect_signatures, list_annotations, list_bookmarks, list_form_fields, list_system_fonts,
-    merge_pdfs, ocr_pdf_with_progress, ocr_status, parse_page_ranges, preflight_audit,
-    probe_insert_file, protect_pdf, read_image_preview_png, reorder_and_transform,
-    replace_pdf_image, sanitize_metadata, search_text, sign_pdf_with_certificate, split_pdf,
-    split_pdf_by_bookmarks, stamp_signature_png_pages, summarize_pdf, unlock_pdf,
-    update_annotation, update_metadata, write_identity_file,
+    PreflightReport, RedactPreset, RgbColor, SearchHit, SignatureExtractOptions, SignatureInfo,
+    SigningIdentity, SigningIdentityInfo, SigningTime, SystemFontFamily, TemplateKind,
+    TextEditStyle, TextMarkupKind, add_freehand_ink, add_header_footer_bates, add_highlight_rect,
+    add_redact_rect, add_stamp, add_sticky_note, add_text_annotation_rich, add_text_highlight,
+    add_text_markup, add_watermark, burst_pdf, compare_pdfs, compress_pdf, create_identity_pkcs12,
+    create_sample_pdf, create_template_pdf_localized, crop_page_to_rect, crop_pages,
+    delete_annotation, delete_pdf_image, docx_to_pdf, edit_text_block_styled,
+    export_pages_to_images, export_to_docx, export_to_html, export_to_markdown,
+    extract_signature_image, extract_text, fill_form_fields, find_and_replace_text, images_to_pdf,
+    insert_blank_page, insert_image_on_page, insert_pages_from_files, inspect_page_elements,
+    inspect_pdf, inspect_pdf_unlocked, inspect_signatures, list_annotations, list_bookmarks,
+    list_form_fields, list_system_fonts, merge_pdfs, ocr_pdf_with_progress, ocr_status,
+    parse_page_ranges, preflight_audit, probe_insert_file, protect_pdf, read_image_preview_png,
+    redact_text_patterns, reorder_and_transform, replace_pdf_image, rotate_pdf_image,
+    sanitize_metadata, search_text,
+    set_bookmarks, sign_pdf_with_certificate, split_pdf, split_pdf_by_bookmarks,
+    stamp_signature_png_pages, summarize_pdf, unlock_pdf, update_annotation, update_metadata,
+    write_identity_file,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -859,6 +860,34 @@ async fn cmd_add_text_highlight(
 }
 
 #[tauri::command]
+async fn cmd_add_text_markup(
+    input: String,
+    page: u32,
+    rects: Vec<NormalizedRect>,
+    color: RgbColor,
+    kind: String,
+    text: String,
+    output: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let markup_kind = TextMarkupKind::from_name(&kind)
+            .ok_or_else(|| PdfError::InvalidInput(format!("Unknown text markup kind '{kind}'")))?;
+        add_text_markup(
+            &PathBuf::from(input),
+            page,
+            &rects,
+            color,
+            markup_kind,
+            &text,
+            &PathBuf::from(output),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn cmd_add_redact(
     input: String,
     page: u32,
@@ -1151,7 +1180,10 @@ async fn cmd_summarize_pdf(path: String, max_points: usize) -> Result<PdfSummary
 }
 
 #[tauri::command]
-async fn cmd_create_template_pdf(kind: TemplateKind, locale: Option<String>) -> Result<String, String> {
+async fn cmd_create_template_pdf(
+    kind: TemplateKind,
+    locale: Option<String>,
+) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let slug = match kind {
             TemplateKind::Invoice => "invoice",
@@ -1283,6 +1315,51 @@ async fn cmd_list_bookmarks(path: String) -> Result<Vec<BookmarkItem>, String> {
 }
 
 #[tauri::command]
+async fn cmd_set_bookmarks(
+    input: String,
+    items: Vec<BookmarkItem>,
+    output: String,
+) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        set_bookmarks(&PathBuf::from(input), &items, &PathBuf::from(output))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_redact_patterns(
+    input: String,
+    presets: Vec<String>,
+    custom_terms: Vec<String>,
+    case_sensitive: bool,
+    pages: Option<Vec<u32>>,
+    output: String,
+) -> Result<pdf_core::PatternRedactReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut parsed = Vec::with_capacity(presets.len());
+        for raw in presets {
+            let p = RedactPreset::from_name(&raw).ok_or_else(|| {
+                pdf_core::PdfError::InvalidInput(format!("Unknown redaction preset '{raw}'"))
+            })?;
+            parsed.push(p);
+        }
+        redact_text_patterns(
+            &PathBuf::from(input),
+            &parsed,
+            &custom_terms,
+            case_sensitive,
+            pages.as_deref(),
+            &PathBuf::from(output),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn cmd_list_form_fields(path: String) -> Result<Vec<FormFieldInfo>, String> {
     tauri::async_runtime::spawn_blocking(move || list_form_fields(&PathBuf::from(path)))
         .await
@@ -1393,11 +1470,8 @@ async fn cmd_split_pdf_by_bookmarks(
     output_dir: String,
 ) -> Result<Vec<BookmarkSplitFileDto>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let files = split_pdf_by_bookmarks(
-            &PathBuf::from(input),
-            max_depth,
-            &PathBuf::from(output_dir),
-        )?;
+        let files =
+            split_pdf_by_bookmarks(&PathBuf::from(input), max_depth, &PathBuf::from(output_dir))?;
         Ok::<_, pdf_core::PdfError>(
             files
                 .into_iter()
@@ -1766,6 +1840,28 @@ async fn cmd_delete_pdf_image(
 }
 
 #[tauri::command]
+async fn cmd_rotate_pdf_image(
+    input: String,
+    page: u32,
+    op_index: usize,
+    degrees: i32,
+    output: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        rotate_pdf_image(
+            &PathBuf::from(input),
+            page,
+            op_index,
+            degrees,
+            &PathBuf::from(output),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn cmd_docx_to_pdf(
     input: String,
     output: String,
@@ -2035,7 +2131,9 @@ pub fn run() {
             cmd_add_text,
             cmd_add_highlight,
             cmd_add_text_highlight,
+            cmd_add_text_markup,
             cmd_add_redact,
+            cmd_redact_patterns,
             cmd_add_stamp,
             cmd_add_watermark,
             cmd_add_sticky_note,
@@ -2061,6 +2159,7 @@ pub fn run() {
             cmd_export_markdown,
             cmd_export_html,
             cmd_list_bookmarks,
+            cmd_set_bookmarks,
             cmd_list_form_fields,
             cmd_fill_form_fields,
             cmd_preflight_audit,
@@ -2082,6 +2181,7 @@ pub fn run() {
             cmd_find_replace_text,
             cmd_replace_pdf_image,
             cmd_delete_pdf_image,
+            cmd_rotate_pdf_image,
             cmd_docx_to_pdf,
             cmd_create_sample_pdf,
             updater::cmd_check_for_updates,
@@ -2144,10 +2244,7 @@ mod tests {
                 && let Some(end) = s[i + 1..].find('}')
             {
                 let name = &s[i + 1..i + 1 + end];
-                if !name.is_empty()
-                    && name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 {
                     out.insert(name.to_string());
                 }
@@ -2206,7 +2303,10 @@ mod tests {
             for (k, en_v) in &en {
                 let en_s = en_v.as_str().unwrap_or("");
                 let loc_s = map[k].as_str().unwrap_or("");
-                assert!(!loc_s.trim().is_empty(), "{code}.json has empty value for {k}");
+                assert!(
+                    !loc_s.trim().is_empty(),
+                    "{code}.json has empty value for {k}"
+                );
                 assert_eq!(
                     extract_placeholders(en_s),
                     extract_placeholders(loc_s),

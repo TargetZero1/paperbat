@@ -456,6 +456,35 @@ pub struct HeaderFooterConfig {
     pub font_size: f32,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SanitizeReport {
+    pub info_removed: u32,
+    pub xmp_streams_removed: u32,
+    pub embedded_files_removed: u32,
+    pub javascript_removed: u32,
+    pub actions_removed: u32,
+    pub piece_info_removed: u32,
+    pub total_removed: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageDiffSummary {
+    pub page_number: u32,
+    pub status: String,
+    pub added_lines: Vec<String>,
+    pub removed_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentDiffReport {
+    pub pages_a: u32,
+    pub pages_b: u32,
+    pub pages_changed: usize,
+    pub total_added_lines: usize,
+    pub total_removed_lines: usize,
+    pub pages: Vec<PageDiffSummary>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompareReport {
     pub page_number: u32,
@@ -549,31 +578,147 @@ fn ensure_font(doc: &mut Document, page_id: ObjectId, bold: bool) -> Result<Stri
     Ok(key.to_string())
 }
 
-/// Strip hidden document metadata (/Info dictionary and /Metadata XMP streams) for privacy/redaction hygiene.
-pub fn sanitize_metadata(input: &Path, output: &Path) -> Result<u32> {
+/// Strip hidden document metadata (`/Info` dictionary and `/Metadata` XMP streams across objects),
+/// embedded files (`/EmbeddedFiles`, `/AF`, `/Collection`), JavaScript, auto-actions (`/OpenAction`,
+/// `/AA`), and private application data (`/PieceInfo`, `/SpiderInfo`).
+pub fn sanitize_pdf_deep(input: &Path, output: &Path) -> Result<SanitizeReport> {
     let mut doc = crate::load::document(input)?;
-    let mut stripped = 0u32;
+    let mut report = SanitizeReport::default();
+    let mut to_remove_objs: Vec<ObjectId> = Vec::new();
 
     if let Some(info_ref) = doc.trailer.remove(b"Info") {
         if let Ok(id) = info_ref.as_reference() {
-            doc.objects.remove(&id);
+            to_remove_objs.push(id);
         }
-        stripped += 1;
+        report.info_removed += 1;
     }
 
-    if let Ok(cat_id) = doc.trailer.get(b"Root").and_then(Object::as_reference)
-        && let Ok(cat) = doc.get_object_mut(cat_id).and_then(Object::as_dict_mut)
-        && let Some(meta_ref) = cat.remove(b"Metadata")
-    {
-        if let Ok(id) = meta_ref.as_reference() {
-            doc.objects.remove(&id);
+    let root_id = doc.trailer.get(b"Root").and_then(Object::as_reference).ok();
+    if let Some(cat_id) = root_id {
+        let mut names_ref: Option<ObjectId> = None;
+        if let Ok(cat) = doc.get_object_mut(cat_id).and_then(Object::as_dict_mut) {
+            if let Some(meta_ref) = cat.remove(b"Metadata") {
+                if let Ok(id) = meta_ref.as_reference() {
+                    to_remove_objs.push(id);
+                }
+                report.xmp_streams_removed += 1;
+            }
+            for key in [b"AF".as_slice(), b"Collection".as_slice()] {
+                if let Some(val) = cat.remove(key) {
+                    if let Ok(id) = val.as_reference() {
+                        to_remove_objs.push(id);
+                    }
+                    report.embedded_files_removed += 1;
+                }
+            }
+            for key in [b"OpenAction".as_slice(), b"AA".as_slice()] {
+                if let Some(val) = cat.remove(key) {
+                    if let Ok(id) = val.as_reference() {
+                        to_remove_objs.push(id);
+                    }
+                    report.actions_removed += 1;
+                }
+            }
+            for key in [b"PieceInfo".as_slice(), b"SpiderInfo".as_slice()] {
+                if let Some(val) = cat.remove(key) {
+                    if let Ok(id) = val.as_reference() {
+                        to_remove_objs.push(id);
+                    }
+                    report.piece_info_removed += 1;
+                }
+            }
+            if let Ok(names_obj) = cat.get(b"Names") {
+                names_ref = names_obj.as_reference().ok();
+            } else if let Ok(names_dict) = cat.get_mut(b"Names").and_then(Object::as_dict_mut) {
+                if let Some(ef) = names_dict.remove(b"EmbeddedFiles") {
+                    if let Ok(id) = ef.as_reference() {
+                        to_remove_objs.push(id);
+                    }
+                    report.embedded_files_removed += 1;
+                }
+                if let Some(js) = names_dict.remove(b"JavaScript") {
+                    if let Ok(id) = js.as_reference() {
+                        to_remove_objs.push(id);
+                    }
+                    report.javascript_removed += 1;
+                }
+            }
         }
-        stripped += 1;
+        if let Some(nid) = names_ref
+            && let Ok(names_dict) = doc.get_object_mut(nid).and_then(Object::as_dict_mut)
+        {
+            if let Some(ef) = names_dict.remove(b"EmbeddedFiles") {
+                if let Ok(id) = ef.as_reference() {
+                    to_remove_objs.push(id);
+                }
+                report.embedded_files_removed += 1;
+            }
+            if let Some(js) = names_dict.remove(b"JavaScript") {
+                if let Ok(id) = js.as_reference() {
+                    to_remove_objs.push(id);
+                }
+                report.javascript_removed += 1;
+            }
+        }
     }
 
+    // Sweep remaining objects (pages, images, forms) for embedded XMP /Metadata, /PieceInfo, /AA, /AF.
+    let all_ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
+    for oid in all_ids {
+        let Some(obj) = doc.objects.get_mut(&oid) else {
+            continue;
+        };
+        let dict = match obj {
+            Object::Dictionary(d) => d,
+            Object::Stream(s) => &mut s.dict,
+            _ => continue,
+        };
+        if let Some(meta_ref) = dict.remove(b"Metadata") {
+            if let Ok(id) = meta_ref.as_reference() {
+                to_remove_objs.push(id);
+            }
+            report.xmp_streams_removed += 1;
+        }
+        if let Some(pi_ref) = dict.remove(b"PieceInfo") {
+            if let Ok(id) = pi_ref.as_reference() {
+                to_remove_objs.push(id);
+            }
+            report.piece_info_removed += 1;
+        }
+        if let Some(aa_ref) = dict.remove(b"AA") {
+            if let Ok(id) = aa_ref.as_reference() {
+                to_remove_objs.push(id);
+            }
+            report.actions_removed += 1;
+        }
+        if let Some(af_ref) = dict.remove(b"AF") {
+            if let Ok(id) = af_ref.as_reference() {
+                to_remove_objs.push(id);
+            }
+            report.embedded_files_removed += 1;
+        }
+    }
+
+    for id in to_remove_objs {
+        doc.objects.remove(&id);
+    }
     doc.prune_objects();
+
+    report.total_removed = report.info_removed
+        + report.xmp_streams_removed
+        + report.embedded_files_removed
+        + report.javascript_removed
+        + report.actions_removed
+        + report.piece_info_removed;
+
     crate::save_doc_atomic(&mut doc, output)?;
-    Ok(stripped)
+    Ok(report)
+}
+
+/// Strip hidden document metadata, XMP streams, embedded files, JavaScript, auto-actions,
+/// and private app data for privacy/redaction hygiene.
+pub fn sanitize_metadata(input: &Path, output: &Path) -> Result<u32> {
+    Ok(sanitize_pdf_deep(input, output)?.total_removed)
 }
 
 /// Embed a native PDF Sticky Note annotation (/Subtype /Text) + visible comment marker badge.
@@ -920,7 +1065,10 @@ pub fn add_header_footer_bates(
 
         let draw_ascii = |ops: &mut Vec<Operation>, text: String, x: f32, y: f32| {
             ops.push(Operation::new("BT", vec![]));
-            ops.push(Operation::new("rg", vec![0.25.into(), 0.25.into(), 0.3.into()]));
+            ops.push(Operation::new(
+                "rg",
+                vec![0.25.into(), 0.25.into(), 0.3.into()],
+            ));
             ops.push(Operation::new(
                 "Tf",
                 vec![Object::Name(font.as_bytes().to_vec()), size.into()],
@@ -930,58 +1078,78 @@ pub fn add_header_footer_bates(
             ops.push(Operation::new("ET", vec![]));
         };
 
-        let draw_smart =
-            |doc: &mut Document, ops: &mut Vec<Operation>, text: &str, left_x: f32, y: f32| -> Result<()> {
-                let needs_uni = crate::edit_in_place::encode_winansi_lines_strict(text).is_none()
-                    || crate::rtl::has_rtl_chars(text);
-                if needs_uni {
-                    let fb = crate::fonts::embed_unicode_fallback_text(
-                        doc,
-                        page_id,
-                        &[text],
-                        None,
-                        false,
-                        false,
-                    )?;
-                    let drawn_w = fb.line_widths_1000.first().copied().unwrap_or(0.0) / 1000.0 * size;
-                    let start_x = if crate::rtl::is_rtl_dominant(text) {
-                        (w - drawn_w - 36.0).max(18.0)
-                    } else {
-                        left_x
-                    };
-                    ops.push(Operation::new("BT", vec![]));
-                    ops.push(Operation::new("rg", vec![0.25.into(), 0.25.into(), 0.3.into()]));
-                    ops.push(Operation::new(
-                        "Tf",
-                        vec![Object::Name(fb.font_key.as_bytes().to_vec()), size.into()],
-                    ));
-                    if let Some(glyphs) = fb.lines.first() {
-                        for sg in glyphs {
-                            let gx = start_x + sg.x_offset_1000 / 1000.0 * size;
-                            ops.push(Operation::new(
-                                "Tm",
-                                vec![1.0.into(), 0.0.into(), 0.0.into(), 1.0.into(), gx.into(), y.into()],
-                            ));
-                            ops.push(Operation::new(
-                                "Tj",
-                                vec![Object::String(
-                                    sg.cid.to_be_bytes().to_vec(),
-                                    lopdf::StringFormat::Hexadecimal,
-                                )],
-                            ));
-                        }
-                    }
-                    ops.push(Operation::new("ET", vec![]));
+        let draw_smart = |doc: &mut Document,
+                          ops: &mut Vec<Operation>,
+                          text: &str,
+                          left_x: f32,
+                          y: f32|
+         -> Result<()> {
+            let needs_uni = crate::edit_in_place::encode_winansi_lines_strict(text).is_none()
+                || crate::rtl::has_rtl_chars(text);
+            if needs_uni {
+                let fb = crate::fonts::embed_unicode_fallback_text(
+                    doc,
+                    page_id,
+                    &[text],
+                    None,
+                    false,
+                    false,
+                )?;
+                let drawn_w = fb.line_widths_1000.first().copied().unwrap_or(0.0) / 1000.0 * size;
+                let start_x = if crate::rtl::is_rtl_dominant(text) {
+                    (w - drawn_w - 36.0).max(18.0)
                 } else {
-                    draw_ascii(ops, text.to_string(), left_x, y);
+                    left_x
+                };
+                ops.push(Operation::new("BT", vec![]));
+                ops.push(Operation::new(
+                    "rg",
+                    vec![0.25.into(), 0.25.into(), 0.3.into()],
+                ));
+                ops.push(Operation::new(
+                    "Tf",
+                    vec![Object::Name(fb.font_key.as_bytes().to_vec()), size.into()],
+                ));
+                if let Some(glyphs) = fb.lines.first() {
+                    for sg in glyphs {
+                        let gx = start_x + sg.x_offset_1000 / 1000.0 * size;
+                        ops.push(Operation::new(
+                            "Tm",
+                            vec![
+                                1.0.into(),
+                                0.0.into(),
+                                0.0.into(),
+                                1.0.into(),
+                                gx.into(),
+                                y.into(),
+                            ],
+                        ));
+                        ops.push(Operation::new(
+                            "Tj",
+                            vec![Object::String(
+                                sg.cid.to_be_bytes().to_vec(),
+                                lopdf::StringFormat::Hexadecimal,
+                            )],
+                        ));
+                    }
                 }
-                Ok(())
-            };
+                ops.push(Operation::new("ET", vec![]));
+            } else {
+                draw_ascii(ops, text.to_string(), left_x, y);
+            }
+            Ok(())
+        };
 
         if let Some(ref hdr) = cfg.header_text
             && !hdr.trim().is_empty()
         {
-            draw_smart(&mut doc, &mut content.operations, hdr.trim(), 36.0, h - 26.0)?;
+            draw_smart(
+                &mut doc,
+                &mut content.operations,
+                hdr.trim(),
+                36.0,
+                h - 26.0,
+            )?;
         }
 
         if let Some(ref ftr) = cfg.footer_text
@@ -1143,6 +1311,89 @@ pub fn compare_pdfs(path_a: &Path, path_b: &Path, page_1based: u32) -> Result<Co
         diff_png_bytes,
         added_lines,
         removed_lines,
+    })
+}
+
+/// Produce a structured cross-page text diff across every page of two PDFs.
+pub fn compare_pdfs_all_pages(path_a: &Path, path_b: &Path) -> Result<DocumentDiffReport> {
+    let doc_a = crate::load::document(path_a)?;
+    let doc_b = crate::load::document(path_b)?;
+    let pages_a = doc_a.get_pages().len() as u32;
+    let pages_b = doc_b.get_pages().len() as u32;
+    let max_pages = pages_a.max(pages_b);
+
+    let mut pages = Vec::with_capacity(max_pages as usize);
+    let mut pages_changed = 0usize;
+    let mut total_added_lines = 0usize;
+    let mut total_removed_lines = 0usize;
+
+    for p in 1..=max_pages {
+        let lines_a: Vec<String> = if p <= pages_a {
+            extract_text(path_a, Some(&[p]))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let lines_b: Vec<String> = if p <= pages_b {
+            extract_text(path_b, Some(&[p]))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let set_a: HashSet<&str> = lines_a.iter().map(String::as_str).collect();
+        let set_b: HashSet<&str> = lines_b.iter().map(String::as_str).collect();
+        let added_lines: Vec<String> = lines_b
+            .iter()
+            .filter(|l| !set_a.contains(l.as_str()))
+            .cloned()
+            .collect();
+        let removed_lines: Vec<String> = lines_a
+            .iter()
+            .filter(|l| !set_b.contains(l.as_str()))
+            .cloned()
+            .collect();
+
+        let status = if p > pages_a {
+            "added"
+        } else if p > pages_b {
+            "removed"
+        } else if added_lines.is_empty() && removed_lines.is_empty() {
+            "unchanged"
+        } else {
+            "modified"
+        }
+        .to_string();
+
+        if status != "unchanged" {
+            pages_changed += 1;
+        }
+        total_added_lines += added_lines.len();
+        total_removed_lines += removed_lines.len();
+
+        pages.push(PageDiffSummary {
+            page_number: p,
+            status,
+            added_lines,
+            removed_lines,
+        });
+    }
+
+    Ok(DocumentDiffReport {
+        pages_a,
+        pages_b,
+        pages_changed,
+        total_added_lines,
+        total_removed_lines,
+        pages,
     })
 }
 
@@ -1335,8 +1586,7 @@ impl TemplateCanvas {
     /// a localized template and text WinAnsi cannot represent (Arabic
     /// script, Kurmanji ş/ğ, ...). Pure Latin runs keep the Type1 fonts.
     fn needs_unicode(&self, text: &str) -> bool {
-        self.localized
-            && crate::edit_in_place::encode_winansi_lines_strict(text).is_none()
+        self.localized && crate::edit_in_place::encode_winansi_lines_strict(text).is_none()
     }
 
     fn set_fill(&mut self, c: (f32, f32, f32)) {
@@ -1875,8 +2125,7 @@ impl TemplateCanvas {
         let runs = std::mem::take(&mut self.unicode_runs);
         let mut fonts = Vec::new();
         for bold in [false, true] {
-            let group: Vec<&TemplateUnicodeRun> =
-                runs.iter().filter(|r| r.bold == bold).collect();
+            let group: Vec<&TemplateUnicodeRun> = runs.iter().filter(|r| r.bold == bold).collect();
             if group.is_empty() {
                 continue;
             }
@@ -2030,7 +2279,14 @@ fn create_template_pdf_inner(kind: TemplateKind, output: &Path, locale: &str) ->
 
             cv.fill_rect(0.0, page_h - 5.0, page_w, 5.0, accent);
             cv.rounded_rect(mx, 742.0, 34.0, 34.0, 7.0, Some(accent), None);
-            cv.text_center(FONT_HEL_B, 14.0, mx + 17.0, 754.0, (1.0, 1.0, 1.0), s.t("NS"));
+            cv.text_center(
+                FONT_HEL_B,
+                14.0,
+                mx + 17.0,
+                754.0,
+                (1.0, 1.0, 1.0),
+                s.t("NS"),
+            );
             cv.text_left(
                 FONT_HEL_B,
                 15.0,
@@ -2074,12 +2330,54 @@ fn create_template_pdf_inner(kind: TemplateKind, output: &Path, locale: &str) ->
                 s.t("DUE IN 30 DAYS"),
             );
 
-            cv.text_right(FONT_COU_B, 9.0, page_w - mx, 704.0, ink, s.t("INV-2026-001"));
-            cv.text_right(FONT_HEL, 8.5, page_w - mx - 88.0, 704.0, muted, s.t("Invoice #"));
-            cv.text_right(FONT_HEL, 8.8, page_w - mx, 690.0, ink, s.t("December 24, 2026"));
-            cv.text_right(FONT_HEL, 8.5, page_w - mx - 88.0, 690.0, muted, s.t("Issued"));
-            cv.text_right(FONT_HEL_B, 8.8, page_w - mx, 676.0, ink, s.t("January 23, 2027"));
-            cv.text_right(FONT_HEL, 8.5, page_w - mx - 88.0, 676.0, muted, s.t("Due Date"));
+            cv.text_right(
+                FONT_COU_B,
+                9.0,
+                page_w - mx,
+                704.0,
+                ink,
+                s.t("INV-2026-001"),
+            );
+            cv.text_right(
+                FONT_HEL,
+                8.5,
+                page_w - mx - 88.0,
+                704.0,
+                muted,
+                s.t("Invoice #"),
+            );
+            cv.text_right(
+                FONT_HEL,
+                8.8,
+                page_w - mx,
+                690.0,
+                ink,
+                s.t("December 24, 2026"),
+            );
+            cv.text_right(
+                FONT_HEL,
+                8.5,
+                page_w - mx - 88.0,
+                690.0,
+                muted,
+                s.t("Issued"),
+            );
+            cv.text_right(
+                FONT_HEL_B,
+                8.8,
+                page_w - mx,
+                676.0,
+                ink,
+                s.t("January 23, 2027"),
+            );
+            cv.text_right(
+                FONT_HEL,
+                8.5,
+                page_w - mx - 88.0,
+                676.0,
+                muted,
+                s.t("Due Date"),
+            );
 
             // Bill From / Bill To card
             cv.rounded_rect(mx, 586.0, cw, 74.0, 6.0, Some(surface), Some((rule, 0.6)));
@@ -2112,8 +2410,22 @@ fn create_template_pdf_inner(kind: TemplateKind, output: &Path, locale: &str) ->
 
             let rx = mx + cw * 0.5 + 16.0;
             cv.eyebrow(FONT_HEL_B, 7.2, rx, 642.0, accent, s.t("BILL TO"));
-            cv.text_left(FONT_HEL_B, 10.0, rx, 626.0, ink, s.t("Meridian Product Group"));
-            cv.text_left(FONT_HEL, 8.8, rx, 613.0, slate, s.t("Attn: Accounts Payable"));
+            cv.text_left(
+                FONT_HEL_B,
+                10.0,
+                rx,
+                626.0,
+                ink,
+                s.t("Meridian Product Group"),
+            );
+            cv.text_left(
+                FONT_HEL,
+                8.8,
+                rx,
+                613.0,
+                slate,
+                s.t("Attn: Accounts Payable"),
+            );
             cv.text_left(
                 FONT_HEL,
                 8.8,
@@ -2137,7 +2449,14 @@ fn create_template_pdf_inner(kind: TemplateKind, output: &Path, locale: &str) ->
                 (1.0, 1.0, 1.0),
                 s.t("DESCRIPTION"),
             );
-            cv.text_right(FONT_HEL_B, 7.3, col_qty, ty - 13.0, (1.0, 1.0, 1.0), s.t("QTY"));
+            cv.text_right(
+                FONT_HEL_B,
+                7.3,
+                col_qty,
+                ty - 13.0,
+                (1.0, 1.0, 1.0),
+                s.t("QTY"),
+            );
             cv.text_right(
                 FONT_HEL_B,
                 7.3,
@@ -2210,7 +2529,14 @@ fn create_template_pdf_inner(kind: TemplateKind, output: &Path, locale: &str) ->
             cv.text_right(FONT_HEL, 9.4, col_amt, sy, ink, s.t("$441.00"));
             sy -= 18.0;
             cv.text_left(FONT_HEL, 9.2, sum_x, sy, muted, s.t("Credits / Discount"));
-            cv.text_right(FONT_HEL, 9.4, col_amt, sy, (0.05, 0.58, 0.42), s.t("-$151.00"));
+            cv.text_right(
+                FONT_HEL,
+                9.4,
+                col_amt,
+                sy,
+                (0.05, 0.58, 0.42),
+                s.t("-$151.00"),
+            );
             sy -= 34.0;
             cv.rounded_rect(
                 sum_x - 10.0,
@@ -2368,7 +2694,14 @@ fn create_template_pdf_inner(kind: TemplateKind, output: &Path, locale: &str) ->
             sy = py - 28.0;
             cv.eyebrow(FONT_HEL_B, 7.3, sx, sy, navy, s.t("EDUCATION"));
             cv.hline(sx, sx + sw, sy - 6.0, 0.9, navy);
-            cv.text_left(FONT_HEL_B, 8.8, sx, sy - 22.0, ink, s.t("B.S. Computer Science"));
+            cv.text_left(
+                FONT_HEL_B,
+                8.8,
+                sx,
+                sy - 22.0,
+                ink,
+                s.t("B.S. Computer Science"),
+            );
             cv.text_left(
                 FONT_HEL,
                 8.0,
@@ -2382,7 +2715,14 @@ fn create_template_pdf_inner(kind: TemplateKind, output: &Path, locale: &str) ->
             sy -= 78.0;
             cv.eyebrow(FONT_HEL_B, 7.3, sx, sy, navy, s.t("LANGUAGES"));
             cv.hline(sx, sx + sw, sy - 6.0, 0.9, navy);
-            cv.text_left(FONT_HEL, 8.2, sx, sy - 21.0, slate, s.t("English  •  Native"));
+            cv.text_left(
+                FONT_HEL,
+                8.2,
+                sx,
+                sy - 21.0,
+                slate,
+                s.t("English  •  Native"),
+            );
             cv.text_left(
                 FONT_HEL,
                 8.2,
@@ -2550,7 +2890,14 @@ fn create_template_pdf_inner(kind: TemplateKind, output: &Path, locale: &str) ->
                 Some(((0.76, 0.91, 0.89), 0.7)),
             );
             cv.fill_rect(mx, 588.0, 3.5, 82.0, teal);
-            cv.eyebrow(FONT_HEL_B, 7.3, mx + 16.0, 652.0, teal, s.t("KEY DECISIONS"));
+            cv.eyebrow(
+                FONT_HEL_B,
+                7.3,
+                mx + 16.0,
+                652.0,
+                teal,
+                s.t("KEY DECISIONS"),
+            );
             cv.text_left(
                 FONT_HEL,
                 9.2,
@@ -2604,7 +2951,14 @@ fn create_template_pdf_inner(kind: TemplateKind, output: &Path, locale: &str) ->
             cv.fill_rect(mx, ty, cw, 20.0, surface);
             cv.hline(mx, mx + cw, ty, 0.7, rule);
             cv.eyebrow(FONT_HEL_B, 7.0, mx + 28.0, ty + 7.0, slate, s.t("TASK"));
-            cv.eyebrow(FONT_HEL_B, 7.0, mx + cw - 150.0, ty + 7.0, slate, s.t("OWNER"));
+            cv.eyebrow(
+                FONT_HEL_B,
+                7.0,
+                mx + cw - 150.0,
+                ty + 7.0,
+                slate,
+                s.t("OWNER"),
+            );
             cv.text_right(FONT_HEL_B, 7.0, mx + cw - 10.0, ty + 7.0, slate, s.t("DUE"));
 
             let actions = [
@@ -2704,8 +3058,22 @@ fn create_template_pdf_inner(kind: TemplateKind, output: &Path, locale: &str) ->
                 s.t("ANNUAL COMMUNITY EVENT"),
             );
 
-            cv.text_left(FONT_HEL_B, 38.0, mx, 720.0, (1.0, 1.0, 1.0), s.t("COMMUNITY"));
-            cv.text_left(FONT_HEL_B, 38.0, mx, 678.0, (1.0, 1.0, 1.0), s.t("TECH SUMMIT"));
+            cv.text_left(
+                FONT_HEL_B,
+                38.0,
+                mx,
+                720.0,
+                (1.0, 1.0, 1.0),
+                s.t("COMMUNITY"),
+            );
+            cv.text_left(
+                FONT_HEL_B,
+                38.0,
+                mx,
+                678.0,
+                (1.0, 1.0, 1.0),
+                s.t("TECH SUMMIT"),
+            );
             cv.text_left(FONT_HEL_B, 38.0, mx + 294.0, 678.0, amber, "2026");
             cv.hline(mx, mx + 92.0, 658.0, 3.0, amber);
             cv.text_left(
@@ -2728,9 +3096,21 @@ fn create_template_pdf_inner(kind: TemplateKind, output: &Path, locale: &str) ->
             // 3-column info cards
             let cw3 = (cw - 24.0) / 3.0;
             let info = [
-                (s.t("DATE"), s.t("Saturday, Dec 26"), s.t("Doors open 9:30 AM")),
-                (s.t("TIME"), s.t("10:00 AM - 5:00 PM"), s.t("Includes lunch break")),
-                (s.t("VENUE"), s.t("Main Auditorium"), s.t("In-person & Livestream")),
+                (
+                    s.t("DATE"),
+                    s.t("Saturday, Dec 26"),
+                    s.t("Doors open 9:30 AM"),
+                ),
+                (
+                    s.t("TIME"),
+                    s.t("10:00 AM - 5:00 PM"),
+                    s.t("Includes lunch break"),
+                ),
+                (
+                    s.t("VENUE"),
+                    s.t("Main Auditorium"),
+                    s.t("In-person & Livestream"),
+                ),
             ];
             for (i, (lbl, big, sub)) in info.iter().enumerate() {
                 let cx = mx + (i as f32) * (cw3 + 12.0);
@@ -2908,7 +3288,14 @@ fn create_template_pdf_inner(kind: TemplateKind, output: &Path, locale: &str) ->
                 slate,
                 s.t("Core Platform Engineering"),
             );
-            cv.text_left(FONT_TIM, 10.2, mx, 639.0, slate, s.t("Meridian Software Inc."));
+            cv.text_left(
+                FONT_TIM,
+                10.2,
+                mx,
+                639.0,
+                slate,
+                s.t("Meridian Software Inc."),
+            );
             cv.text_left(
                 FONT_TIM,
                 10.2,
@@ -3077,7 +3464,14 @@ fn create_template_pdf_inner(kind: TemplateKind, output: &Path, locale: &str) ->
             }
 
             // 2x2 Scope grid
-            cv.eyebrow(FONT_HEL_B, 7.4, mx, 558.0, indigo, s.t("SCOPE & DELIVERABLES"));
+            cv.eyebrow(
+                FONT_HEL_B,
+                7.4,
+                mx,
+                558.0,
+                indigo,
+                s.t("SCOPE & DELIVERABLES"),
+            );
             let gw = (cw - 14.0) * 0.5;
             let gh = 68.0;
             let deliverables = [
@@ -3143,7 +3537,14 @@ fn create_template_pdf_inner(kind: TemplateKind, output: &Path, locale: &str) ->
             }
 
             // Visual Timeline
-            cv.eyebrow(FONT_HEL_B, 7.4, mx, 370.0, indigo, s.t("TIMELINE (6 WEEKS)"));
+            cv.eyebrow(
+                FONT_HEL_B,
+                7.4,
+                mx,
+                370.0,
+                indigo,
+                s.t("TIMELINE (6 WEEKS)"),
+            );
             let tl_y = 336.0;
             cv.hline(mx + 30.0, page_w - mx - 30.0, tl_y, 2.0, (0.80, 0.84, 0.90));
             let phases = [
@@ -3166,7 +3567,14 @@ fn create_template_pdf_inner(kind: TemplateKind, output: &Path, locale: &str) ->
             }
 
             // Investment Table
-            cv.eyebrow(FONT_HEL_B, 7.4, mx, 286.0, indigo, s.t("INVESTMENT SUMMARY"));
+            cv.eyebrow(
+                FONT_HEL_B,
+                7.4,
+                mx,
+                286.0,
+                indigo,
+                s.t("INVESTMENT SUMMARY"),
+            );
             let mut iy = 258.0;
             cv.fill_rect(mx, iy, cw, 20.0, indigo);
             cv.eyebrow(
@@ -3224,12 +3632,26 @@ fn create_template_pdf_inner(kind: TemplateKind, output: &Path, locale: &str) ->
 
             // Dual sign-off
             let sig_w = (cw - 48.0) * 0.5;
-            cv.eyebrow(FONT_HEL_B, 7.0, mx, 108.0, muted, s.t("ACCEPTED BY (CLIENT)"));
+            cv.eyebrow(
+                FONT_HEL_B,
+                7.0,
+                mx,
+                108.0,
+                muted,
+                s.t("ACCEPTED BY (CLIENT)"),
+            );
             cv.hline(mx, mx + sig_w, 72.0, 0.6, slate);
             cv.text_left(FONT_HEL, 8.0, mx, 58.0, muted, s.t("Name, Title & Date"));
 
             let rx = mx + sig_w + 48.0;
-            cv.eyebrow(FONT_HEL_B, 7.0, rx, 108.0, muted, s.t("APPROVED BY (PROVIDER)"));
+            cv.eyebrow(
+                FONT_HEL_B,
+                7.0,
+                rx,
+                108.0,
+                muted,
+                s.t("APPROVED BY (PROVIDER)"),
+            );
             cv.hline(rx, rx + sig_w, 72.0, 0.6, slate);
             cv.text_left(FONT_HEL, 8.0, rx, 58.0, muted, s.t("Name, Title & Date"));
         }
@@ -3307,7 +3729,14 @@ fn create_template_pdf_inner(kind: TemplateKind, output: &Path, locale: &str) ->
                 Some(surface),
                 Some((rule, 0.7)),
             );
-            cv.text_left(FONT_HEL_B, 7.2, pbx + 12.0, ly - 10.0, slate, s.t("PARTY B"));
+            cv.text_left(
+                FONT_HEL_B,
+                7.2,
+                pbx + 12.0,
+                ly - 10.0,
+                slate,
+                s.t("PARTY B"),
+            );
             cv.text_left(
                 FONT_TIM_B,
                 9.8,
@@ -3461,7 +3890,15 @@ fn create_template_pdf_inner(kind: TemplateKind, output: &Path, locale: &str) ->
                 gold,
             );
 
-            cv.text_center_tracked(FONT_HEL, 9.5, cx, 384.0, slate, s.t("PROUDLY PRESENTED TO"), 1.8);
+            cv.text_center_tracked(
+                FONT_HEL,
+                9.5,
+                cx,
+                384.0,
+                slate,
+                s.t("PROUDLY PRESENTED TO"),
+                1.8,
+            );
             cv.text_center(FONT_TIM_I, 36.0, cx, 330.0, ink, s.t("Alex Rivera"));
             cv.hline(cx - 210.0, cx + 210.0, 316.0, 0.9, gold);
 
@@ -3559,9 +3996,18 @@ mod template_unicode_tests {
 
     #[test]
     fn unicode_anchor_math() {
-        assert_eq!(unicode_anchor_x(TemplateTextAlign::Left, 100.0, 40.0), 100.0);
-        assert_eq!(unicode_anchor_x(TemplateTextAlign::Right, 100.0, 40.0), 60.0);
-        assert_eq!(unicode_anchor_x(TemplateTextAlign::Center, 100.0, 40.0), 80.0);
+        assert_eq!(
+            unicode_anchor_x(TemplateTextAlign::Left, 100.0, 40.0),
+            100.0
+        );
+        assert_eq!(
+            unicode_anchor_x(TemplateTextAlign::Right, 100.0, 40.0),
+            60.0
+        );
+        assert_eq!(
+            unicode_anchor_x(TemplateTextAlign::Center, 100.0, 40.0),
+            80.0
+        );
     }
 
     #[test]
@@ -3573,12 +4019,26 @@ mod template_unicode_tests {
         assert_eq!(cv.mrx(48.0, 200.0), 352.0);
         // Start-anchored text becomes right-anchored at the mirrored edge.
         cv.localized = true;
-        cv.text_left(FONT_HEL, 10.0, 48.0, 700.0, (0.0, 0.0, 0.0), "\u{0641}\u{0627}\u{062a}\u{0648}\u{0631}\u{0629}");
+        cv.text_left(
+            FONT_HEL,
+            10.0,
+            48.0,
+            700.0,
+            (0.0, 0.0, 0.0),
+            "\u{0641}\u{0627}\u{062a}\u{0648}\u{0631}\u{0629}",
+        );
         let run = cv.unicode_runs.last().expect("unicode run");
         assert_eq!(run.anchor_x, 552.0);
         assert!(matches!(run.align, TemplateTextAlign::Right));
         // End-anchored text becomes left-anchored at the mirrored edge.
-        cv.text_right(FONT_HEL, 10.0, 552.0, 700.0, (0.0, 0.0, 0.0), "\u{0627}\u{0644}\u{0645}\u{062c}\u{0645}\u{0648}\u{0639}");
+        cv.text_right(
+            FONT_HEL,
+            10.0,
+            552.0,
+            700.0,
+            (0.0, 0.0, 0.0),
+            "\u{0627}\u{0644}\u{0645}\u{062c}\u{0645}\u{0648}\u{0639}",
+        );
         let run = cv.unicode_runs.last().expect("unicode run");
         assert_eq!(run.anchor_x, 48.0);
         assert!(matches!(run.align, TemplateTextAlign::Left));
@@ -3602,10 +4062,8 @@ mod template_unicode_tests {
 
     #[test]
     fn arabic_invoice_embeds_os_font_and_extracts_logically() {
-        let dir = std::env::temp_dir().join(format!(
-            "paperbat-template-unicode-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("paperbat-template-unicode-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let plain = dir.join("invoice-plain.pdf");
         let sample = dir.join("invoice-arabic-sample.pdf");
@@ -3628,8 +4086,14 @@ mod template_unicode_tests {
 
         let bytes = std::fs::read(&sample).expect("read sample");
         let text = String::from_utf8_lossy(&bytes);
-        assert!(text.contains("Identity-H"), "Type0 Identity-H font embedded");
-        assert!(text.contains("ToUnicode"), "logical ToUnicode CMap embedded");
+        assert!(
+            text.contains("Identity-H"),
+            "Type0 Identity-H font embedded"
+        );
+        assert!(
+            text.contains("ToUnicode"),
+            "logical ToUnicode CMap embedded"
+        );
 
         let extracted = extract_text(&sample, None).expect("extract sample text");
         assert!(
@@ -3653,10 +4117,8 @@ mod template_unicode_tests {
 
     #[test]
     fn untranslated_locale_falls_back_to_identical_english() {
-        let dir = std::env::temp_dir().join(format!(
-            "paperbat-template-fallback-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("paperbat-template-fallback-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         for kind in [
             TemplateKind::Invoice,

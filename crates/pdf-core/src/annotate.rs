@@ -162,12 +162,7 @@ pub fn add_text_annotation_rich(
             && !matches!(font_family, "sans" | "serif" | "mono" | "original"))
         .then_some(font_family);
         let fb = crate::fonts::embed_unicode_fallback_text(
-            &mut doc,
-            page_id,
-            &raw_lines,
-            pref,
-            bold,
-            italic,
+            &mut doc, page_id, &raw_lines, pref, bold, italic,
         )?;
         let fk = fb.font_key.clone();
         let ff = fb.font_family.clone();
@@ -211,16 +206,13 @@ pub fn add_text_annotation_rich(
     };
     let x_pt = x_norm.clamp(0.0, 0.98) * page_w;
     let y_pt = (page_h - (y_norm.clamp(0.0, 0.98) * page_h) - eff_size * 0.90).max(8.0);
-    let align = options
-        .align
-        .as_deref()
-        .unwrap_or_else(|| {
-            if crate::rtl::is_rtl_dominant(text) {
-                "right"
-            } else {
-                "left"
-            }
-        });
+    let align = options.align.as_deref().unwrap_or_else(|| {
+        if crate::rtl::is_rtl_dominant(text) {
+            "right"
+        } else {
+            "left"
+        }
+    });
     let (px, anchor_x1) = match align {
         "center" => (x_pt, x_pt),
         "right" => (0.0, x_pt.max(page_w * 0.08)),
@@ -544,6 +536,34 @@ fn highlight_quad(
     (min_x, min_y, max_x, max_y, [ul, ur, ll, lr])
 }
 
+/// Kind of text-selection markup annotation written onto a PDF page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TextMarkupKind {
+    Highlight,
+    Underline,
+    StrikeOut,
+}
+
+impl TextMarkupKind {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "highlight" => Some(Self::Highlight),
+            "underline" => Some(Self::Underline),
+            "strikeout" | "strikethrough" | "strike" => Some(Self::StrikeOut),
+            _ => None,
+        }
+    }
+
+    pub fn pdf_subtype(self) -> &'static str {
+        match self {
+            Self::Highlight => "Highlight",
+            Self::Underline => "Underline",
+            Self::StrikeOut => "StrikeOut",
+        }
+    }
+}
+
 /// Highlight selected text with a translucent marker fill that follows the selected lines.
 ///
 /// `rects` are normalized top-left rectangles (one per selected line or line fragment, as
@@ -557,6 +577,28 @@ pub fn add_text_highlight(
     page_1based: u32,
     rects: &[NormalizedRect],
     color: RgbColor,
+    text: &str,
+    output: &Path,
+) -> Result<()> {
+    add_text_markup(
+        input,
+        page_1based,
+        rects,
+        color,
+        TextMarkupKind::Highlight,
+        text,
+        output,
+    )
+}
+
+/// Apply a standard PDF text-markup annotation (`Highlight`, `Underline`, or `StrikeOut`)
+/// following the selected line rectangles.
+pub fn add_text_markup(
+    input: &Path,
+    page_1based: u32,
+    rects: &[NormalizedRect],
+    color: RgbColor,
+    kind: TextMarkupKind,
     text: &str,
     output: &Path,
 ) -> Result<()> {
@@ -576,11 +618,10 @@ pub fn add_text_highlight(
         });
     };
 
-    let gs_name = ensure_marker_extgstate(&mut doc, page_id, TEXT_HIGHLIGHT_ALPHA)?;
     let (page_w, page_h) = displayed_size(&doc, page_id);
     let c = color.clamp();
 
-    // Displayed-space rectangles (points, y up) used for both the fill and the annotation.
+    // Displayed-space rectangles (points, y up) used for both the drawing and the annotation.
     let line_rects: Vec<(f32, f32, f32, f32)> = merged
         .iter()
         .map(|r| {
@@ -610,15 +651,15 @@ pub fn add_text_highlight(
 
     let mut annot = dictionary! {
         "Type" => "Annot",
-        "Subtype" => "Highlight",
+        "Subtype" => kind.pdf_subtype(),
         "Rect" => vec![min_x.into(), min_y.into(), max_x.into(), max_y.into()],
         "QuadPoints" => quad_points,
         "C" => vec![c.r.into(), c.g.into(), c.b.into()],
-        "CA" => TEXT_HIGHLIGHT_ALPHA,
+        "CA" => if kind == TextMarkupKind::Highlight { TEXT_HIGHLIGHT_ALPHA } else { 1.0 },
         "F" => 4i64,
         "T" => encode_pdf_text_string("Paperbat User"),
     };
-    // A plain text highlight carries the highlighted words in /Contents for other PDF tools;
+    // A plain text markup carries the selected words in /Contents for other PDF tools;
     // this private flag tells Paperbat's own Comments list to treat it as a marker rather than
     // as a comment thread.
     annot.set("PBTextMarkup", Object::Boolean(true));
@@ -629,28 +670,62 @@ pub fn add_text_highlight(
     let annot_id = doc.add_object(annot);
     let marker_tag = attach_highlight_marker(&mut doc, annot_id);
 
+    let gs_name = if kind == TextMarkupKind::Highlight {
+        Some(ensure_marker_extgstate(
+            &mut doc,
+            page_id,
+            TEXT_HIGHLIGHT_ALPHA,
+        )?)
+    } else {
+        None
+    };
+
     let mut content = begin_overlay(&doc, page_id)?;
     let ops = &mut content.operations;
-    // The fill is wrapped in a tagged marked-content block (/PBHl with /PBHlId) so removing the
-    // annotation later also strips exactly this fill from the page content.
+    // The drawing is wrapped in a tagged marked-content block (/PBHl with /PBHlId) so removing the
+    // annotation later also strips exactly this markup from the page content.
     begin_highlight_marker(ops, &marker_tag);
     ops.push(Operation::new("q", vec![]));
-    ops.push(Operation::new(
-        "gs",
-        vec![Object::Name(gs_name.into_bytes())],
-    ));
-    ops.push(Operation::new(
-        "rg",
-        vec![c.r.into(), c.g.into(), c.b.into()],
-    ));
-    for &(x_pt, y_pt, w_pt, h_pt) in &line_rects {
-        ops.push(Operation::new(
-            "re",
-            vec![x_pt.into(), y_pt.into(), w_pt.into(), h_pt.into()],
-        ));
+    match kind {
+        TextMarkupKind::Highlight => {
+            if let Some(gs) = gs_name {
+                ops.push(Operation::new("gs", vec![Object::Name(gs.into_bytes())]));
+            }
+            ops.push(Operation::new(
+                "rg",
+                vec![c.r.into(), c.g.into(), c.b.into()],
+            ));
+            for &(x_pt, y_pt, w_pt, h_pt) in &line_rects {
+                ops.push(Operation::new(
+                    "re",
+                    vec![x_pt.into(), y_pt.into(), w_pt.into(), h_pt.into()],
+                ));
+            }
+            ops.push(Operation::new("f", vec![]));
+        }
+        TextMarkupKind::Underline | TextMarkupKind::StrikeOut => {
+            ops.push(Operation::new(
+                "RG",
+                vec![c.r.into(), c.g.into(), c.b.into()],
+            ));
+            ops.push(Operation::new("J", vec![1i64.into()]));
+            for &(x_pt, y_pt, w_pt, h_pt) in &line_rects {
+                let lw = (h_pt * 0.08).clamp(0.75, 2.5);
+                let line_y = match kind {
+                    TextMarkupKind::Underline => y_pt + h_pt * 0.08,
+                    TextMarkupKind::StrikeOut => y_pt + h_pt * 0.48,
+                    TextMarkupKind::Highlight => unreachable!(),
+                };
+                ops.push(Operation::new("w", vec![lw.into()]));
+                ops.push(Operation::new("m", vec![x_pt.into(), line_y.into()]));
+                ops.push(Operation::new(
+                    "l",
+                    vec![(x_pt + w_pt).into(), line_y.into()],
+                ));
+                ops.push(Operation::new("S", vec![]));
+            }
+        }
     }
-    // One fill for all lines of the selection; the extra q/Q keeps the alpha state local.
-    ops.push(Operation::new("f", vec![]));
     ops.push(Operation::new("Q", vec![]));
     ops.push(Operation::new("EMC", vec![]));
     ops.push(Operation::new("Q", vec![]));

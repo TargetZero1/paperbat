@@ -18,6 +18,7 @@ use lopdf::{
     Dictionary, Document, Object, ObjectId, Stream,
     content::{Content, Operation},
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
@@ -149,9 +150,17 @@ impl State {
     }
 }
 
+fn contains_any(regions: &[Rect], inner: Rect) -> bool {
+    regions.iter().any(|&r| contains(r, inner))
+}
+
+fn overlaps_any(regions: &[Rect], target: Rect) -> bool {
+    regions.iter().any(|&r| overlaps(r, target))
+}
+
 struct Scrubber<'a> {
     doc: &'a Document,
-    region: Rect,
+    regions: Vec<Rect>,
     next_id: u32,
     new_objects: Vec<(ObjectId, Object)>,
     /// XObjects at least one of whose drawings was dropped or rewritten.
@@ -175,7 +184,7 @@ impl Scrubber<'_> {
             if let Some(Ok(dict)) = resolve_obj(doc, value).map(Object::as_dict) {
                 let key = String::from_utf8_lossy(name);
                 fonts.insert(name.clone(), FontMetrics::from_dict(doc, dict, &key));
-                if let Ok(enc) = dict.get_font_encoding(doc) {
+                if let Some(enc) = crate::text_encoding::font_text_encoding(doc, dict) {
                     encodings.insert(name.clone(), enc);
                 }
             }
@@ -274,7 +283,7 @@ impl Scrubber<'_> {
                     }
                     let metrics = fonts.get(&st.font).unwrap_or(&default_font);
                     let (bbox, advance) = text_extent(&op, encodings.get(&st.font), metrics, &st);
-                    let hit = overlaps(transformed_bbox(mat_mul(st.ctm, tm), bbox), self.region);
+                    let hit = overlaps_any(&self.regions, transformed_bbox(mat_mul(st.ctm, tm), bbox));
                     tm = mat_mul(tm, [1.0, 0.0, 0.0, 1.0, advance, 0.0]);
                     if hit {
                         changed = true;
@@ -284,7 +293,7 @@ impl Scrubber<'_> {
                 }
                 "BI" => {
                     let bbox = transformed_bbox(st.ctm, [0.0, 0.0, 1.0, 1.0]);
-                    if overlaps(bbox, self.region) {
+                    if overlaps_any(&self.regions, bbox) {
                         changed = true;
                         continue;
                     }
@@ -317,9 +326,9 @@ impl Scrubber<'_> {
                                     op.operands = vec![Object::Name(new_name)];
                                 }
                             }
-                        } else if overlaps(
+                        } else if overlaps_any(
+                            &self.regions,
                             transformed_bbox(st.ctm, [0.0, 0.0, 1.0, 1.0]),
-                            self.region,
                         ) {
                             changed = true;
                             self.replaced.insert(id);
@@ -360,7 +369,7 @@ impl Scrubber<'_> {
                     if let Some((start, bbox)) = current
                         && !clips
                         && op.operator != "n"
-                        && contains(self.region, bbox)
+                        && contains_any(&self.regions, bbox)
                     {
                         changed = true;
                         out.truncate(start);
@@ -401,7 +410,7 @@ impl Scrubber<'_> {
         let mut inner = st.clone();
         inner.ctm = mat_mul(st.ctm, matrix_entry(self.doc, &stream.dict));
         if let Some(bbox) = rect_entry(self.doc, &stream.dict, b"BBox")
-            && !overlaps(transformed_bbox(inner.ctm, bbox), self.region)
+            && !overlaps_any(&self.regions, transformed_bbox(inner.ctm, bbox))
         {
             return FormResult::Untouched;
         }
@@ -456,7 +465,7 @@ enum FormResult {
 /// Conservative text-space bounding box of a text operator, plus its horizontal advance.
 fn text_extent(
     op: &Operation,
-    encoding: Option<&lopdf::Encoding<'_>>,
+    encoding: Option<&crate::text_encoding::TextEncoding<'_>>,
     metrics: &FontMetrics,
     st: &State,
 ) -> (Rect, f32) {
@@ -577,7 +586,7 @@ pub(crate) fn delete_undrawn_xobjects(
 
 /// Remove the annotations touching the region together with their pop-ups, replies and, for form
 /// widgets, the field value (which is stored separately from what is drawn on the page).
-fn remove_annotations(doc: &mut Document, page_id: ObjectId, region: Rect) -> Result<()> {
+fn remove_annotations(doc: &mut Document, page_id: ObjectId, regions: &[Rect]) -> Result<()> {
     let annots: Vec<Object> = doc
         .get_object(page_id)?
         .as_dict()?
@@ -605,7 +614,7 @@ fn remove_annotations(doc: &mut Document, page_id: ObjectId, region: Rect) -> Re
                     .is_ok_and(|id| removed.contains(&id))
             });
             // An unreadable /Rect counts as a hit.
-            let hit = rect_entry(doc, dict, b"Rect").is_none_or(|r| overlaps(r, region));
+            let hit = rect_entry(doc, dict, b"Rect").is_none_or(|r| overlaps_any(regions, r));
             if keep[i] && (hit || linked) {
                 keep[i] = false;
                 removed.extend(annot.as_reference().ok());
@@ -720,6 +729,101 @@ fn remove_text_copies(doc: &mut Document, page_id: ObjectId, resources: &mut Dic
     }
 }
 
+/// Scrub and paint opaque black boxes for one or more normalized regions on a single page.
+/// Returns the IDs of any replaced XObjects so the caller can prune unreferenced ones once.
+fn redact_regions_on_page(
+    doc: &mut Document,
+    page_id: ObjectId,
+    rects: &[NormalizedRect],
+) -> Result<HashSet<ObjectId>> {
+    if rects.is_empty() {
+        return Ok(HashSet::new());
+    }
+    for rect in rects {
+        if ![rect.x, rect.y, rect.width, rect.height]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            return Err(PdfError::InvalidInput("Invalid redaction area".into()));
+        }
+    }
+    let visible = page_visible_box(doc, page_id);
+    let rotation = page_rotation(doc, page_id);
+    let pad = 0.002 * (visible[2] - visible[0]).max(visible[3] - visible[1]);
+    let mut black_boxes = Vec::with_capacity(rects.len());
+    let mut regions = Vec::with_capacity(rects.len());
+    for rect in rects {
+        let nx = rect.x.clamp(0.0, 1.0);
+        let ny = rect.y.clamp(0.0, 1.0);
+        let nw = rect.width.clamp(0.005, 1.0).min(1.0 - nx);
+        let nh = rect.height.clamp(0.005, 1.0).min(1.0 - ny);
+        let black_box = norm_rect_to_pdf(nx, ny, nw, nh, visible, rotation);
+        black_boxes.push(black_box);
+        regions.push([
+            black_box[0] - pad,
+            black_box[1] - pad,
+            black_box[2] + pad,
+            black_box[3] + pad,
+        ]);
+    }
+
+    let mut resources = page_resources(doc, page_id);
+    let ops = page_operations(doc, page_id)?;
+    let mut scrubber = Scrubber {
+        doc,
+        regions: regions.clone(),
+        next_id: doc.max_id + 1,
+        new_objects: Vec::new(),
+        replaced: HashSet::new(),
+    };
+    let (kept, _) = scrubber.scrub(ops, &mut resources, State::new(), 0)?;
+    let (replaced, new_objects) = (scrubber.replaced, scrubber.new_objects);
+    for (id, object) in new_objects {
+        doc.max_id = doc.max_id.max(id.0);
+        doc.objects.insert(id, object);
+    }
+
+    remove_annotations(doc, page_id, &regions)?;
+    remove_text_copies(doc, page_id, &mut resources);
+
+    // The original content runs inside q/Q so that no leftover state can move or recolour the boxes.
+    let mut operations = Vec::with_capacity(kept.len() + 4 + black_boxes.len() * 2);
+    operations.push(Operation::new("q", vec![]));
+    operations.extend(kept);
+    operations.push(Operation::new("Q", vec![]));
+    operations.push(Operation::new("q", vec![]));
+    operations.push(Operation::new(
+        "rg",
+        vec![0.0.into(), 0.0.into(), 0.0.into()],
+    ));
+    for black_box in black_boxes {
+        operations.push(Operation::new(
+            "re",
+            vec![
+                black_box[0].into(),
+                black_box[1].into(),
+                (black_box[2] - black_box[0]).into(),
+                (black_box[3] - black_box[1]).into(),
+            ],
+        ));
+        operations.push(Operation::new("f", vec![]));
+    }
+    operations.push(Operation::new("Q", vec![]));
+
+    // Always a new stream: `change_page_content` leaves the old ones in the file when the page
+    // has several, and would alter other pages when a stream is shared.
+    let mut stream = Stream::new(Dictionary::new(), Content { operations }.encode()?);
+    let _ = stream.compress();
+    let content_id = doc.add_object(stream);
+    let page = doc.get_object_mut(page_id)?.as_dict_mut()?;
+    page.set("Contents", Object::Reference(content_id));
+    page.set("Resources", Object::Dictionary(resources));
+    for key in [b"Thumb".as_slice(), b"PieceInfo", b"Metadata"] {
+        page.remove(key);
+    }
+    Ok(replaced)
+}
+
 /// Permanently redact a region of a page: removes the text, images, contained vector paths and
 /// annotations under it (also inside Form XObjects), then paints an opaque black box.
 pub fn add_redact_rect(
@@ -742,81 +846,517 @@ pub fn add_redact_rect(
         });
     };
 
-    if ![rect.x, rect.y, rect.width, rect.height]
-        .iter()
-        .all(|v| v.is_finite())
-    {
-        return Err(PdfError::InvalidInput("Invalid redaction area".into()));
-    }
-    let nx = rect.x.clamp(0.0, 1.0);
-    let ny = rect.y.clamp(0.0, 1.0);
-    let nw = rect.width.clamp(0.01, 1.0).min(1.0 - nx);
-    let nh = rect.height.clamp(0.01, 1.0).min(1.0 - ny);
-    let visible = page_visible_box(&doc, page_id);
-    let rotation = page_rotation(&doc, page_id);
-    let black_box = norm_rect_to_pdf(nx, ny, nw, nh, visible, rotation);
-    let pad = 0.002 * (visible[2] - visible[0]).max(visible[3] - visible[1]);
-    let region = [
-        black_box[0] - pad,
-        black_box[1] - pad,
-        black_box[2] + pad,
-        black_box[3] + pad,
-    ];
-
-    let mut resources = page_resources(&doc, page_id);
-    let ops = page_operations(&doc, page_id)?;
-    let mut scrubber = Scrubber {
-        doc: &doc,
-        region,
-        next_id: doc.max_id + 1,
-        new_objects: Vec::new(),
-        replaced: HashSet::new(),
-    };
-    let (kept, _) = scrubber.scrub(ops, &mut resources, State::new(), 0)?;
-    let (replaced, new_objects) = (scrubber.replaced, scrubber.new_objects);
-    for (id, object) in new_objects {
-        doc.max_id = doc.max_id.max(id.0);
-        doc.objects.insert(id, object);
-    }
-
-    remove_annotations(&mut doc, page_id, region)?;
-    remove_text_copies(&mut doc, page_id, &mut resources);
-
-    // The original content runs inside q/Q so that no leftover state can move or recolour the box.
-    let mut operations = Vec::with_capacity(kept.len() + 7);
-    operations.push(Operation::new("q", vec![]));
-    operations.extend(kept);
-    operations.push(Operation::new("Q", vec![]));
-    operations.push(Operation::new("q", vec![]));
-    operations.push(Operation::new(
-        "rg",
-        vec![0.0.into(), 0.0.into(), 0.0.into()],
-    ));
-    operations.push(Operation::new(
-        "re",
-        vec![
-            black_box[0].into(),
-            black_box[1].into(),
-            (black_box[2] - black_box[0]).into(),
-            (black_box[3] - black_box[1]).into(),
-        ],
-    ));
-    operations.push(Operation::new("f", vec![]));
-    operations.push(Operation::new("Q", vec![]));
-
-    // Always a new stream: `change_page_content` leaves the old ones in the file when the page
-    // has several, and would alter other pages when a stream is shared.
-    let mut stream = Stream::new(Dictionary::new(), Content { operations }.encode()?);
-    let _ = stream.compress();
-    let content_id = doc.add_object(stream);
-    let page = doc.get_object_mut(page_id)?.as_dict_mut()?;
-    page.set("Contents", Object::Reference(content_id));
-    page.set("Resources", Object::Dictionary(resources));
-    for key in [b"Thumb".as_slice(), b"PieceInfo", b"Metadata"] {
-        page.remove(key);
-    }
-
+    let replaced = redact_regions_on_page(&mut doc, page_id, &[rect])?;
     delete_undrawn_xobjects(&mut doc, &replaced)?;
     doc.prune_objects();
     crate::save_doc_atomic(&mut doc, output)
+}
+
+/// Built-in offline PII pattern presets for automated redaction.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum RedactPreset {
+    Email,
+    Phone,
+    CreditCard,
+    Ssn,
+    Ipv4,
+}
+
+impl RedactPreset {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "email" => Some(Self::Email),
+            "phone" => Some(Self::Phone),
+            "credit-card" | "credit_card" | "card" => Some(Self::CreditCard),
+            "ssn" => Some(Self::Ssn),
+            "ipv4" | "ip" => Some(Self::Ipv4),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Email => "email",
+            Self::Phone => "phone",
+            Self::CreditCard => "credit-card",
+            Self::Ssn => "ssn",
+            Self::Ipv4 => "ipv4",
+        }
+    }
+}
+
+/// Summary returned by `redact_text_patterns`. Samples are masked so raw PII is not echoed.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PatternRedactReport {
+    pub matches_redacted: usize,
+    pub pages_affected: usize,
+    pub matched_samples: Vec<String>,
+}
+
+fn is_email_local(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+}
+
+fn is_email_domain(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
+}
+
+fn find_emails(s: &str) -> Vec<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'@' {
+            let mut start = i;
+            while start > 0 && is_email_local(bytes[start - 1]) {
+                start -= 1;
+            }
+            let mut end = i + 1;
+            while end < bytes.len() && is_email_domain(bytes[end]) {
+                end += 1;
+            }
+            while start < i && bytes[start] == b'.' {
+                start += 1;
+            }
+            while end > i + 1 && (bytes[end - 1] == b'.' || bytes[end - 1] == b'-') {
+                end -= 1;
+            }
+            let local = &bytes[start..i];
+            let domain = &bytes[i + 1..end];
+            if !local.is_empty()
+                && let Some(dot) = domain.iter().rposition(|&b| b == b'.')
+                && dot > 0
+                && domain[dot + 1..].len() >= 2
+                && domain[dot + 1..].iter().all(u8::is_ascii_alphabetic)
+            {
+                out.push((start, end));
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn luhn_valid(digits: &[u8]) -> bool {
+    let mut sum = 0u32;
+    let mut double = false;
+    for &d in digits.iter().rev() {
+        let mut v = u32::from(d);
+        if double {
+            v *= 2;
+            if v > 9 {
+                v -= 9;
+            }
+        }
+        sum += v;
+        double = !double;
+    }
+    sum.is_multiple_of(10)
+}
+
+fn find_credit_cards(s: &str) -> Vec<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit()
+            || (i > 0 && bytes[i - 1].is_ascii_alphanumeric())
+        {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        let mut digits = Vec::with_capacity(20);
+        let mut prev_sep = false;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if b.is_ascii_digit() {
+                digits.push(b - b'0');
+                prev_sep = false;
+                j += 1;
+            } else if matches!(b, b' ' | b'-') && !prev_sep && j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit() {
+                prev_sep = true;
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        let right_ok = j == bytes.len() || !bytes[j].is_ascii_alphanumeric();
+        if right_ok && (13..=19).contains(&digits.len()) && luhn_valid(&digits) {
+            out.push((i, j));
+            i = j;
+        } else {
+            i = j.max(i + 1);
+        }
+    }
+    out
+}
+
+fn find_ssns(s: &str) -> Vec<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    if bytes.len() < 11 {
+        return out;
+    }
+    let mut i = 0;
+    while i + 11 <= bytes.len() {
+        let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        let right_ok = i + 11 == bytes.len() || !bytes[i + 11].is_ascii_alphanumeric();
+        let shape_ok = bytes[i + 3] == b'-'
+            && bytes[i + 6] == b'-'
+            && bytes[i..i + 3].iter().all(u8::is_ascii_digit)
+            && bytes[i + 4..i + 6].iter().all(u8::is_ascii_digit)
+            && bytes[i + 7..i + 11].iter().all(u8::is_ascii_digit);
+        if left_ok && right_ok && shape_ok {
+            let area: u32 = std::str::from_utf8(&bytes[i..i + 3])
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let group = &bytes[i + 4..i + 6];
+            let serial = &bytes[i + 7..i + 11];
+            if area != 0 && area != 666 && area < 900 && group != b"00" && serial != b"0000" {
+                out.push((i, i + 11));
+                i += 11;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn find_ipv4s(s: &str) -> Vec<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let left_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'.');
+        let mut j = i;
+        let mut parts = 0usize;
+        let mut valid = true;
+        while parts < 4 {
+            let start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let len = j - start;
+            if len == 0 || len > 3 {
+                valid = false;
+                break;
+            }
+            let octet: u32 = std::str::from_utf8(&bytes[start..j])
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(999);
+            if octet > 255 {
+                valid = false;
+                break;
+            }
+            parts += 1;
+            if parts < 4 {
+                if j < bytes.len() && bytes[j] == b'.' {
+                    j += 1;
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        let right_ok = j == bytes.len() || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'.');
+        if left_ok && right_ok && valid && parts == 4 {
+            out.push((i, j));
+            i = j;
+        } else {
+            i = j.max(i + 1);
+        }
+    }
+    out
+}
+
+fn ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
+    a.0 < b.1 && b.0 < a.1
+}
+
+fn find_phones(s: &str, excluded: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let starts_phone = bytes[i].is_ascii_digit() || bytes[i] == b'+' || bytes[i] == b'(';
+        if !starts_phone || (i > 0 && bytes[i - 1].is_ascii_alphanumeric()) {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        let mut digit_count = 0usize;
+        let mut has_sep = false;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if b.is_ascii_digit() {
+                digit_count += 1;
+                j += 1;
+            } else if matches!(b, b' ' | b'-' | b'.' | b'(' | b')' | b'+') {
+                if j == i && !matches!(b, b'+' | b'(') {
+                    break;
+                }
+                if matches!(b, b' ' | b'-' | b'.' | b'(' | b')') {
+                    has_sep = true;
+                }
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        let mut end = j;
+        while end > i && matches!(bytes[end - 1], b' ' | b'-' | b'.' | b'+') {
+            end -= 1;
+        }
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        let has_plus = bytes[i] == b'+';
+        let range = (i, end);
+        if right_ok
+            && (10..=15).contains(&digit_count)
+            && (has_sep || has_plus)
+            && !excluded.iter().any(|&ex| ranges_overlap(ex, range))
+            && !out.iter().any(|&ex: &(usize, usize)| ranges_overlap(ex, range))
+        {
+            out.push(range);
+            i = end.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn find_custom_terms(s: &str, terms: &[String], case_sensitive: bool) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    if case_sensitive {
+        for term in terms {
+            let needle = term.trim();
+            if needle.is_empty() {
+                continue;
+            }
+            let mut from = 0;
+            while let Some(pos) = s[from..].find(needle) {
+                let start = from + pos;
+                let end = start + needle.len();
+                out.push((start, end));
+                from = end;
+            }
+        }
+        return out;
+    }
+
+    // Build lowered string alongside byte offset mapping back into `s`.
+    let mut lowered = String::with_capacity(s.len());
+    let mut char_bounds: Vec<(usize, usize)> = Vec::new();
+    for (orig_start, ch) in s.char_indices() {
+        let orig_end = orig_start + ch.len_utf8();
+        for lch in ch.to_lowercase() {
+            let ls = lowered.len();
+            lowered.push(lch);
+            char_bounds.push((ls, orig_start));
+            let _ = orig_end;
+        }
+    }
+    let map_byte = |lpos: usize, is_end: bool| -> usize {
+        if lpos == 0 {
+            return 0;
+        }
+        if lpos >= lowered.len() {
+            return s.len();
+        }
+        if is_end {
+            for &(ls, orig_start) in &char_bounds {
+                if ls == lpos {
+                    return orig_start;
+                }
+                if ls > lpos {
+                    return orig_start;
+                }
+            }
+            s.len()
+        } else {
+            char_bounds
+                .iter()
+                .rev()
+                .find(|&&(ls, _)| ls <= lpos)
+                .map(|&(_, orig_start)| orig_start)
+                .unwrap_or(0)
+        }
+    };
+    for term in terms {
+        let needle = term.trim().to_lowercase();
+        if needle.is_empty() {
+            continue;
+        }
+        let mut from = 0;
+        while let Some(pos) = lowered[from..].find(&needle) {
+            let ls = from + pos;
+            let le = ls + needle.len();
+            out.push((map_byte(ls, false), map_byte(le, true)));
+            from = le;
+        }
+    }
+    out
+}
+
+fn find_line_pattern_matches(
+    text: &str,
+    presets: &[RedactPreset],
+    custom_terms: &[String],
+    case_sensitive: bool,
+) -> Vec<(usize, usize, String)> {
+    let mut matches: Vec<(usize, usize, String)> = Vec::new();
+    let mut reserved: Vec<(usize, usize)> = Vec::new();
+
+    if presets.contains(&RedactPreset::Email) {
+        for r in find_emails(text) {
+            reserved.push(r);
+            matches.push((r.0, r.1, "email".to_string()));
+        }
+    }
+    if presets.contains(&RedactPreset::CreditCard) {
+        for r in find_credit_cards(text) {
+            reserved.push(r);
+            matches.push((r.0, r.1, "credit-card".to_string()));
+        }
+    }
+    if presets.contains(&RedactPreset::Ssn) {
+        for r in find_ssns(text) {
+            reserved.push(r);
+            matches.push((r.0, r.1, "ssn".to_string()));
+        }
+    }
+    if presets.contains(&RedactPreset::Ipv4) {
+        for r in find_ipv4s(text) {
+            reserved.push(r);
+            matches.push((r.0, r.1, "ipv4".to_string()));
+        }
+    }
+    if presets.contains(&RedactPreset::Phone) {
+        for r in find_phones(text, &reserved) {
+            matches.push((r.0, r.1, "phone".to_string()));
+        }
+    }
+    if !custom_terms.is_empty() {
+        for r in find_custom_terms(text, custom_terms, case_sensitive) {
+            matches.push((r.0, r.1, "custom".to_string()));
+        }
+    }
+    matches.sort_by_key(|m| (m.0, m.1));
+    // Deduplicate identical/overlapping ranges keeping the first match label.
+    let mut deduped: Vec<(usize, usize, String)> = Vec::new();
+    for m in matches {
+        if deduped
+            .iter()
+            .any(|d| ranges_overlap((d.0, d.1), (m.0, m.1)))
+        {
+            continue;
+        }
+        deduped.push(m);
+    }
+    deduped
+}
+
+/// Automatically detect and permanently redact sensitive text patterns (emails, phone numbers,
+/// Luhn-validated credit cards, SSNs, IPv4 addresses, and custom strings) fully offline.
+pub fn redact_text_patterns(
+    input: &Path,
+    presets: &[RedactPreset],
+    custom_terms: &[String],
+    case_sensitive: bool,
+    pages: Option<&[u32]>,
+    output: &Path,
+) -> Result<PatternRedactReport> {
+    let has_custom = custom_terms.iter().any(|t| !t.trim().is_empty());
+    if presets.is_empty() && !has_custom {
+        return Err(PdfError::InvalidInput(
+            "Provide at least one redaction preset or custom search term".into(),
+        ));
+    }
+
+    let mut doc = crate::load::document(input)?;
+    if doc.is_encrypted() {
+        return Err(PdfError::InvalidInput(
+            "Document is password-protected; unlock it before redacting".into(),
+        ));
+    }
+    let page_map = doc.get_pages();
+    let total = page_map.len() as u32;
+    let target_pages: Vec<u32> = match pages {
+        Some(list) => {
+            for &p in list {
+                if p == 0 || p > total {
+                    return Err(PdfError::PageOutOfRange { page: p, total });
+                }
+            }
+            list.to_vec()
+        }
+        None => (1..=total).collect(),
+    };
+
+    let mut pending_by_page: Vec<(u32, ObjectId, Vec<NormalizedRect>)> = Vec::new();
+    let mut matches_redacted = 0usize;
+    let mut matched_samples = Vec::new();
+
+    for page_num in target_pages {
+        let Some(&page_id) = page_map.get(&page_num) else {
+            continue;
+        };
+        let content = crate::edit_in_place::inspect_page_elements_in_doc(&doc, page_num)?;
+        let mut rects = Vec::new();
+        for block in &content.text_blocks {
+            let total_chars = block.text.chars().count().max(1) as f32;
+            let found =
+                find_line_pattern_matches(&block.text, presets, custom_terms, case_sensitive);
+            for (start, end, label) in found {
+                let start_chars = block.text[..start].chars().count() as f32;
+                let end_chars = block.text[..end].chars().count() as f32;
+                let pad_x = 0.003f32;
+                let raw_x = block.x + block.width * (start_chars / total_chars) - pad_x;
+                let raw_right = block.x + block.width * (end_chars / total_chars) + pad_x;
+                let x = raw_x.clamp(0.0, 1.0);
+                let width = (raw_right.clamp(0.0, 1.0) - x).max(0.005);
+                rects.push(NormalizedRect {
+                    x,
+                    y: block.y.clamp(0.0, 1.0),
+                    width,
+                    height: block.height.clamp(0.005, 1.0),
+                });
+                matches_redacted += 1;
+                if matched_samples.len() < 20 {
+                    matched_samples.push(format!("{label} (page {page_num})"));
+                }
+            }
+        }
+        if !rects.is_empty() {
+            pending_by_page.push((page_num, page_id, rects));
+        }
+    }
+
+    let pages_affected = pending_by_page.len();
+    if pages_affected > 0 {
+        let mut replaced = HashSet::new();
+        for (_, page_id, rects) in pending_by_page {
+            replaced.extend(redact_regions_on_page(&mut doc, page_id, &rects)?);
+        }
+        delete_undrawn_xobjects(&mut doc, &replaced)?;
+        doc.prune_objects();
+    }
+
+    crate::save_doc_atomic(&mut doc, output)?;
+    Ok(PatternRedactReport {
+        matches_redacted,
+        pages_affected,
+        matched_samples,
+    })
 }

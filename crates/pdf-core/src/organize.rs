@@ -1550,6 +1550,216 @@ pub fn rotate_pages(
     reorder_and_transform(input, &transforms, output)
 }
 
+/// Standard paper sizes in PDF points (1/72 inch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PageSizePreset {
+    A3,
+    A4,
+    A5,
+    Letter,
+    Legal,
+    Tabloid,
+}
+
+impl PageSizePreset {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "a3" => Some(Self::A3),
+            "a4" => Some(Self::A4),
+            "a5" => Some(Self::A5),
+            "letter" | "us-letter" => Some(Self::Letter),
+            "legal" | "us-legal" => Some(Self::Legal),
+            "tabloid" | "ledger" => Some(Self::Tabloid),
+            _ => None,
+        }
+    }
+
+    pub fn points(self) -> (f32, f32) {
+        match self {
+            Self::A3 => (841.89, 1190.55),
+            Self::A4 => (595.28, 841.89),
+            Self::A5 => (419.53, 595.28),
+            Self::Letter => (612.0, 792.0),
+            Self::Legal => (612.0, 1008.0),
+            Self::Tabloid => (792.0, 1224.0),
+        }
+    }
+}
+
+fn page_box_or_inherited(doc: &Document, page_id: ObjectId, key: &[u8]) -> Option<[f32; 4]> {
+    let mut cur = Some(page_id);
+    let mut depth = 0;
+    while let Some(id) = cur {
+        if depth > 32 {
+            break;
+        }
+        depth += 1;
+        let dict = doc.get_object(id).ok()?.as_dict().ok()?;
+        if let Ok(obj) = dict.get(key) {
+            let resolved = match obj {
+                Object::Reference(r) => doc.get_object(*r).ok(),
+                other => Some(other),
+            };
+            if let Some(Object::Array(arr)) = resolved
+                && arr.len() == 4
+            {
+                let vals: Vec<f32> = arr
+                    .iter()
+                    .filter_map(|o| match o {
+                        Object::Real(f) => Some(*f as f32),
+                        Object::Integer(i) => Some(*i as f32),
+                        _ => None,
+                    })
+                    .collect();
+                if vals.len() == 4 {
+                    return Some([vals[0], vals[1], vals[2], vals[3]]);
+                }
+            }
+        }
+        cur = dict.get(b"Parent").ok().and_then(|o| o.as_reference().ok());
+    }
+    None
+}
+
+/// Resize selected pages (or all pages when `target_pages` is `None`) to exact dimensions in
+/// PDF points, optionally scaling and centering page content uniformly to preserve aspect ratio.
+pub fn resize_pages(
+    input: &Path,
+    target_pages: Option<&[u32]>,
+    target_width_pt: f32,
+    target_height_pt: f32,
+    scale_content: bool,
+    output: &Path,
+) -> Result<usize> {
+    if !target_width_pt.is_finite()
+        || !target_height_pt.is_finite()
+        || !(36.0..=14400.0).contains(&target_width_pt)
+        || !(36.0..=14400.0).contains(&target_height_pt)
+    {
+        return Err(PdfError::InvalidInput(format!(
+            "Page dimensions must be between 36 and 14400 points (got {target_width_pt}x{target_height_pt})"
+        )));
+    }
+
+    let mut doc = crate::load::document(input)?;
+    let pages = doc.get_pages();
+    let total = pages.len() as u32;
+    let selected: Vec<u32> = match target_pages {
+        Some(list) if !list.is_empty() => {
+            for &p in list {
+                if p == 0 || p > total {
+                    return Err(PdfError::PageOutOfRange { page: p, total });
+                }
+            }
+            list.to_vec()
+        }
+        _ => pages.keys().copied().collect(),
+    };
+
+    let mut seen = HashSet::new();
+    let mut resized = 0usize;
+    for page_num in selected {
+        if !seen.insert(page_num) {
+            continue;
+        }
+        let Some(&page_id) = pages.get(&page_num) else {
+            continue;
+        };
+        let old_box = page_box_or_inherited(&doc, page_id, b"CropBox")
+            .or_else(|| page_box_or_inherited(&doc, page_id, b"MediaBox"))
+            .unwrap_or([0.0, 0.0, 612.0, 792.0]);
+        let old_x0 = old_box[0].min(old_box[2]);
+        let old_y0 = old_box[1].min(old_box[3]);
+        let old_w = (old_box[2] - old_box[0]).abs().max(1.0);
+        let old_h = (old_box[3] - old_box[1]).abs().max(1.0);
+
+        if scale_content {
+            let s = (target_width_pt / old_w).min(target_height_pt / old_h);
+            let tx = (target_width_pt - old_w * s) * 0.5 - old_x0 * s;
+            let ty = (target_height_pt - old_h * s) * 0.5 - old_y0 * s;
+
+            let mut content = doc.get_and_decode_page_content(page_id)?;
+            let mut ops = Vec::with_capacity(content.operations.len() + 3);
+            ops.push(lopdf::content::Operation::new("q", vec![]));
+            ops.push(lopdf::content::Operation::new(
+                "cm",
+                vec![
+                    s.into(),
+                    0.0f32.into(),
+                    0.0f32.into(),
+                    s.into(),
+                    tx.into(),
+                    ty.into(),
+                ],
+            ));
+            ops.append(&mut content.operations);
+            ops.push(lopdf::content::Operation::new("Q", vec![]));
+            content.operations = ops;
+            doc.change_page_content(page_id, content.encode()?)?;
+
+            // Keep annotation rectangles aligned with the uniformly scaled page content.
+            let annot_ids: Vec<ObjectId> = doc
+                .get_object(page_id)
+                .ok()
+                .and_then(|o| o.as_dict().ok())
+                .and_then(|pd| pd.get(b"Annots").ok())
+                .and_then(|a| match a {
+                    Object::Reference(r) => doc.get_object(*r).ok(),
+                    other => Some(other),
+                })
+                .and_then(|o| o.as_array().ok())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| item.as_reference().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for aid in annot_ids {
+                if let Ok(ad) = doc.get_object_mut(aid).and_then(Object::as_dict_mut)
+                    && let Ok(Object::Array(rect)) = ad.get(b"Rect")
+                    && rect.len() == 4
+                {
+                    let vals: Vec<f32> = rect
+                        .iter()
+                        .filter_map(|o| match o {
+                            Object::Real(f) => Some(*f as f32),
+                            Object::Integer(i) => Some(*i as f32),
+                            _ => None,
+                        })
+                        .collect();
+                    if vals.len() == 4 {
+                        ad.set(
+                            "Rect",
+                            vec![
+                                (vals[0] * s + tx).into(),
+                                (vals[1] * s + ty).into(),
+                                (vals[2] * s + tx).into(),
+                                (vals[3] * s + ty).into(),
+                            ],
+                        );
+                    }
+                }
+            }
+        }
+
+        let new_box = vec![
+            0.0f32.into(),
+            0.0f32.into(),
+            target_width_pt.into(),
+            target_height_pt.into(),
+        ];
+        if let Ok(pd) = doc.get_object_mut(page_id).and_then(Object::as_dict_mut) {
+            pd.set("MediaBox", new_box);
+            pd.remove(b"CropBox");
+        }
+        resized += 1;
+    }
+
+    crate::save_doc_atomic(&mut doc, output)?;
+    Ok(resized)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
