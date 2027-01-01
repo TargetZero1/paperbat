@@ -139,7 +139,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 
 - **Opt-in in-place updates:** Paperbat never phones home unless you click **Check for Updates** or turn on the startup check toggle in **Settings -> Updates & Privacy** (off by default). It contacts only `github.com/TargetZero1/paperbat`, verifies `SHA256SUMS.txt` before applying any update, upgrades NSIS/MSI installs in place without a setup wizard, and waits for unsaved documents before restarting.
 - **Portable mode:** `Paperbat-Portable.exe` runs directly from any folder or USB drive with zero installation required.
-- **macOS:** Native macOS window styling, expanded menu bar, and trackpad pinch-to-zoom are already in the codebase. Prebuilt `.dmg` releases for Apple Silicon and Intel are tracked in [#15](https://github.com/TargetZero1/paperbat/issues/15). Until a Mac release host is wired up, build locally with [`scripts/build-macos.sh`](scripts/build-macos.sh), which detects `arm64` and `x86_64` automatically and refuses Rosetta shells.
+- **macOS:** Native macOS window styling, expanded menu bar, and trackpad pinch-to-zoom are available. The release workflow builds CLI archives and desktop `.dmg` artifacts for Apple Silicon (`aarch64`) and Intel (`x86_64`). Releases are currently published through manual workflow dispatch; automatic tag publishing remains disabled. See [#15](https://github.com/TargetZero1/paperbat/issues/15).
 - **Other Linux / Windows manifests:** Chocolatey, AUR, and Flatpak definitions live in [`packaging/`](packaging/).
 
 </details>
