@@ -175,6 +175,81 @@ jobs:
           PathtoPublish: '$(Build.ArtifactStagingDirectory)/signed-windows'
           ArtifactName: 'signed-windows'
 
+  - job: BuildWindowsArm64
+    displayName: Build native Windows ARM64 CLI and desktop artifacts
+    pool:
+      vmImage: 'windows-latest'
+    timeoutInMinutes: 180
+    steps:
+      - checkout: self
+        clean: true
+
+      - pwsh: |
+          $ErrorActionPreference = 'Stop'
+          $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+            if (Test-Path (Join-Path $cargoBin 'rustup.exe')) {
+              $env:PATH = "$cargoBin;$env:PATH"
+            } else {
+              $installer = Join-Path $env:TEMP 'rustup-init.exe'
+              Invoke-WebRequest 'https://win.rustup.rs/x86_64' -OutFile $installer
+              & $installer -y --default-toolchain stable --profile minimal
+              $env:PATH = "$cargoBin;$env:PATH"
+            }
+          }
+          Write-Host "##vso[task.prependpath]$cargoBin"
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-pc-windows-msvc wasm32-unknown-unknown
+          rustc --version
+          cargo --version
+        displayName: Ensure Rust stable and Windows ARM64 target
+
+      - pwsh: |
+          $ErrorActionPreference = 'Stop'
+          $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+          New-Item -ItemType Directory -Force -Path $cargoBin | Out-Null
+
+          $tzip = Join-Path $env:TEMP 'trunk.zip'
+          Invoke-WebRequest 'https://github.com/trunk-rs/trunk/releases/download/v0.22.2/trunk-x86_64-pc-windows-msvc.zip' -OutFile $tzip
+          Expand-Archive $tzip $cargoBin -Force
+
+          $czip = Join-Path $env:TEMP 'cargo-tauri.zip'
+          Invoke-WebRequest 'https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.0/cargo-tauri-x86_64-pc-windows-msvc.zip' -OutFile $czip
+          Expand-Archive $czip $cargoBin -Force
+
+          trunk --version
+          cargo tauri --version
+        displayName: Install pinned trunk and cargo-tauri
+
+      - pwsh: |
+          $ErrorActionPreference = 'Stop'
+          $env:RUSTFLAGS = '--remap-path-prefix=$(Build.SourcesDirectory)=/paperbat'
+          cargo build --locked --release --target aarch64-pc-windows-msvc -p paperbat-cli
+        displayName: Build native Windows ARM64 CLI and MCP server
+
+      - pwsh: |
+          $ErrorActionPreference = 'Stop'
+          $env:RUSTFLAGS = '--remap-path-prefix=$(Build.SourcesDirectory)=/paperbat'
+          cargo tauri build --no-bundle --target aarch64-pc-windows-msvc -- --locked
+        workingDirectory: apps/desktop/src-tauri
+        displayName: Build native Windows ARM64 desktop executable
+
+      - pwsh: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path '$(Build.ArtifactStagingDirectory)' 'windows-arm64'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item 'target\aarch64-pc-windows-msvc\release\paperbat.exe' (Join-Path $stage 'paperbat-cli-arm64.exe') -Force
+          Copy-Item 'target\aarch64-pc-windows-msvc\release\paperbat-desktop.exe' (Join-Path $stage 'Paperbat-Portable-arm64.exe') -Force
+          Get-ChildItem $stage | Format-Table Name, Length
+        displayName: Stage Windows ARM64 binaries
+
+      - task: PublishBuildArtifacts@1
+        displayName: Publish Windows ARM64 artifacts
+        inputs:
+          PathtoPublish: '$(Build.ArtifactStagingDirectory)/windows-arm64'
+          ArtifactName: 'windows-arm64'
+
   - job: BuildMacOS
     displayName: Build macOS .dmg package
     condition: eq('${{ parameters.buildMacOS }}', true)
