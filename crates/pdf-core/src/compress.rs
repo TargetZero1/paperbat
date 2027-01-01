@@ -59,6 +59,45 @@ pub struct CompressionReport {
     pub images_recompressed: u32,
 }
 
+/// The stream's `/Filter` value as a list of filter names.
+///
+/// PDF allows `/Filter /FlateDecode`, `/Filter [/FlateDecode]` and chains
+/// such as `/Filter [/ASCII85Decode /FlateDecode]`; generators produce all
+/// three. Returns `None` when a filter is present but cannot be read as a
+/// name or a list of names (for example an indirect reference), so the
+/// caller can skip the image instead of mistaking encoded bytes for raw
+/// pixels. An empty list means the stream really has no filter.
+fn image_filters(stream: &lopdf::Stream) -> Option<Vec<Vec<u8>>> {
+    match stream.dict.get(b"Filter") {
+        Err(_) => Some(Vec::new()),
+        Ok(Object::Name(name)) => Some(vec![name.clone()]),
+        Ok(Object::Array(items)) => items
+            .iter()
+            .map(|item| item.as_name().ok().map(|name| name.to_vec()))
+            .collect(),
+        Ok(_) => None,
+    }
+}
+
+
+/// Filters lopdf can decode back to samples, including the abbreviations
+/// PDF allows in a filter list.
+fn is_sample_filter(filter: &[u8]) -> bool {
+    matches!(
+        filter,
+        b"FlateDecode"
+            | b"Fl"
+            | b"LZWDecode"
+            | b"LZW"
+            | b"ASCII85Decode"
+            | b"A85"
+            | b"ASCIIHexDecode"
+            | b"AHx"
+            | b"RunLengthDecode"
+            | b"RL"
+    )
+}
+
 fn try_recompress_image_stream(
     stream: &mut lopdf::Stream,
     quality: u8,
@@ -112,11 +151,15 @@ fn try_recompress_image_stream(
         return false;
     }
 
-    let filter = dict.get(b"Filter").ok().and_then(|o| o.as_name().ok());
+    // A filter we cannot read is not the same as no filter: treating the
+    // encoded bytes as pixels would replace the picture with noise.
+    let Some(filters) = image_filters(stream) else {
+        return false;
+    };
     let original_len = stream.content.len();
 
-    let dynamic_img: Option<DynamicImage> = match filter {
-        Some(b"DCTDecode") => {
+    let dynamic_img: Option<DynamicImage> =
+        if filters.len() == 1 && matches!(filters[0].as_slice(), b"DCTDecode" | b"DCT") {
             // CMYK would be converted to RGB without its colour profile
             let is_cmyk = JpegDecoder::new(Cursor::new(&stream.content))
                 .is_ok_and(|d| d.original_color_type() == ExtendedColorType::Cmyk8);
@@ -124,22 +167,34 @@ fn try_recompress_image_stream(
                 return false;
             }
             image::load_from_memory(&stream.content).ok()
-        }
-        Some(b"FlateDecode") | None => {
+        } else if filters.iter().all(|f| is_sample_filter(f)) {
             if color_space != Some(b"DeviceRGB") {
                 return false;
             }
-            let decoded = if filter == Some(b"FlateDecode") {
-                stream.decompressed_content().ok()
-            } else {
+            // No filter means the content already is the samples; a sample
+            // filter chain (Flate alone, or ASCII85 over Flate, in either
+            // the name or the array form) is decoded by lopdf.
+            let decoded = if filters.is_empty() {
                 Some(stream.content.clone())
+            } else {
+                stream.decompressed_content().ok()
             };
+            // The samples must fill the picture exactly. Anything longer is
+            // not plain DeviceRGB rows (a predictor, padding, or bytes that
+            // were never decoded), and RgbImage::from_raw would happily
+            // take the first width*height*3 of them as pixels.
+            let expected = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|pixels| pixels.checked_mul(3));
             decoded
+                .filter(|raw| Some(raw.len()) == expected)
                 .and_then(|raw| RgbImage::from_raw(width, height, raw))
                 .map(DynamicImage::ImageRgb8)
-        }
-        _ => None,
-    };
+        } else {
+            // An image codec in a chain, or a filter we do not decode:
+            // leave the stream untouched.
+            None
+        };
 
     let Some(mut img) = dynamic_img else {
         return false;
@@ -180,6 +235,8 @@ fn try_recompress_image_stream(
         .dict
         .set("Filter", Object::Name(b"DCTDecode".to_vec()));
     stream.dict.remove(b"DecodeParms");
+    stream.dict.remove(b"DP");
+    stream.dict.remove(b"F");
     stream.dict.set("Length", stream.content.len() as i64);
     true
 }

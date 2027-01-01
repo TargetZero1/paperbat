@@ -357,3 +357,201 @@ fn compression_leaves_images_with_custom_decode_alone() {
     let report = compress_pdf(&input, options, &d.join("out.pdf")).unwrap();
     assert_eq!(report.images_recompressed, 0);
 }
+
+/// 128x128 DeviceRGB samples: red on the left, blue on the right, with a
+/// little per-pixel variation so a JPEG re-encode has something to shrink.
+/// The left/right colours are what the assertions below read back, so an
+/// image replaced by encoded bytes read as pixels cannot pass.
+fn two_colour_pixels() -> Vec<u8> {
+    let mut pixels = Vec::with_capacity(128 * 128 * 3);
+    for y in 0..128usize {
+        for x in 0..128usize {
+            let wobble = ((x * 31 + y * 17) % 23) as u8;
+            if x < 64 {
+                pixels.extend_from_slice(&[205 - wobble, 35 + wobble, 35]);
+            } else {
+                pixels.extend_from_slice(&[35, 35 + wobble, 205 - wobble]);
+            }
+        }
+    }
+    pixels
+}
+
+/// A zlib stream holding `data` in stored (uncompressed) blocks, the way a
+/// FlateDecode image of noisy pixels looks: slightly longer than the raw
+/// samples, which is exactly the case that used to be read as pixels.
+fn zlib_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    let mut chunks = data.chunks(65_535).peekable();
+    while let Some(chunk) = chunks.next() {
+        out.push(u8::from(chunks.peek().is_none()));
+        let len = chunk.len() as u16;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(chunk);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for byte in data {
+        a = (a + u32::from(*byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    out
+}
+
+/// PDF ASCII85 encoding, terminated the way a stream in a file is.
+fn ascii85(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for chunk in data.chunks(4) {
+        let mut value = 0u32;
+        for i in 0..4 {
+            value = (value << 8) | u32::from(chunk.get(i).copied().unwrap_or(0));
+        }
+        let mut digits = [0u8; 5];
+        for digit in digits.iter_mut().rev() {
+            *digit = b'!' + (value % 85) as u8;
+            value /= 85;
+        }
+        out.extend_from_slice(&digits[..chunk.len() + 1]);
+    }
+    out.extend_from_slice(b"~>");
+    out
+}
+
+/// One-page PDF carrying a single 128x128 image stream with the given
+/// `/Filter` value and content, kept reachable from the catalog.
+fn image_pdf(path: &Path, filter: Object, content: Vec<u8>) {
+    inherited_pdf(path, "x", dictionary! {});
+    let mut doc = Document::load(path).unwrap();
+    let image = doc.add_object(Stream::new(
+        dictionary! {
+            "Subtype" => "Image", "Width" => 128, "Height" => 128, "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8, "Filter" => filter,
+        },
+        content,
+    ));
+    doc.catalog_mut().unwrap().set("Keep", image);
+    doc.save(path).unwrap();
+}
+
+/// The image stream in a compressed output, decoded back to pixels.
+fn output_image(path: &Path) -> image::RgbImage {
+    let doc = Document::load(path).unwrap();
+    let stream = doc
+        .objects
+        .values()
+        .find_map(|object| match object {
+            Object::Stream(stream)
+                if stream
+                    .dict
+                    .get(b"Subtype")
+                    .ok()
+                    .and_then(|o| o.as_name().ok())
+                    .is_some_and(|n| n == b"Image") =>
+            {
+                Some(stream)
+            }
+            _ => None,
+        })
+        .expect("output still has an image stream");
+    image::load_from_memory(&stream.content)
+        .expect("output image decodes")
+        .to_rgb8()
+}
+
+fn assert_two_colours(img: &image::RgbImage) {
+    assert_eq!((img.width(), img.height()), (128, 128));
+    let left = img.get_pixel(16, 64).0;
+    let right = img.get_pixel(112, 64).0;
+    assert!(
+        left[0] > 150 && left[2] < 90,
+        "left side should stay red, got {left:?}"
+    );
+    assert!(
+        right[2] > 150 && right[0] < 90,
+        "right side should stay blue, got {right:?}"
+    );
+}
+
+#[test]
+fn compression_handles_array_form_flate_filter() {
+    let d = dir("array_flate");
+    let input = d.join("in.pdf");
+    let content = zlib_stored(&two_colour_pixels());
+    // Encoded form is longer than the samples: the old code read these
+    // bytes as pixels and replaced the picture with noise.
+    assert!(content.len() > 128 * 128 * 3);
+    image_pdf(
+        &input,
+        Object::Array(vec![Object::Name(b"FlateDecode".to_vec())]),
+        content,
+    );
+    let out = d.join("out.pdf");
+    let options = CompressOptions::from_preset(CompressPreset::Extreme);
+    let report = compress_pdf(&input, options, &out).unwrap();
+    assert_eq!(report.images_recompressed, 1);
+    assert_two_colours(&output_image(&out));
+}
+
+#[test]
+fn compression_handles_ascii85_flate_chain() {
+    let d = dir("ascii85_flate");
+    let input = d.join("in.pdf");
+    let content = ascii85(&zlib_stored(&two_colour_pixels()));
+    image_pdf(
+        &input,
+        Object::Array(vec![
+            Object::Name(b"ASCII85Decode".to_vec()),
+            Object::Name(b"FlateDecode".to_vec()),
+        ]),
+        content,
+    );
+    let out = d.join("out.pdf");
+    let options = CompressOptions::from_preset(CompressPreset::Extreme);
+    let report = compress_pdf(&input, options, &out).unwrap();
+    assert_eq!(report.images_recompressed, 1);
+    assert_two_colours(&output_image(&out));
+}
+
+#[test]
+fn compression_handles_array_form_dct_filter() {
+    let d = dir("array_dct");
+    let input = d.join("in.pdf");
+    let pixels = two_colour_pixels();
+    let rgb = image::RgbImage::from_raw(128, 128, pixels).unwrap();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+        .encode(&rgb, 128, 128, image::ColorType::Rgb8.into())
+        .unwrap();
+    image_pdf(
+        &input,
+        Object::Array(vec![Object::Name(b"DCTDecode".to_vec())]),
+        jpeg,
+    );
+    let out = d.join("out.pdf");
+    let options = CompressOptions::from_preset(CompressPreset::Extreme);
+    let report = compress_pdf(&input, options, &out).unwrap();
+    assert_eq!(report.images_recompressed, 1);
+    assert_two_colours(&output_image(&out));
+}
+
+#[test]
+fn compression_skips_codec_filter_chains() {
+    let d = dir("codec_chain");
+    let input = d.join("in.pdf");
+    // A codec filter inside a chain is not something to decode as samples:
+    // the image must be left alone, never reinterpreted.
+    let content = zlib_stored(&two_colour_pixels());
+    image_pdf(
+        &input,
+        Object::Array(vec![
+            Object::Name(b"DCTDecode".to_vec()),
+            Object::Name(b"FlateDecode".to_vec()),
+        ]),
+        content,
+    );
+    let out = d.join("out.pdf");
+    let options = CompressOptions::from_preset(CompressPreset::Extreme);
+    let report = compress_pdf(&input, options, &out).unwrap();
+    assert_eq!(report.images_recompressed, 0);
+}
