@@ -8,7 +8,7 @@ use lopdf::{
 };
 use std::path::{Path, PathBuf};
 
-/// Convert one or more images (PNG, JPEG, WebP, BMP) into a multi-page PDF.
+/// Convert one or more images (PNG, JPEG, WebP, BMP, TIFF) into a multi-page PDF.
 pub fn images_to_pdf(images: &[PathBuf], output: &Path) -> Result<u32> {
     if images.is_empty() {
         return Err(PdfError::InvalidInput(
