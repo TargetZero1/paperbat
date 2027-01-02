@@ -127,6 +127,16 @@ pub struct PdfAReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PdfAConversionReport {
+    pub level: PdfALevel,
+    pub pdf_version: String,
+    pub actions_taken: Vec<String>,
+    pub compliant: bool,
+    pub remaining_errors: Vec<PdfAIssue>,
+    pub warnings: Vec<PdfAIssue>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreflightReport {
     pub pdf_version: String,
     pub page_count: u32,
@@ -286,13 +296,19 @@ fn walk_name_tree(
     }
 }
 
+const MAX_DEST_DEPTH: u32 = 32;
+
 fn resolve_dest_page(
     doc: &Document,
     dest_obj: &Object,
     page_lookup: &HashMap<ObjectId, u32>,
     named_dests: &HashMap<String, Object>,
     total_pages: u32,
+    depth: u32,
 ) -> Option<u32> {
+    if depth >= MAX_DEST_DEPTH {
+        return None;
+    }
     let resolved = resolve_obj(doc, dest_obj)?;
     match resolved {
         Object::Array(arr) => {
@@ -307,17 +323,31 @@ fn resolve_dest_page(
         }
         Object::Dictionary(d) => {
             let inner = d.get(b"D").ok()?;
-            resolve_dest_page(doc, inner, page_lookup, named_dests, total_pages)
+            resolve_dest_page(doc, inner, page_lookup, named_dests, total_pages, depth + 1)
         }
         Object::String(bytes, _) => {
             let key = decode_pdf_string(bytes);
             let target = named_dests.get(&key)?;
-            resolve_dest_page(doc, target, page_lookup, named_dests, total_pages)
+            resolve_dest_page(
+                doc,
+                target,
+                page_lookup,
+                named_dests,
+                total_pages,
+                depth + 1,
+            )
         }
         Object::Name(name) => {
             let key = String::from_utf8_lossy(name).to_string();
             let target = named_dests.get(&key)?;
-            resolve_dest_page(doc, target, page_lookup, named_dests, total_pages)
+            resolve_dest_page(
+                doc,
+                target,
+                page_lookup,
+                named_dests,
+                total_pages,
+                depth + 1,
+            )
         }
         _ => None,
     }
@@ -359,7 +389,7 @@ fn walk_outline_node(
         let page_number = dict
             .get(b"Dest")
             .ok()
-            .and_then(|d| resolve_dest_page(doc, d, page_lookup, named_dests, total_pages))
+            .and_then(|d| resolve_dest_page(doc, d, page_lookup, named_dests, total_pages, 0))
             .or_else(|| {
                 let action = dict.get(b"A").ok().and_then(|a| resolve_dict(doc, a))?;
                 // Only GoTo targets this document. Keep accepting a missing /S as in merge.
@@ -369,7 +399,7 @@ fn walk_outline_node(
                     return None;
                 }
                 let d_obj = action.get(b"D").ok()?;
-                resolve_dest_page(doc, d_obj, page_lookup, named_dests, total_pages)
+                resolve_dest_page(doc, d_obj, page_lookup, named_dests, total_pages, 0)
             });
 
         items.push(BookmarkItem {
@@ -2039,7 +2069,7 @@ fn mat_mul(m1: [f32; 6], m2: [f32; 6]) -> [f32; 6] {
 
 fn collect_image_draw_sizes_pt(doc: &Document, page_id: ObjectId) -> HashMap<String, (f32, f32)> {
     let mut drawn: HashMap<String, (f32, f32)> = HashMap::new();
-    let content_bytes = doc.get_page_content(page_id);
+    let content_bytes = crate::load::page_content(doc, page_id).unwrap_or_default();
     let Ok(content) = Content::decode(&content_bytes) else {
         return drawn;
     };
@@ -2200,7 +2230,9 @@ fn validate_pdfa_doc(doc: &Document, level: PdfALevel) -> PdfAReport {
             }
         }
 
-        if let Ok(content) = Content::decode(&doc.get_page_content(page_id)) {
+        if let Ok(bytes) = crate::load::page_content(doc, page_id)
+            && let Ok(content) = Content::decode(&bytes)
+        {
             for op in &content.operations {
                 if matches!(op.operator.as_str(), "rg" | "RG" | "k" | "K" | "g" | "G") {
                     uses_device_color = true;
@@ -2478,8 +2510,313 @@ fn validate_pdfa_doc(doc: &Document, level: PdfALevel) -> PdfAReport {
 
 /// Validate a PDF document against core ISO 19005 PDF/A-1b, PDF/A-2b, or PDF/A-3b rules.
 pub fn validate_pdfa(path: &Path, level: PdfALevel) -> Result<PdfAReport> {
-    let doc = crate::load::document(path)?;
+    let doc = crate::load::document_raw(path)?;
     Ok(validate_pdfa_doc(&doc, level))
+}
+
+fn xml_escape_text(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Convert/prepare a PDF toward ISO 19005 PDF/A-1b, PDF/A-2b, or PDF/A-3b compliance.
+///
+/// Strips forbidden active/script/transfer entries (and `/EmbeddedFiles` for PDF/A-1b),
+/// re-encodes LZW streams to FlateDecode, normalizes PDF version, writes `pdfaid` XMP metadata,
+/// and optionally attaches a real caller-supplied ICC profile as a `GTS_PDFA1` OutputIntent.
+/// Re-runs [`validate_pdfa`] rules on the result so any remaining blockers (such as unembedded
+/// fonts or missing ICC profile) are reported honestly.
+pub fn convert_to_pdfa(
+    input: &Path,
+    level: PdfALevel,
+    icc_profile_bytes: Option<&[u8]>,
+    output_condition: Option<&str>,
+    output: &Path,
+) -> Result<PdfAConversionReport> {
+    convert_to_pdfa_with_fonts(
+        input,
+        level,
+        icc_profile_bytes,
+        output_condition,
+        false,
+        output,
+    )
+}
+
+/// Same as [`convert_to_pdfa`], optionally replacing unembedded Latin Standard-14 fonts
+/// (`Helvetica*`, `Times*`, `Courier*`) with embedded TrueType equivalents installed locally.
+pub fn convert_to_pdfa_with_fonts(
+    input: &Path,
+    level: PdfALevel,
+    icc_profile_bytes: Option<&[u8]>,
+    output_condition: Option<&str>,
+    embed_standard14_fonts: bool,
+    output: &Path,
+) -> Result<PdfAConversionReport> {
+    let mut doc = crate::load::document_raw(input)?;
+    if doc.is_encrypted() {
+        return Err(PdfError::InvalidInput(
+            "Cannot convert an encrypted PDF to PDF/A; unlock it first.".into(),
+        ));
+    }
+
+    let mut actions = Vec::new();
+
+    let target_version = match level {
+        PdfALevel::PdfA1b => "1.4",
+        PdfALevel::PdfA2b | PdfALevel::PdfA3b => "1.7",
+    };
+    if doc.version != target_version {
+        actions.push(format!(
+            "Updated PDF header version from {} to {target_version}",
+            doc.version
+        ));
+        doc.version = target_version.to_string();
+    }
+
+    let info_title = doc
+        .trailer
+        .get(b"Info")
+        .ok()
+        .and_then(|o| resolve_dict(&doc, o))
+        .and_then(|d| d.get(b"Title").ok())
+        .and_then(|o| match o {
+            Object::String(b, _) => Some(decode_pdf_string(b)),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let mut lzw_reencoded = 0usize;
+    let mut stripped_js = 0usize;
+    let mut stripped_aa = 0usize;
+    let mut stripped_tr = 0usize;
+    let mut stripped_emb = 0usize;
+
+    let obj_ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
+    for id in obj_ids {
+        let should_reencode = doc
+            .get_object(id)
+            .ok()
+            .and_then(|o| o.as_stream().ok())
+            .is_some_and(|s| stream_uses_lzw(&s.dict));
+        if should_reencode
+            && let Ok(Object::Stream(stream)) = doc.get_object_mut(id)
+            && let Ok(raw) =
+                stream.decompressed_content_with_limit(crate::load::MAX_DECOMPRESSED_STREAM_BYTES)
+        {
+            let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+            if enc.write_all(&raw).is_ok()
+                && let Ok(flated) = enc.finish()
+            {
+                stream.content = flated;
+                stream
+                    .dict
+                    .set("Filter", Object::Name(b"FlateDecode".to_vec()));
+                stream.dict.remove(b"DecodeParms");
+                stream.dict.remove(b"DP");
+                stream.dict.set("Length", stream.content.len() as i64);
+                lzw_reencoded += 1;
+            }
+        }
+
+        let dict = match doc.get_object_mut(id) {
+            Ok(Object::Dictionary(d)) => d,
+            Ok(Object::Stream(s)) => &mut s.dict,
+            _ => continue,
+        };
+        if dict.remove(b"JavaScript").is_some() {
+            stripped_js += 1;
+        }
+        if dict.remove(b"JS").is_some() {
+            stripped_js += 1;
+        }
+        if dict.remove(b"AA").is_some() {
+            stripped_aa += 1;
+        }
+        if dict.remove(b"TR").is_some() {
+            stripped_tr += 1;
+        }
+        if dict.remove(b"TR2").is_some() {
+            stripped_tr += 1;
+        }
+        if level == PdfALevel::PdfA1b {
+            if dict.remove(b"EmbeddedFiles").is_some() {
+                stripped_emb += 1;
+            }
+            if dict.remove(b"AF").is_some() {
+                stripped_emb += 1;
+            }
+            if dict.remove(b"Collection").is_some() {
+                stripped_emb += 1;
+            }
+            if dict.remove(b"EF").is_some() {
+                stripped_emb += 1;
+            }
+        }
+        if let Ok(Object::Dictionary(names)) = dict.get_mut(b"Names") {
+            if names.remove(b"JavaScript").is_some() {
+                stripped_js += 1;
+            }
+            if level == PdfALevel::PdfA1b && names.remove(b"EmbeddedFiles").is_some() {
+                stripped_emb += 1;
+            }
+        }
+        if let Ok(Object::Dictionary(oa)) = dict.get_mut(b"OpenAction")
+            && oa
+                .get(b"S")
+                .ok()
+                .and_then(|o| o.as_name().ok())
+                .is_some_and(|n| {
+                    matches!(
+                        n,
+                        b"JavaScript" | b"Launch" | b"Sound" | b"Movie" | b"RichMedia"
+                    )
+                })
+        {
+            dict.remove(b"OpenAction");
+            stripped_js += 1;
+        }
+    }
+
+    if lzw_reencoded > 0 {
+        actions.push(format!(
+            "Re-encoded {lzw_reencoded} LZW stream(s) to FlateDecode"
+        ));
+    }
+    if stripped_js > 0 {
+        actions.push(format!(
+            "Removed {stripped_js} JavaScript/forbidden action entr(ies)"
+        ));
+    }
+    if stripped_aa > 0 {
+        actions.push(format!(
+            "Removed {stripped_aa} additional-action (/AA) entr(ies)"
+        ));
+    }
+    if stripped_tr > 0 {
+        actions.push(format!(
+            "Removed {stripped_tr} transfer function (/TR, /TR2) entr(ies)"
+        ));
+    }
+    if stripped_emb > 0 {
+        actions.push(format!(
+            "Removed {stripped_emb} embedded file entr(ies) for PDF/A-1b"
+        ));
+    }
+
+    if embed_standard14_fonts {
+        let mut stream_cache = HashMap::new();
+        let mut embedded_count = 0usize;
+        let candidates: Vec<(ObjectId, String)> = doc
+            .objects
+            .iter()
+            .filter_map(|(id, obj)| {
+                let Object::Dictionary(d) = obj else {
+                    return None;
+                };
+                if d.get(b"Type").ok().and_then(|o| o.as_name().ok()) != Some(b"Font") {
+                    return None;
+                }
+                if d.get(b"Subtype").ok().and_then(|o| o.as_name().ok()) != Some(b"Type1") {
+                    return None;
+                }
+                if d.has(b"FontDescriptor") {
+                    return None;
+                }
+                let base = d
+                    .get(b"BaseFont")
+                    .ok()
+                    .and_then(|o| o.as_name().ok())
+                    .map(|n| String::from_utf8_lossy(n).into_owned())?;
+                Some((*id, base))
+            })
+            .collect();
+        for (font_id, base_name) in candidates {
+            if let Some(replacement) = crate::fonts::embed_standard14_replacement_dict(
+                &mut doc,
+                &base_name,
+                &mut stream_cache,
+            ) {
+                doc.objects.insert(font_id, Object::Dictionary(replacement));
+                actions.push(format!(
+                    "Embedded replacement TrueType font for {base_name}"
+                ));
+                embedded_count += 1;
+            }
+        }
+        if embedded_count == 0 {
+            // Leave unembedded fonts untouched; re-validation below reports them honestly.
+        }
+    }
+
+    let part = level.part_number();
+    let title_xml = if info_title.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n      <dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></dc:title>",
+            xml_escape_text(info_title.trim())
+        )
+    };
+    let xmp = format!(
+        r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about="" xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/" xmlns:pdf="http://ns.adobe.com/pdf/1.3/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+      <pdfaid:part>{part}</pdfaid:part>
+      <pdfaid:conformance>B</pdfaid:conformance>
+      <pdf:Producer>Paperbat</pdf:Producer>{title_xml}
+    </rdf:Description>
+  </rdf:RDF>
+</x:xmpmeta>
+<?xpacket end="w"?>"#
+    );
+    let meta_id = doc.add_object(Stream::new(
+        dictionary! { "Type" => "Metadata", "Subtype" => "XML" },
+        xmp.into_bytes(),
+    ));
+    let root_id = doc
+        .trailer
+        .get(b"Root")
+        .and_then(Object::as_reference)
+        .map_err(|_| PdfError::InvalidInput("Missing catalog Root object".into()))?;
+    if let Ok(cat) = doc.get_object_mut(root_id).and_then(Object::as_dict_mut) {
+        cat.set("Metadata", Object::Reference(meta_id));
+    }
+    actions.push(format!("Wrote PDF/A-{part}B XMP metadata stream"));
+
+    if let Some(icc) = icc_profile_bytes.filter(|b| !b.is_empty()) {
+        let cond = output_condition
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("sRGB IEC61966-2.1");
+        let icc_id = doc.add_object(Stream::new(dictionary! { "N" => 3 }, icc.to_vec()));
+        let oi = dictionary! {
+            "Type" => "OutputIntent",
+            "S" => "GTS_PDFA1",
+            "OutputConditionIdentifier" => Object::string_literal(cond),
+            "DestOutputProfile" => icc_id,
+        };
+        if let Ok(cat) = doc.get_object_mut(root_id).and_then(Object::as_dict_mut) {
+            cat.set("OutputIntents", Object::Array(vec![Object::Dictionary(oi)]));
+        }
+        actions.push(format!("Attached GTS_PDFA1 OutputIntent ({cond})"));
+    }
+
+    let report = validate_pdfa_doc(&doc, level);
+    crate::save_doc_atomic(&mut doc, output)?;
+
+    Ok(PdfAConversionReport {
+        level,
+        pdf_version: report.pdf_version,
+        actions_taken: actions,
+        compliant: report.compliant,
+        remaining_errors: report.errors,
+        warnings: report.warnings,
+    })
 }
 
 /// Run an Acrobat-style print & archival preflight audit checking font embedding, image resolution,
@@ -2494,7 +2831,7 @@ pub fn preflight_audit_with_profile(
     profile: PreflightProfile,
 ) -> Result<PreflightReport> {
     let file_size_bytes = std::fs::metadata(path)?.len();
-    let doc = crate::load::document(path)?;
+    let doc = crate::load::document_raw(path)?;
     let pdf_version = doc.version.clone();
     let encrypted = doc.is_encrypted();
     let pages = doc.get_pages();
@@ -2683,6 +3020,15 @@ pub fn insert_blank_page(input: &Path, after_page_1based: u32, output: &Path) ->
         });
     }
 
+    let catalog_id = doc.trailer.get(b"Root")?.as_reference()?;
+    let old_pages_root = doc
+        .get_dictionary(catalog_id)
+        .ok()
+        .and_then(|d| d.get(b"Pages").ok())
+        .and_then(|o| o.as_reference().ok());
+    let old_page_ids: HashSet<ObjectId> = source_pages.values().copied().collect();
+    let mut page_remap: HashMap<ObjectId, ObjectId> = HashMap::new();
+
     let pages_root_id = doc.new_object_id();
     let mut new_kids: Vec<Object> = Vec::with_capacity((total + 1) as usize);
 
@@ -2704,6 +3050,7 @@ pub fn insert_blank_page(input: &Path, after_page_1based: u32, output: &Path) ->
         let mut dict = standalone_page(&doc, orig_id)?;
         dict.set("Parent", pages_root_id);
         let cloned_id = doc.add_object(Object::Dictionary(dict));
+        page_remap.insert(orig_id, cloned_id);
         new_kids.push(Object::Reference(cloned_id));
 
         if page_num == after_page_1based {
@@ -2721,11 +3068,17 @@ pub fn insert_blank_page(input: &Path, after_page_1based: u32, output: &Path) ->
         }),
     );
 
-    let catalog_id = doc.trailer.get(b"Root")?.as_reference()?;
     if let Ok(cat) = doc.get_object_mut(catalog_id).and_then(Object::as_dict_mut) {
         cat.set("Pages", pages_root_id);
     }
 
+    crate::page::remap_and_drop_old_pages(
+        &mut doc,
+        old_pages_root,
+        pages_root_id,
+        &old_page_ids,
+        &page_remap,
+    );
     doc.prune_objects();
     doc.renumber_objects();
     doc.compress();

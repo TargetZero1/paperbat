@@ -18,27 +18,30 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pdf_core::{
     AddTextOptions, AppearanceLabels, BookmarkItem, CertSignOptions, CompressOptions,
     CompressPreset, CompressionReport, CropMargins, DocumentAnnotation, FormFieldInfo,
-    HeaderFooterConfig, ImageExportFormat, InsertDestination, InsertFileInfo, InsertSource,
-    NewIdentity, NormPoint, NormalizedRect, OcrResult, OcrRunOptions, OcrStatus,
-    PageEditableContent, PageTransform, PdfError, PdfMetadata, PdfRenderCache, PdfSummary,
-    PreflightReport, RedactPreset, RgbColor, SearchHit, SignatureExtractOptions, SignatureInfo,
-    SigningIdentity, SigningIdentityInfo, SigningTime, SystemFontFamily, TemplateKind,
-    TextEditStyle, TextMarkupKind, add_freehand_ink, add_header_footer_bates, add_highlight_rect,
+    HeaderFooterConfig, ImageExportFormat, IndexSearchHit, IndexUpdateReport, InkStroke,
+    InkStrokeRef, InsertDestination, InsertFileInfo, InsertSource, MeasurementCalibration,
+    MeasurementKind, MeasurementResult, MeasurementUnit, NewFormField, NewIdentity, NormPoint,
+    NormalizedRect, OcrResult, OcrRunOptions, OcrStatus, PageEditableContent, PageTransform,
+    PdfCitation, PdfError, PdfMetadata, PdfRenderCache, PdfSummary, PreflightReport, QuoteCitation,
+    RedactPreset, RgbColor, SearchHit, SignatureExtractOptions, SignatureInfo, SigningIdentity,
+    SigningIdentityInfo, SigningTime, StoredInkStroke, SystemFontFamily, TemplateKind,
+    TextEditStyle, TextMarkupKind, add_form_fields, add_header_footer_bates, add_highlight_rect,
     add_redact_rect, add_stamp, add_sticky_note, add_text_annotation_rich, add_text_highlight,
-    add_text_markup, add_watermark, burst_pdf, compare_pdfs, compress_pdf, create_identity_pkcs12,
-    create_sample_pdf, create_template_pdf_localized, crop_page_to_rect, crop_pages,
-    delete_annotation, delete_pdf_image, docx_to_pdf, edit_text_block_styled,
-    export_pages_to_images, export_to_docx, export_to_html, export_to_markdown,
-    extract_signature_image, extract_text, fill_form_fields, find_and_replace_text, images_to_pdf,
+    add_text_markup, add_watermark, annotate_measurement, build_or_update_search_index, burst_pdf, compare_pdfs,
+    compress_pdf, create_identity_pkcs12, create_sample_pdf, create_template_pdf_localized,
+    crop_page_to_rect, crop_pages, delete_annotation, delete_pdf_image, docx_to_pdf, edit_ink,
+    edit_text_block_styled, export_bibtex_library, export_pages_to_images, export_tables_to_csv,
+    export_tables_to_xlsx, export_to_docx, export_to_html, export_to_markdown, extract_citation,
+    extract_signature_image, extract_text,
+    fill_form_fields, find_and_replace_text, find_supporting_quotes, flatten_pdf, images_to_pdf,
     insert_blank_page, insert_image_on_page, insert_pages_from_files, inspect_page_elements,
     inspect_pdf, inspect_pdf_unlocked, inspect_signatures, list_annotations, list_bookmarks,
-    list_form_fields, list_system_fonts, merge_pdfs, ocr_pdf_with_progress, ocr_status,
-    parse_page_ranges, preflight_audit, probe_insert_file, protect_pdf, read_image_preview_png,
-    redact_text_patterns, reorder_and_transform, replace_pdf_image, rotate_pdf_image,
-    sanitize_metadata, search_text,
-    set_bookmarks, sign_pdf_with_certificate, split_pdf, split_pdf_by_bookmarks,
-    stamp_signature_png_pages, summarize_pdf, unlock_pdf, update_annotation, update_metadata,
-    write_identity_file,
+    list_form_fields, list_ink_strokes, list_system_fonts, merge_pdfs, ocr_pdf_with_progress,
+    ocr_status, parse_page_ranges, preflight_audit, probe_insert_file, protect_pdf,
+    read_image_preview_png, redact_text_patterns, reorder_and_transform, replace_pdf_image,
+    rotate_pdf_image, sanitize_metadata, search_local_index, search_text, set_bookmarks,
+    sign_pdf_with_certificate, split_pdf, split_pdf_by_bookmarks, stamp_signature_png_pages,
+    summarize_pdf, unlock_pdf, update_annotation, update_metadata, write_identity_file,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -264,6 +267,9 @@ fn extract_pdf_args(args: &[String], base_dir: Option<&std::path::Path>) -> Vec<
         })
         .collect()
 }
+
+#[cfg(target_os = "android")]
+fn show_main_window(_app: &tauri::AppHandle) {}
 
 #[cfg(not(target_os = "android"))]
 fn show_main_window(app: &tauri::AppHandle) {
@@ -1084,23 +1090,22 @@ async fn cmd_delete_annotation(
 }
 
 #[tauri::command]
-async fn cmd_add_freehand_ink(
+async fn cmd_list_ink_strokes(path: String) -> Result<Vec<StoredInkStroke>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_ink_strokes(&PathBuf::from(path)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_edit_ink(
     input: String,
-    page: u32,
-    strokes: Vec<Vec<NormPoint>>,
-    stroke_width: f32,
-    color: RgbColor,
+    erase: Vec<InkStrokeRef>,
+    add: Vec<InkStroke>,
     output: String,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        add_freehand_ink(
-            &PathBuf::from(input),
-            page,
-            &strokes,
-            stroke_width,
-            color,
-            &PathBuf::from(output),
-        )
+        edit_ink(&PathBuf::from(input), &erase, &add, &PathBuf::from(output))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1177,6 +1182,117 @@ async fn cmd_summarize_pdf(path: String, max_points: usize) -> Result<PdfSummary
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_extract_citation(path: String) -> Result<PdfCitation, String> {
+    tauri::async_runtime::spawn_blocking(move || extract_citation(&PathBuf::from(path)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_find_supporting_quotes(
+    paths: Vec<String>,
+    claim: String,
+    max_results: usize,
+) -> Result<Vec<QuoteCitation>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pbs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        find_supporting_quotes(&pbs, &claim, max_results)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_export_bibtex_library(paths: Vec<String>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let pbs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+        export_bibtex_library(&pbs)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_build_or_update_search_index(
+    dir: String,
+    index_path: String,
+    recursive: bool,
+) -> Result<IndexUpdateReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        build_or_update_search_index(&PathBuf::from(dir), &PathBuf::from(index_path), recursive)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_search_local_index(
+    index_path: String,
+    query: String,
+    max_results: usize,
+) -> Result<Vec<IndexSearchHit>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        search_local_index(&PathBuf::from(index_path), &query, max_results)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_annotate_measurement(
+    input: String,
+    page: u32,
+    kind: String,
+    points: Vec<NormPoint>,
+    unit: String,
+    scale_ratio: Option<String>,
+    output: String,
+) -> Result<MeasurementResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mkind = MeasurementKind::from_name(&kind).ok_or_else(|| {
+            PdfError::InvalidInput(format!("Unknown measurement kind '{kind}'"))
+        })?;
+        let munit = MeasurementUnit::from_name(&unit).ok_or_else(|| {
+            PdfError::InvalidInput(format!("Unknown measurement unit '{unit}'"))
+        })?;
+        let cal = scale_ratio
+            .as_deref()
+            .and_then(|s| s.split_once(':'))
+            .and_then(|(a, b)| {
+                let num: f64 = a.trim().parse().ok()?;
+                let den: f64 = b.trim().parse().ok()?;
+                if num > 0.0 && den > 0.0 {
+                    Some(MeasurementCalibration {
+                        units_per_pt: munit.units_per_pt() * (den / num),
+                        unit: munit,
+                        reference_pt: 1.0,
+                        known_value: munit.units_per_pt() * (den / num),
+                    })
+                } else {
+                    None
+                }
+            });
+        annotate_measurement(
+            &PathBuf::from(input),
+            page,
+            mkind,
+            &points,
+            munit,
+            cal.as_ref(),
+            &PathBuf::from(output),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1307,6 +1423,26 @@ async fn cmd_export_html(input: String, output: String) -> Result<usize, String>
 }
 
 #[tauri::command]
+async fn cmd_export_tables_csv(input: String, output: String) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        export_tables_to_csv(&PathBuf::from(input), None, &PathBuf::from(output))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_export_tables_xlsx(input: String, output: String) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        export_tables_to_xlsx(&PathBuf::from(input), None, &PathBuf::from(output))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn cmd_list_bookmarks(path: String) -> Result<Vec<BookmarkItem>, String> {
     tauri::async_runtime::spawn_blocking(move || list_bookmarks(&PathBuf::from(path)))
         .await
@@ -1375,6 +1511,30 @@ async fn cmd_fill_form_fields(
 ) -> Result<usize, String> {
     tauri::async_runtime::spawn_blocking(move || {
         fill_form_fields(&PathBuf::from(input), &values, &PathBuf::from(output))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_add_form_fields(
+    input: String,
+    fields: Vec<NewFormField>,
+    output: String,
+) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        add_form_fields(&PathBuf::from(input), &fields, &PathBuf::from(output))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_flatten_pdf(input: String, output: String) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        flatten_pdf(&PathBuf::from(input), &PathBuf::from(output))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1820,6 +1980,54 @@ async fn cmd_replace_pdf_image(
 }
 
 #[tauri::command]
+async fn cmd_reposition_pdf_image(
+    input: String,
+    page: u32,
+    op_index: usize,
+    rect: NormalizedRect,
+    output: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        pdf_core::reposition_pdf_image(
+            &PathBuf::from(input),
+            page,
+            op_index,
+            rect,
+            &PathBuf::from(output),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_transform_pdf_object(
+    input: String,
+    page: u32,
+    kind: pdf_core::EditableObjectKind,
+    op_index: usize,
+    rect: NormalizedRect,
+    duplicate: bool,
+    output: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        pdf_core::transform_pdf_object(
+            &PathBuf::from(input),
+            page,
+            kind,
+            op_index,
+            rect,
+            duplicate,
+            &PathBuf::from(output),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn cmd_delete_pdf_image(
     input: String,
     page: u32,
@@ -2092,6 +2300,7 @@ pub fn run() {
                     {
                         api.prevent_close();
                         let _ = window.show();
+                        #[cfg(not(target_os = "android"))]
                         let _ = window.unminimize();
                         let _ = window.set_focus();
                         let _ = window.app_handle().emit("confirm-quit-unsaved", ());
@@ -2144,12 +2353,19 @@ pub fn run() {
             cmd_list_annotations,
             cmd_update_annotation,
             cmd_delete_annotation,
-            cmd_add_freehand_ink,
+            cmd_list_ink_strokes,
+            cmd_edit_ink,
             cmd_crop_pages,
             cmd_add_header_footer_bates,
             cmd_sanitize_metadata,
             cmd_compare_pdfs,
             cmd_summarize_pdf,
+            cmd_extract_citation,
+            cmd_find_supporting_quotes,
+            cmd_export_bibtex_library,
+            cmd_build_or_update_search_index,
+            cmd_search_local_index,
+            cmd_annotate_measurement,
             cmd_create_template_pdf,
             cmd_protect_pdf,
             cmd_unlock_pdf,
@@ -2158,10 +2374,14 @@ pub fn run() {
             cmd_export_docx,
             cmd_export_markdown,
             cmd_export_html,
+            cmd_export_tables_csv,
+            cmd_export_tables_xlsx,
             cmd_list_bookmarks,
             cmd_set_bookmarks,
             cmd_list_form_fields,
             cmd_fill_form_fields,
+            cmd_add_form_fields,
+            cmd_flatten_pdf,
             cmd_preflight_audit,
             cmd_insert_blank_page,
             cmd_probe_insert_file,
@@ -2182,6 +2402,8 @@ pub fn run() {
             cmd_replace_pdf_image,
             cmd_delete_pdf_image,
             cmd_rotate_pdf_image,
+            cmd_reposition_pdf_image,
+            cmd_transform_pdf_object,
             cmd_docx_to_pdf,
             cmd_create_sample_pdf,
             updater::cmd_check_for_updates,

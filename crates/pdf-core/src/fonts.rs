@@ -7,6 +7,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+mod bengali;
+pub(crate) use bengali::contains_bengali;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SystemFontFamily {
     pub family: String,
@@ -434,7 +437,12 @@ pub(crate) fn match_pdf_font_name_to_system(pdf_font_name: &str) -> Option<Strin
     if raw.is_empty() {
         return None;
     }
-    let stripped = if raw.len() > 7
+    let stripped = if let Some(stripped) = raw.strip_prefix("PBUNI+") {
+        stripped
+            .strip_suffix("_B")
+            .or_else(|| stripped.strip_suffix("_R"))
+            .unwrap_or(stripped)
+    } else if raw.len() > 7
         && raw.as_bytes()[6] == b'+'
         && raw.as_bytes()[..6].iter().all(|b| b.is_ascii_uppercase())
     {
@@ -929,6 +937,121 @@ pub(crate) fn ensure_system_ttf_font(
     }))
 }
 
+fn standard14_lookup(base_font: &str) -> Option<(&'static [&'static str], bool, bool)> {
+    const SANS: &[&str] = &["Arial", "Liberation Sans", "DejaVu Sans", "Helvetica"];
+    const SERIF: &[&str] = &[
+        "Times New Roman",
+        "Liberation Serif",
+        "DejaVu Serif",
+        "Times",
+    ];
+    const MONO: &[&str] = &[
+        "Courier New",
+        "Liberation Mono",
+        "DejaVu Sans Mono",
+        "Courier",
+    ];
+    let name = base_font.trim().trim_start_matches('/');
+    match name {
+        "Helvetica" => Some((SANS, false, false)),
+        "Helvetica-Bold" => Some((SANS, true, false)),
+        "Helvetica-Oblique" => Some((SANS, false, true)),
+        "Helvetica-BoldOblique" => Some((SANS, true, true)),
+        "Times-Roman" => Some((SERIF, false, false)),
+        "Times-Bold" => Some((SERIF, true, false)),
+        "Times-Italic" => Some((SERIF, false, true)),
+        "Times-BoldItalic" => Some((SERIF, true, true)),
+        "Courier" => Some((MONO, false, false)),
+        "Courier-Bold" => Some((MONO, true, false)),
+        "Courier-Oblique" => Some((MONO, false, true)),
+        "Courier-BoldOblique" => Some((MONO, true, true)),
+        _ => None,
+    }
+}
+
+/// Build an embedded `TrueType` font dictionary replacing one of the 12 Latin Standard-14
+/// fonts (`Helvetica*`, `Times*`, `Courier*`), caching `FontFile2` stream IDs by file path.
+/// Returns `None` when the font is not a Latin Standard-14 font or no matching system font
+/// is installed locally.
+pub(crate) fn embed_standard14_replacement_dict(
+    doc: &mut Document,
+    base_font: &str,
+    stream_cache: &mut std::collections::HashMap<std::path::PathBuf, (ObjectId, ObjectId)>,
+) -> Option<Dictionary> {
+    let (candidates, bold, italic) = standard14_lookup(base_font)?;
+    let entry = candidates
+        .iter()
+        .find_map(|fam| find_font_entry(fam, bold, italic))?;
+    let raw = std::fs::read(&entry.path).ok()?;
+    let metrics = parse_ttf_full_metrics(&raw, &entry.family)?;
+
+    let style_suffix = match (bold, italic) {
+        (true, true) => "BI",
+        (true, false) => "B",
+        (false, true) => "I",
+        (false, false) => "R",
+    };
+    let embedded_name = format!("PBPDFA+{}_{}", metrics.ps_name, style_suffix);
+
+    let (_font_file_id, desc_id) = if let Some(&cached) = stream_cache.get(&entry.path) {
+        cached
+    } else {
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&raw).ok()?;
+        let compressed = enc.finish().ok()?;
+        let font_file_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Length1" => raw.len() as i64,
+                "Filter" => "FlateDecode",
+            },
+            compressed,
+        ));
+        let mut flags: i64 = 32;
+        if metrics.is_fixed_pitch {
+            flags |= 1;
+        }
+        if italic || metrics.italic_angle.abs() > 0.5 {
+            flags |= 64;
+        }
+        let stem_v: i64 = if bold { 120 } else { 80 };
+        let desc_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => Object::Name(embedded_name.as_bytes().to_vec()),
+            "Flags" => flags,
+            "FontBBox" => vec![
+                (metrics.bbox[0] as i64).into(),
+                (metrics.bbox[1] as i64).into(),
+                (metrics.bbox[2] as i64).into(),
+                (metrics.bbox[3] as i64).into(),
+            ],
+            "ItalicAngle" => metrics.italic_angle,
+            "Ascent" => metrics.ascent as i64,
+            "Descent" => metrics.descent as i64,
+            "CapHeight" => metrics.cap_height as i64,
+            "StemV" => stem_v,
+            "FontFile2" => Object::Reference(font_file_id),
+        });
+        stream_cache.insert(entry.path.clone(), (font_file_id, desc_id));
+        (font_file_id, desc_id)
+    };
+
+    let widths_arr: Vec<Object> = metrics.widths_1000[32..=255]
+        .iter()
+        .map(|&w| (w as i64).into())
+        .collect();
+
+    Some(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "TrueType",
+        "BaseFont" => Object::Name(embedded_name.as_bytes().to_vec()),
+        "FirstChar" => 32i64,
+        "LastChar" => 255i64,
+        "Widths" => widths_arr,
+        "Encoding" => "WinAnsiEncoding",
+        "FontDescriptor" => Object::Reference(desc_id),
+    })
+}
+
 /// Classify an arbitrary font family name into Standard-14 fallback family ("serif", "mono", "sans").
 pub(crate) fn classify_fallback_family(name: &str) -> &'static str {
     let lo = name.to_ascii_lowercase();
@@ -972,6 +1095,8 @@ pub(crate) struct UnicodeFontFallback {
     pub font_family: String,
     pub lines: Vec<Vec<ShapedGlyph>>,
     pub line_widths_1000: Vec<f32>,
+    /// Bengali clusters are compiled into logical-order glyphs with exact advances.
+    pub bengali_lines: Vec<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -1987,6 +2112,15 @@ const UNICODE_FALLBACK_ORDER: &[&str] = &[
     "FreeSans",
 ];
 
+const BENGALI_FALLBACK_ORDER: &[&str] = &[
+    "Noto Sans Bengali",
+    "Noto Serif Bengali",
+    "Nirmala UI",
+    "Vrinda",
+    "Shonar Bangla",
+    "FreeSans",
+];
+
 fn encode_utf16be_hex(s: &str) -> String {
     let mut hex = String::with_capacity(s.len() * 4);
     for unit in s.encode_utf16() {
@@ -2070,12 +2204,45 @@ pub(crate) fn build_unicode_fallback_font_obj(
     italic: bool,
     font_key: String,
 ) -> Result<(ObjectId, UnicodeFontFallback)> {
+    build_unicode_fallback_font_with_fonts(
+        doc,
+        lines,
+        preferred_family,
+        bold,
+        italic,
+        font_key,
+        scanned_fonts(),
+    )
+}
+
+fn build_unicode_fallback_font_with_fonts(
+    doc: &mut Document,
+    lines: &[&str],
+    preferred_family: Option<&str>,
+    bold: bool,
+    italic: bool,
+    font_key: String,
+    entries: &[FontFileEntry],
+) -> Result<(ObjectId, UnicodeFontFallback)> {
     let shaped_lines: Vec<(Vec<LogicalGlyph>, bool)> =
         lines.iter().map(|l| shape_unicode_line(l)).collect();
 
+    let bengali_lines: Vec<bool> = lines.iter().map(|line| contains_bengali(line)).collect();
+    let has_bengali = bengali_lines.iter().any(|&v| v);
+    if lines
+        .iter()
+        .zip(&bengali_lines)
+        .any(|(line, &is_bengali)| is_bengali && crate::rtl::has_rtl_chars(line))
+    {
+        return Err(PdfError::InvalidInput("Mixed Bengali and right-to-left scripts on one line are not supported by this font fallback.".into()));
+    }
+
     let required_fallbacks: Vec<char> = {
         let mut set = std::collections::BTreeSet::new();
-        for (gl, _) in &shaped_lines {
+        for ((gl, _), &is_bengali) in shaped_lines.iter().zip(&bengali_lines) {
+            if is_bengali {
+                continue;
+            }
             for g in gl {
                 if !g.is_mark
                     && g.fallback != '\r'
@@ -2093,11 +2260,16 @@ pub(crate) fn build_unicode_fallback_font_obj(
         .map(normalize_family_key)
         .filter(|s| !s.is_empty() && s != "original");
 
-    let mut ranked: Vec<&FontFileEntry> = scanned_fonts().iter().collect();
+    let mut ranked: Vec<&FontFileEntry> = entries.iter().collect();
+    let fallback_order = if has_bengali {
+        BENGALI_FALLBACK_ORDER
+    } else {
+        UNICODE_FALLBACK_ORDER
+    };
     ranked.sort_by_key(|e| {
         let pref_rank = if pref_norm.as_deref() == Some(e.norm_family.as_str()) {
             0usize
-        } else if let Some(idx) = UNICODE_FALLBACK_ORDER
+        } else if let Some(idx) = fallback_order
             .iter()
             .position(|name| normalize_family_key(name) == e.norm_family)
         {
@@ -2111,6 +2283,7 @@ pub(crate) fn build_unicode_fallback_font_obj(
     });
 
     let mut chosen: Option<(&FontFileEntry, Vec<u8>, ParsedTtfMetrics, usize, ArabicGsub)> = None;
+    let mut chosen_bengali = None;
     let mut fallback_unshaped: Option<(
         &FontFileEntry,
         Vec<u8>,
@@ -2149,19 +2322,24 @@ pub(crate) fn build_unicode_fallback_font_obj(
         }
         // Check that every contextual Arabic/Persian glyph can actually be shaped
         // (via OpenType GSUB or Presentation Forms in cmap), avoiding disconnected fallback letters.
-        let can_shape_all = shaped_lines.iter().all(|(gl, _)| {
-            gl.iter().all(|g| match g.arabic_pos {
-                ArabicPos::Init | ArabicPos::Medi | ArabicPos::Fina => {
-                    let base = cmap_lookup_char(fmt4, fmt12, g.fallback);
-                    (base != 0 && gsub.substitute_single(g.arabic_pos, base).is_some())
-                        || cmap_lookup_char(fmt4, fmt12, g.shaped) != 0
-                }
-                ArabicPos::LamAlefIsol | ArabicPos::LamAlefFina => {
-                    resolve_shaped_gid(fmt4, fmt12, &gsub, g) != 0
-                }
-                ArabicPos::None | ArabicPos::Isol => true,
-            })
-        });
+        let can_shape_all =
+            shaped_lines
+                .iter()
+                .zip(&bengali_lines)
+                .all(|((gl, _), &is_bengali)| {
+                    is_bengali
+                        || gl.iter().all(|g| match g.arabic_pos {
+                            ArabicPos::Init | ArabicPos::Medi | ArabicPos::Fina => {
+                                let base = cmap_lookup_char(fmt4, fmt12, g.fallback);
+                                (base != 0 && gsub.substitute_single(g.arabic_pos, base).is_some())
+                                    || cmap_lookup_char(fmt4, fmt12, g.shaped) != 0
+                            }
+                            ArabicPos::LamAlefIsol | ArabicPos::LamAlefFina => {
+                                resolve_shaped_gid(fmt4, fmt12, &gsub, g) != 0
+                            }
+                            ArabicPos::None | ArabicPos::Isol => true,
+                        })
+                });
         let Some(metrics) = parse_ttf_full_metrics(&raw, &entry.family) else {
             continue;
         };
@@ -2170,7 +2348,40 @@ pub(crate) fn build_unicode_fallback_font_obj(
             .and_then(|t| raw.get(t.offset..t.offset + t.length))
             .and_then(|b| read_u16_be(b, 34))
             .unwrap_or(1) as usize;
-        if can_shape_all {
+        if has_bengali {
+            // Do not settle for nominal Unicode coverage or unshaped fallback.
+            // Verify the exact text through the selected font’s Bengali GSUB/GPOS.
+            let clusters: Option<Vec<_>> = lines
+                .iter()
+                .zip(&bengali_lines)
+                .map(|(line, &is_bengali)| {
+                    if is_bengali {
+                        bengali::shape_line(&raw, line).map(Some)
+                    } else {
+                        Some(None)
+                    }
+                })
+                .collect();
+            let Some(clusters) = clusters else {
+                continue;
+            };
+            let Some((compiled, layouts)) = bengali::compile_clusters(&raw, clusters) else {
+                continue;
+            };
+            let compiled_tables = parse_tables(&compiled);
+            let compiled_hmetrics = compiled_tables
+                .as_ref()
+                .and_then(|t| t.get(b"hhea"))
+                .and_then(|r| read_u16_be(&compiled, r.offset + 34))
+                .unwrap_or(num_hmetrics as u16) as usize;
+            let compiled_metrics =
+                parse_ttf_full_metrics(&compiled, &entry.family).unwrap_or(metrics);
+            if can_shape_all {
+                chosen = Some((entry, compiled, compiled_metrics, compiled_hmetrics, gsub));
+                chosen_bengali = Some(layouts);
+                break;
+            }
+        } else if can_shape_all {
             chosen = Some((entry, raw, metrics, num_hmetrics, gsub));
             break;
         } else if fallback_unshaped.is_none() {
@@ -2180,7 +2391,7 @@ pub(crate) fn build_unicode_fallback_font_obj(
 
     let Some((entry, raw, metrics, num_hmetrics, gsub)) = chosen.or(fallback_unshaped) else {
         return Err(PdfError::InvalidInput(
-            "No installed embeddable TrueType font covers all characters in this edit.".into(),
+            if has_bengali { "No installed embeddable TrueType font can shape all Bengali text in this edit. Install or select a Bengali-capable TrueType font (e.g. Noto Sans Bengali). For mixed scripts, use a font that covers both or separate the text into blocks." } else { "No installed embeddable TrueType font covers all characters in this edit." }.into(),
         ));
     };
 
@@ -2204,7 +2415,10 @@ pub(crate) fn build_unicode_fallback_font_obj(
     let gid_width_1000 = |gid: u16| -> u16 {
         let idx = (gid as usize).min(last_hm);
         read_u16_be(hmtx_b, idx * 4)
-            .map(|adv| ((adv as u32) * 1000 / upem).min(4000) as u16)
+            .map(|adv| {
+                ((adv as u32) * 1000 / upem).min(if has_bengali { u16::MAX as u32 } else { 4000 })
+                    as u16
+            })
             .unwrap_or(500)
     };
 
@@ -2230,7 +2444,26 @@ pub(crate) fn build_unicode_fallback_font_obj(
     let mut out_lines: Vec<Vec<ShapedGlyph>> = Vec::with_capacity(shaped_lines.len());
     let mut line_widths_1000: Vec<f32> = Vec::with_capacity(shaped_lines.len());
 
-    for (logical_glyphs, _) in &shaped_lines {
+    for (line_idx, (logical_glyphs, _)) in shaped_lines.iter().enumerate() {
+        if let Some(clusters) = chosen_bengali
+            .as_ref()
+            .and_then(|layouts| layouts[line_idx].as_ref())
+        {
+            let mut x = 0.0_f32;
+            let mut placed = Vec::with_capacity(clusters.len());
+            for cluster in clusters {
+                let cid = assign_cid(cluster.gid, &cluster.logical, cluster.advance == 0);
+                placed.push(ShapedGlyph {
+                    cid,
+                    x_offset_1000: x,
+                    is_mark: cluster.advance == 0,
+                });
+                x += f32::from(gid_width_1000(cluster.gid));
+            }
+            out_lines.push(placed);
+            line_widths_1000.push(x);
+            continue;
+        }
         // Resolve font glyph IDs and CIDs in logical order first.
         let mut resolved: Vec<(LogicalGlyph, u16, f32)> = Vec::with_capacity(logical_glyphs.len());
         for g in logical_glyphs {
@@ -2363,10 +2596,16 @@ pub(crate) fn build_unicode_fallback_font_obj(
     }
 
     let mut font_enc = ZlibEncoder::new(Vec::new(), Compression::default());
-    font_enc.write_all(&blank_unused_glyphs(&raw, &cid_to_gid))?;
+    let mut subset = blank_unused_glyphs(&raw, &cid_to_gid);
+    if has_bengali {
+        subset = bengali::rechecksum(&subset).ok_or_else(|| {
+            PdfError::InvalidInput("Unable to finalize shaped Bengali font.".into())
+        })?;
+    }
+    font_enc.write_all(&subset)?;
     let font_file_id = doc.add_object(Stream::new(
         dictionary! {
-            "Length1" => raw.len() as i64,
+            "Length1" => subset.len() as i64,
             "Filter" => "FlateDecode",
         },
         font_enc.finish()?,
@@ -2481,6 +2720,7 @@ pub(crate) fn build_unicode_fallback_font_obj(
             font_family: classify_fallback_family(&entry.family).to_string(),
             lines: out_lines,
             line_widths_1000,
+            bengali_lines,
         },
     ))
 }
@@ -2518,6 +2758,131 @@ pub(crate) fn embed_unicode_fallback_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bengali_missing_font_coverage_fails_without_emitting_boxes() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/PaperbatBengaliTest-Regular.ttf");
+        let entry = parse_ttf_header_names(&fixture).unwrap();
+        let mut doc = Document::with_version("1.5");
+        let result = build_unicode_fallback_font_with_fonts(
+            &mut doc,
+            &["ABC বাংলা"],
+            None,
+            false,
+            false,
+            "Bengali".to_string(),
+            &[entry],
+        );
+        assert!(
+            matches!(result, Err(PdfError::InvalidInput(message)) if message.contains("No installed embeddable TrueType font can shape"))
+        );
+        assert!(
+            doc.objects.is_empty(),
+            "failed shaping must not create invalid PDF resources"
+        );
+    }
+
+    #[test]
+    fn bengali_fixture_embeds_extracts_and_renders_with_logical_cids() {
+        use lopdf::content::Content;
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/PaperbatBengaliTest-Regular.ttf");
+        let entry = parse_ttf_header_names(&fixture).unwrap();
+        let sample = "ক্ষিত্র জ্ঞান শ্রদ্ধা কি কো র্কি চাঁদ ক্\u{200c}ষ ক্\u{200d}ষ ১২৩। বাংলা";
+        let mut doc = Document::with_version("1.5");
+        let (font_id, fallback) = build_unicode_fallback_font_with_fonts(
+            &mut doc,
+            &[sample],
+            Some(&entry.family),
+            false,
+            false,
+            "Bengali".to_string(),
+            std::slice::from_ref(&entry),
+        )
+        .unwrap();
+        let font = doc.get_dictionary(font_id).unwrap();
+        let cid_font_id = font.get(b"DescendantFonts").unwrap().as_array().unwrap()[0]
+            .as_reference()
+            .unwrap();
+        let cid_font = doc.get_dictionary(cid_font_id).unwrap();
+        let cidmap = doc
+            .get_object(
+                cid_font
+                    .get(b"CIDToGIDMap")
+                    .unwrap()
+                    .as_reference()
+                    .unwrap(),
+            )
+            .unwrap()
+            .as_stream()
+            .unwrap()
+            .decompressed_content()
+            .unwrap();
+        let glyphs = &fallback.lines[0];
+        assert!(
+            glyphs.len() < sample.chars().count(),
+            "shaping should reduce the number of logical PDF glyphs"
+        );
+        for sg in glyphs {
+            assert_ne!(
+                read_u16_be(&cidmap, usize::from(sg.cid) * 2),
+                Some(0),
+                "no visible cluster may map to .notdef"
+            );
+        }
+        let mut ops = Vec::new();
+        crate::edit_in_place::append_unicode_fallback_ops(
+            &mut ops,
+            &crate::edit_in_place::ReplacementRenderParams {
+                font_key: &fallback.font_key,
+                font_family: &fallback.font_family,
+                bold: false,
+                embedded_widths: None,
+                size: 24.0,
+                px: 20.0,
+                py: 70.0,
+                anchor_x1: 580.0,
+                page_bounds_x: (0.0, 620.0),
+                align: "left",
+                angle_deg: 0.0,
+                color: crate::RgbColor {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                },
+                highlight_color: None,
+                underline: false,
+                strikethrough: false,
+                script: "",
+                letter_spacing: 0.0,
+                line_height: 1.2,
+                new_text: sample,
+            },
+            &fallback,
+        );
+        assert_eq!(ops.iter().filter(|o| o.operator == "Tj").count(), 1);
+        let pages_id = doc.new_object_id();
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            Content { operations: ops }.encode().unwrap(),
+        ));
+        let page_id = doc.add_object(dictionary! { "Type" => "Page", "Parent" => pages_id, "MediaBox" => vec![0.into(), 0.into(), 620.into(), 120.into()], "Contents" => content_id, "Resources" => dictionary! { "Font" => dictionary! { "Bengali" => font_id } } });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! { "Type" => "Pages", "Kids" => vec![Object::Reference(page_id)], "Count" => 1 }));
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog);
+        assert_eq!(crate::layout::extract_page_text(&doc, page_id), sample);
+        let mut pdf = Vec::new();
+        doc.save_to(&mut pdf).unwrap();
+        let rendered = crate::render::render_page_png_from_bytes(pdf, 1, 2.0).unwrap();
+        let rgb = image::load_from_memory(&rendered.png_bytes)
+            .unwrap()
+            .to_rgb8();
+        assert!(
+            rgb.pixels().filter(|p| p[0] < 128).count() > 200,
+            "rendered shaped outlines should create visible ink"
+        );
+    }
 
     #[test]
     fn shape_persian_zwnj_breaks_joining_and_preserves_tounicode() {

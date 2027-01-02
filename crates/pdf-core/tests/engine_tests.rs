@@ -1630,3 +1630,1274 @@ fn ocr_language_validation_uses_installed_languages() {
     .unwrap();
     assert!(old.engine_languages.is_empty());
 }
+
+#[test]
+fn bengali_conjunct_text_create_edit_and_render_roundtrip() {
+    let fonts = pdf_core::list_system_fonts();
+    let preferred = [
+        "Noto Sans Bengali",
+        "Noto Serif Bengali",
+        "Nirmala UI",
+        "Vrinda",
+        "Shonar Bangla",
+    ]
+    .into_iter()
+    .find(|name| fonts.iter().any(|f| f.family == *name));
+    let Some(preferred) = preferred else {
+        // Font shaping is tested independently with an OFL font fixture in fonts::bengali.
+        // Public API uses real installed fonts; do not make platform CI install a font.
+        eprintln!("Skipping installed-font integration test: no known Bengali font");
+        return;
+    };
+    let dir = temp_dir("bengali_edit");
+    let input = dir.join("input.pdf");
+    let added = dir.join("added.pdf");
+    let edited = dir.join("edited.pdf");
+    let added_text = "ক্ষিত্র জ্ঞান শ্রদ্ধা কি কো চাঁদ ১২৩।";
+    let replacement = "বাংলা যুক্তাক্ষর র্কি ক্\u{200c}ষ ক্\u{200d}ষ";
+    create_sample_pdf(&input, 1).unwrap();
+    pdf_core::add_text_annotation_styled(
+        &input,
+        1,
+        added_text,
+        0.1,
+        0.7,
+        24.0,
+        preferred,
+        false,
+        false,
+        false,
+        false,
+        RgbColor {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+        },
+        &added,
+    )
+    .unwrap();
+    let text = extract_text(&added, None).unwrap();
+    assert!(text.contains(added_text), "added text: {text:?}");
+    let mut inspected = inspect_page_elements(&added, 1).unwrap();
+    let block = inspected
+        .text_blocks
+        .iter()
+        .find(|b| b.text == added_text)
+        .expect("full Bengali line should be editable");
+    assert!(
+        block.font_name.to_ascii_lowercase().contains("bengali")
+            || preferred == "Nirmala UI"
+            || preferred == "Vrinda"
+            || preferred == "Shonar Bangla",
+        "unexpected font: {}",
+        block.font_name
+    );
+    pdf_core::edit_text_block_styled(
+        &added,
+        1,
+        block.op_index,
+        replacement,
+        &pdf_core::TextEditStyle::default(),
+        &edited,
+    )
+    .unwrap();
+    let text = extract_text(&edited, None).unwrap();
+    assert!(text.contains(replacement), "edited text: {text:?}");
+    assert!(
+        !text.contains(added_text),
+        "original text remains after replacement"
+    );
+    inspected = inspect_page_elements(&edited, 1).unwrap();
+    assert!(inspected.text_blocks.iter().any(|b| b.text == replacement));
+    let rendered = render_page_png(&edited, 1, 1.5).unwrap();
+    assert!(!rendered.png_bytes.is_empty());
+}
+
+#[test]
+fn reposition_image_keeps_other_content_and_moves_only_selected_instance() {
+    let dir = temp_dir("move_image");
+    let original = dir.join("original.pdf");
+    let png = dir.join("image.png");
+    let first = dir.join("first.pdf");
+    let second = dir.join("second.pdf");
+    let output = dir.join("moved.pdf");
+    create_sample_pdf(&original, 1).unwrap();
+    RgbaImage::from_pixel(50, 30, Rgba([255, 0, 0, 255]))
+        .save(&png)
+        .unwrap();
+    let a = NormalizedRect {
+        x: 0.1,
+        y: 0.25,
+        width: 0.2,
+        height: 0.15,
+    };
+    let b = NormalizedRect {
+        x: 0.6,
+        y: 0.6,
+        width: 0.2,
+        height: 0.15,
+    };
+    insert_image_on_page(&original, 1, &png, a, &first).unwrap();
+    insert_image_on_page(&first, 1, &png, b, &second).unwrap();
+    let before = inspect_page_elements(&second, 1).unwrap();
+    assert_eq!(before.image_blocks.len(), 2);
+    let selected = before
+        .image_blocks
+        .iter()
+        .find(|img| (img.x - 0.1).abs() < 0.01)
+        .unwrap();
+    let other = before
+        .image_blocks
+        .iter()
+        .find(|img| img.op_index != selected.op_index)
+        .unwrap();
+    let target = NormalizedRect {
+        x: 0.3,
+        y: 0.4,
+        width: 0.25,
+        height: 0.2,
+    };
+    pdf_core::reposition_pdf_image(&second, 1, selected.op_index, target, &output).unwrap();
+    let after = inspect_page_elements(&output, 1).unwrap();
+    assert_eq!(after.image_blocks.len(), 2);
+    let moved = after
+        .image_blocks
+        .iter()
+        .find(|img| (img.x - target.x).abs() < 0.01)
+        .unwrap();
+    assert!((moved.y - target.y).abs() < 0.01);
+    assert!((moved.width - target.width).abs() < 0.01);
+    assert!((moved.height - target.height).abs() < 0.01);
+    assert!(
+        after
+            .image_blocks
+            .iter()
+            .any(|img| (img.x - other.x).abs() < 0.01
+                && (img.y - other.y).abs() < 0.01
+                && (img.width - other.width).abs() < 0.01
+                && (img.height - other.height).abs() < 0.01)
+    );
+    assert_eq!(
+        extract_text(&second, None).unwrap(),
+        extract_text(&output, None).unwrap()
+    );
+    let rendered = render_page_png(&output, 1, 1.0).unwrap();
+    let image = image::load_from_memory(&rendered.png_bytes)
+        .unwrap()
+        .to_rgb8();
+    let moved_center = image.get_pixel(
+        (rendered.width as f32 * 0.4) as u32,
+        (rendered.height as f32 * 0.5) as u32,
+    );
+    assert!(moved_center[0] > 220 && moved_center[1] < 40 && moved_center[2] < 40);
+    let old_center = image.get_pixel(
+        (rendered.width as f32 * 0.2) as u32,
+        (rendered.height as f32 * 0.32) as u32,
+    );
+    assert!(old_center[1] > 220 && old_center[2] > 220);
+    let copied = dir.join("copied.pdf");
+    let copy_rect = NormalizedRect {
+        x: 0.05,
+        y: 0.75,
+        width: target.width,
+        height: target.height,
+    };
+    pdf_core::transform_pdf_object(
+        &output,
+        1,
+        pdf_core::EditableObjectKind::Image,
+        moved.op_index,
+        copy_rect,
+        true,
+        &copied,
+    )
+    .unwrap();
+    let copy_info = inspect_page_elements(&copied, 1).unwrap();
+    assert_eq!(copy_info.image_blocks.len(), 3);
+    let copy_img = rgb_page(&copied, 1);
+    for rect in [target, copy_rect, b] {
+        let p = copy_img.get_pixel(
+            ((rect.x + rect.width / 2.0) * copy_img.width() as f32) as u32,
+            ((rect.y + rect.height / 2.0) * copy_img.height() as f32) as u32,
+        );
+        assert!(p[0] > 220 && p[1] < 40 && p[2] < 40);
+    }
+    let bad = NormalizedRect { x: 0.95, ..target };
+    assert!(pdf_core::reposition_pdf_image(&second, 1, selected.op_index, bad, &output).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn object_fixture(path: &std::path::Path, contents: &[u8]) {
+    create_sample_pdf(path, 2).unwrap();
+    let mut doc = lopdf::Document::load(path).unwrap();
+    let stream = doc.add_object(lopdf::Stream::new(
+        lopdf::Dictionary::new(),
+        contents.to_vec(),
+    ));
+    // Deliberately share the page contents across two pages.
+    for id in doc.get_pages().values() {
+        doc.get_dictionary_mut(*id).unwrap().set("Contents", stream);
+    }
+    doc.save(path).unwrap();
+}
+
+// Two pages share their original content stream and image resource. /Mask is a
+// page-space transparency group rather than an image-local /SMask.
+fn masked_image_fixture(path: &std::path::Path, contents: &[u8]) {
+    object_fixture(path, contents);
+    let mut doc = lopdf::Document::load(path).unwrap();
+    let image_id = doc.add_object(lopdf::Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image",
+            "Width" => 2, "Height" => 2,
+            "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8,
+        },
+        [255, 0, 0].repeat(4),
+    ));
+    let mask_id = doc.add_object(lopdf::Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Form",
+            "BBox" => vec![100.into(), 100.into(), 500.into(), 700.into()],
+            "Group" => dictionary! { "S" => "Transparency", "CS" => "DeviceRGB" },
+            "Resources" => dictionary! {},
+        },
+        b"1 g 120 500 40 80 re f".to_vec(),
+    ));
+    for id in doc.get_pages().values() {
+        let page = doc.get_dictionary_mut(*id).unwrap();
+        page.set(
+            "CropBox",
+            vec![100.into(), 100.into(), 500.into(), 700.into()],
+        );
+        page.set(
+            "Resources",
+            dictionary! {
+                "XObject" => dictionary! { "Im0" => image_id },
+                "ExtGState" => dictionary! {
+                    "Mask" => dictionary! {
+                        "Type" => "ExtGState",
+                        "SMask" => dictionary! { "S" => "Alpha", "G" => mask_id },
+                    },
+                },
+            },
+        );
+    }
+    doc.save(path).unwrap();
+}
+
+#[test]
+fn editable_image_rejects_external_soft_mask_and_preserves_safe_instance() {
+    use pdf_core::{EditableObjectKind, transform_pdf_object};
+    let dir = temp_dir("object_masked_image");
+    let original = dir.join("original.pdf");
+    let output = dir.join("output.pdf");
+    let rejected = dir.join("rejected.pdf");
+    masked_image_fixture(
+        &original,
+        b"q /Mask gs 100 0 0 80 120 500 cm /Im0 Do Q\nq 100 0 0 80 320 360 cm /Im0 Do Q",
+    );
+    let before = inspect_page_elements(&original, 1).unwrap();
+    assert_eq!(before.image_blocks.len(), 2);
+    let masked = &before.image_blocks[0];
+    let safe = &before.image_blocks[1];
+
+    // Confirm the mask actually clips this drawing in the renderer; its two
+    // image uses share the same pixels, but only the upper one is masked.
+    let original_img = rgb_page(&original, 1);
+    let pixel_at_pdf = |x: u32, y: u32| {
+        *original_img.get_pixel(
+            ((x - 100) * original_img.width()) / 400,
+            ((700 - y) * original_img.height()) / 600,
+        )
+    };
+    assert_eq!(pixel_at_pdf(140, 540).0, [255, 0, 0]);
+    assert_eq!(pixel_at_pdf(200, 540).0, [255, 255, 255]);
+    assert_eq!(pixel_at_pdf(370, 400).0, [255, 0, 0]);
+    assert!(
+        !masked.can_transform,
+        "external soft mask is fixed to its original location"
+    );
+    assert!(safe.can_transform, "Q restored the unmasked graphics state");
+    let target = NormalizedRect {
+        x: 0.55,
+        y: 0.75,
+        width: safe.width,
+        height: safe.height,
+    };
+    for duplicate in [false, true] {
+        assert!(
+            transform_pdf_object(
+                &original,
+                1,
+                EditableObjectKind::Image,
+                masked.op_index,
+                target,
+                duplicate,
+                &rejected,
+            )
+            .is_err()
+        );
+        assert!(!rejected.exists());
+    }
+    transform_pdf_object(
+        &original,
+        1,
+        EditableObjectKind::Image,
+        safe.op_index,
+        target,
+        false,
+        &output,
+    )
+    .unwrap();
+    let after = inspect_page_elements(&output, 1).unwrap();
+    assert!(!after.image_blocks[0].can_transform);
+    assert!(after.image_blocks[1].can_transform);
+    let moved_img = rgb_page(&output, 1);
+    // Upper, masked drawing must remain pixel-identical.
+    for y in 0..original_img.height() / 3 {
+        for x in 0..original_img.width() {
+            assert_eq!(original_img.get_pixel(x, y), moved_img.get_pixel(x, y));
+        }
+    }
+    assert_eq!(rgb_page(&original, 2), rgb_page(&output, 2));
+    let copied = dir.join("copied.pdf");
+    let copy_target = NormalizedRect {
+        x: 0.1,
+        y: 0.55,
+        ..target
+    };
+    transform_pdf_object(
+        &output,
+        1,
+        EditableObjectKind::Image,
+        after.image_blocks[1].op_index,
+        copy_target,
+        true,
+        &copied,
+    )
+    .unwrap();
+    let copied_img = rgb_page(&copied, 1);
+    for rect in [target, copy_target] {
+        let pixel = copied_img.get_pixel(
+            ((rect.x + rect.width / 2.0) * copied_img.width() as f32) as u32,
+            ((rect.y + rect.height / 2.0) * copied_img.height() as f32) as u32,
+        );
+        assert_eq!(pixel.0, [255, 0, 0]);
+    }
+    assert_eq!(rgb_page(&original, 2), rgb_page(&copied, 2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn editable_image_rejects_crop_clipped_bounds_on_rotated_page() {
+    use pdf_core::{EditableObjectKind, transform_pdf_object};
+    let dir = temp_dir("object_crop_image");
+    let original = dir.join("original.pdf");
+    let rejected = dir.join("rejected.pdf");
+    let output = dir.join("output.pdf");
+    masked_image_fixture(
+        &original,
+        b"q 100 0 0 80 50 220 cm /Im0 Do Q\nq 100 0 0 80 320 360 cm /Im0 Do Q",
+    );
+    let mut doc = lopdf::Document::load(&original).unwrap();
+    let page = doc.get_pages()[&1];
+    doc.get_dictionary_mut(page).unwrap().set("Rotate", 90);
+    doc.save(&original).unwrap();
+    let before = inspect_page_elements(&original, 1).unwrap();
+    assert_eq!(before.image_blocks.len(), 2);
+    let partial = &before.image_blocks[0];
+    let safe = &before.image_blocks[1];
+    // Actual source width of 100 pt is cropped to 50 pt; exposing that
+    // clamped overlay as a transform target would distort the source image.
+    assert_rect_close(
+        NormalizedRect {
+            x: partial.x,
+            y: partial.y,
+            width: partial.width,
+            height: partial.height,
+        },
+        NormalizedRect {
+            x: 0.2,
+            y: 0.0,
+            width: 80.0 / 600.0,
+            height: 50.0 / 400.0,
+        },
+        0.002,
+    );
+    let original_img = rgb_page(&original, 1);
+    assert_eq!(
+        original_img
+            .get_pixel(
+                (original_img.width() as f32 * 0.26) as u32,
+                (original_img.height() as f32 * 0.06) as u32,
+            )
+            .0,
+        [255, 0, 0]
+    );
+    assert!(
+        !partial.can_transform,
+        "a clamped overlay cannot preserve the image's full extent"
+    );
+    assert!(safe.can_transform);
+    let target = NormalizedRect {
+        x: 0.7,
+        y: 0.2,
+        width: safe.width,
+        height: safe.height,
+    };
+    for duplicate in [false, true] {
+        assert!(
+            transform_pdf_object(
+                &original,
+                1,
+                EditableObjectKind::Image,
+                partial.op_index,
+                target,
+                duplicate,
+                &rejected,
+            )
+            .is_err()
+        );
+        assert!(!rejected.exists());
+    }
+    transform_pdf_object(
+        &original,
+        1,
+        EditableObjectKind::Image,
+        safe.op_index,
+        target,
+        false,
+        &output,
+    )
+    .unwrap();
+    let moved_img = rgb_page(&output, 1);
+    // Crop-bound image stays untouched. The other image moved as requested.
+    for y in 0..original_img.height() / 7 {
+        for x in 0..original_img.width() {
+            assert_eq!(original_img.get_pixel(x, y), moved_img.get_pixel(x, y));
+        }
+    }
+    let after = inspect_page_elements(&output, 1).unwrap();
+    assert!(!after.image_blocks[0].can_transform);
+    let moved = &after.image_blocks[1];
+    assert!(moved.can_transform);
+    assert_rect_close(
+        NormalizedRect {
+            x: moved.x,
+            y: moved.y,
+            width: moved.width,
+            height: moved.height,
+        },
+        target,
+        0.002,
+    );
+    assert_eq!(
+        moved_img
+            .get_pixel(
+                ((target.x + target.width / 2.0) * moved_img.width() as f32) as u32,
+                ((target.y + target.height / 2.0) * moved_img.height() as f32) as u32,
+            )
+            .0,
+        [255, 0, 0]
+    );
+    assert_eq!(rgb_page(&original, 2), rgb_page(&output, 2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn editable_image_uses_nearest_resources_not_shadowed_ancestor_xobjects() {
+    use pdf_core::{EditableObjectKind, transform_pdf_object};
+    let dir = temp_dir("object_inherited_image");
+    let original = dir.join("original.pdf");
+    let moved = dir.join("moved.pdf");
+    masked_image_fixture(&original, b"q 100 0 0 80 120 500 cm /Im0 Do Q");
+    let mut doc = lopdf::Document::load(&original).unwrap();
+    let pages = doc.get_pages();
+    let first = pages[&1];
+    let second = pages[&2];
+    let parent = doc
+        .get_dictionary(first)
+        .unwrap()
+        .get(b"Parent")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let inherited = doc
+        .get_dictionary_mut(first)
+        .unwrap()
+        .remove(b"Resources")
+        .unwrap();
+    let inherited_id = doc.add_object(inherited);
+    doc.get_dictionary_mut(parent)
+        .unwrap()
+        .set("Resources", inherited_id);
+    // Page 2 legally overrides the complete inherited resource dictionary.
+    // Its /Im0 references a Form, not the ancestor's Image. The shared content
+    // stream therefore renders red on page 1 and green on page 2.
+    let form = doc.add_object(lopdf::Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()],
+            "Resources" => dictionary! {},
+        },
+        b"0 1 0 rg 0 0 1 1 re f".to_vec(),
+    ));
+    doc.get_dictionary_mut(second).unwrap().set(
+        "Resources",
+        dictionary! {
+            "XObject" => dictionary! { "Im0" => form },
+        },
+    );
+    doc.save(&original).unwrap();
+    let red = rgb_page(&original, 1);
+    let green = rgb_page(&original, 2);
+    assert!(color_bounds(&red, 0).is_some());
+    assert!(color_bounds(&green, 1).is_some());
+    let inherited = inspect_page_elements(&original, 1).unwrap();
+    assert_eq!(inherited.image_blocks.len(), 1);
+    let selected = &inherited.image_blocks[0];
+    assert!(selected.can_transform);
+    assert!(
+        inspect_page_elements(&original, 2)
+            .unwrap()
+            .image_blocks
+            .is_empty()
+    );
+    let target = NormalizedRect {
+        x: 0.6,
+        y: 0.65,
+        width: selected.width,
+        height: selected.height,
+    };
+    assert!(
+        transform_pdf_object(
+            &original,
+            2,
+            EditableObjectKind::Image,
+            selected.op_index,
+            target,
+            false,
+            &moved,
+        )
+        .is_err()
+    );
+    assert!(!moved.exists());
+    transform_pdf_object(
+        &original,
+        1,
+        EditableObjectKind::Image,
+        selected.op_index,
+        target,
+        false,
+        &moved,
+    )
+    .unwrap();
+    assert_rect_close(
+        color_bounds(&rgb_page(&moved, 1), 0).unwrap(),
+        target,
+        0.004,
+    );
+    assert_eq!(rgb_page(&moved, 2), green);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn rgb_page(path: &std::path::Path, page: u32) -> image::RgbImage {
+    image::load_from_memory(&render_page_png(path, page, 1.0).unwrap().png_bytes)
+        .unwrap()
+        .to_rgb8()
+}
+
+fn color_bounds(img: &image::RgbImage, channel: usize) -> Option<NormalizedRect> {
+    let (mut left, mut top, mut right, mut bottom) = (img.width(), img.height(), 0, 0);
+    for (x, y, pixel) in img.enumerate_pixels() {
+        if pixel[channel] > 170 && (0..3).filter(|i| *i != channel).all(|i| pixel[i] < 100) {
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x + 1);
+            bottom = bottom.max(y + 1);
+        }
+    }
+    (right > left && bottom > top).then(|| NormalizedRect {
+        x: left as f32 / img.width() as f32,
+        y: top as f32 / img.height() as f32,
+        width: (right - left) as f32 / img.width() as f32,
+        height: (bottom - top) as f32 / img.height() as f32,
+    })
+}
+
+fn assert_rect_close(a: NormalizedRect, b: NormalizedRect, tolerance: f32) {
+    for (left, right) in [
+        (a.x, b.x),
+        (a.y, b.y),
+        (a.width, b.width),
+        (a.height, b.height),
+    ] {
+        assert!(
+            (left - right).abs() <= tolerance,
+            "{a:?} differs from {b:?}"
+        );
+    }
+}
+
+#[test]
+fn editable_text_object_transform_and_duplicate_preserve_original_glyphs_and_other_lines() {
+    use pdf_core::{EditableObjectKind, transform_pdf_object};
+    let dir = temp_dir("object_text");
+    let original = dir.join("original.pdf");
+    let moved = dir.join("moved.pdf");
+    let duplicated = dir.join("duplicated.pdf");
+    object_fixture(&original, b"BT /F1 20 Tf 30 TL 0 0 1 rg 60 730 Td (FIRST) Tj 1 0 0 rg 2 0 (MOVE) \" 0 0 1 rg [-10000 (NEAR)] TJ T* (KEEP) Tj ET\n0 1 0 rg 50 250 100 50 re f");
+    let before = inspect_page_elements(&original, 1).unwrap();
+    let block = before
+        .text_blocks
+        .iter()
+        .find(|t| t.text == "MOVE")
+        .unwrap();
+    assert!(block.can_transform);
+    let target = NormalizedRect {
+        x: block.x + 0.3,
+        y: block.y + 0.15,
+        width: block.width * 1.5,
+        height: block.height * 1.5,
+    };
+    transform_pdf_object(
+        &original,
+        1,
+        EditableObjectKind::Text,
+        block.op_index,
+        target,
+        false,
+        &moved,
+    )
+    .unwrap();
+    let before_img = rgb_page(&original, 1);
+    let moved_img = rgb_page(&moved, 1);
+    let before_red = color_bounds(&before_img, 0).unwrap();
+    let moved_red = color_bounds(&moved_img, 0).unwrap();
+    // Glyph bounds differ from typographic bounds, so check the affine mapping of actual pixels.
+    let expected = NormalizedRect {
+        x: target.x + (before_red.x - block.x) * 1.5,
+        y: target.y + (before_red.y - block.y) * 1.5,
+        width: before_red.width * 1.5,
+        height: before_red.height * 1.5,
+    };
+    assert_rect_close(moved_red, expected, 0.008);
+    let blue_mask = |img: &image::RgbImage| {
+        img.pixels()
+            .map(|p| p[2] > 170 && p[0] < 100 && p[1] < 100)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(blue_mask(&before_img), blue_mask(&moved_img));
+    assert_eq!(color_bounds(&before_img, 1), color_bounds(&moved_img, 1));
+    assert_eq!(rgb_page(&original, 2), rgb_page(&moved, 2));
+    let after = inspect_page_elements(&moved, 1).unwrap();
+    let moved_block = after.text_blocks.iter().find(|t| t.text == "MOVE").unwrap();
+    assert!(moved_block.can_transform);
+    assert_rect_close(
+        NormalizedRect {
+            x: moved_block.x,
+            y: moved_block.y,
+            width: moved_block.width,
+            height: moved_block.height,
+        },
+        target,
+        0.01,
+    );
+    let duplicate_target = NormalizedRect {
+        x: 0.1,
+        y: 0.8,
+        ..target
+    };
+    transform_pdf_object(
+        &moved,
+        1,
+        EditableObjectKind::Text,
+        moved_block.op_index,
+        duplicate_target,
+        true,
+        &duplicated,
+    )
+    .unwrap();
+    let copy_info = inspect_page_elements(&duplicated, 1).unwrap();
+    assert_eq!(
+        copy_info
+            .text_blocks
+            .iter()
+            .filter(|t| t.text == "MOVE")
+            .count(),
+        2
+    );
+    assert_eq!(
+        copy_info
+            .text_blocks
+            .iter()
+            .filter(|t| t.text == "KEEP")
+            .count(),
+        1
+    );
+    assert_eq!(
+        copy_info
+            .text_blocks
+            .iter()
+            .filter(|t| t.text == "NEAR")
+            .count(),
+        1
+    );
+    let copied_img = rgb_page(&duplicated, 1);
+    assert_eq!(blue_mask(&copied_img), blue_mask(&before_img));
+    // Both original and relocated copy contain red glyph pixels.
+    for rect in [target, duplicate_target] {
+        assert!(copied_img.enumerate_pixels().any(|(x, y, p)| {
+            let x = x as f32 / copied_img.width() as f32;
+            let y = y as f32 / copied_img.height() as f32;
+            x >= rect.x
+                && x <= rect.x + rect.width
+                && y >= rect.y
+                && y <= rect.y + rect.height
+                && p[0] > 170
+                && p[1] < 100
+                && p[2] < 100
+        }));
+    }
+    assert_eq!(rgb_page(&original, 2), rgb_page(&duplicated, 2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn editable_shape_object_transform_and_duplicate_reject_compound_and_clipped_paths() {
+    use pdf_core::{EditableObjectKind, transform_pdf_object};
+    let dir = temp_dir("object_shape");
+    let original = dir.join("original.pdf");
+    let moved = dir.join("moved.pdf");
+    let duplicated = dir.join("duplicated.pdf");
+    object_fixture(&original, b"q 2 0 0 2 20 30 cm 1 0 0 rg 20 260 40 30 re f Q\n0 0 1 rg 250 600 m 300 650 l 350 600 l h f\n0 1 0 rg 40 200 30 30 re 80 200 30 30 re f\nq 10 10 50 50 re W n 0 0 0 rg 15 15 10 10 re f Q");
+    let before = inspect_page_elements(&original, 1).unwrap();
+    assert_eq!(before.shape_blocks.len(), 2);
+    let target = NormalizedRect {
+        x: 0.4,
+        y: 0.4,
+        width: 0.2,
+        height: 0.15,
+    };
+    transform_pdf_object(
+        &original,
+        1,
+        EditableObjectKind::Shape,
+        before.shape_blocks[0].op_index,
+        target,
+        false,
+        &moved,
+    )
+    .unwrap();
+    let original_img = rgb_page(&original, 1);
+    let moved_img = rgb_page(&moved, 1);
+    assert_rect_close(color_bounds(&moved_img, 0).unwrap(), target, 0.004);
+    assert_eq!(color_bounds(&original_img, 1), color_bounds(&moved_img, 1));
+    assert_eq!(color_bounds(&original_img, 2), color_bounds(&moved_img, 2));
+    assert_eq!(rgb_page(&original, 2), rgb_page(&moved, 2));
+    let after = inspect_page_elements(&moved, 1).unwrap();
+    let selected = after
+        .shape_blocks
+        .iter()
+        .find(|s| (s.x - target.x).abs() < 0.01)
+        .unwrap();
+    let duplicate_target = NormalizedRect {
+        x: 0.7,
+        y: 0.55,
+        ..target
+    };
+    transform_pdf_object(
+        &moved,
+        1,
+        EditableObjectKind::Shape,
+        selected.op_index,
+        duplicate_target,
+        true,
+        &duplicated,
+    )
+    .unwrap();
+    let copy_info = inspect_page_elements(&duplicated, 1).unwrap();
+    assert_eq!(copy_info.shape_blocks.len(), 3);
+    let copy_img = rgb_page(&duplicated, 1);
+    for rect in [target, duplicate_target] {
+        let p = copy_img.get_pixel(
+            ((rect.x + rect.width / 2.0) * copy_img.width() as f32) as u32,
+            ((rect.y + rect.height / 2.0) * copy_img.height() as f32) as u32,
+        );
+        assert!(p[0] > 220 && p[1] < 40 && p[2] < 40);
+    }
+    let doc = lopdf::Document::load(&original).unwrap();
+    let id = doc.get_pages()[&1];
+    let compound_index = doc
+        .get_and_decode_page_content(id)
+        .unwrap()
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| op.operator == "f")
+        .nth(2)
+        .unwrap()
+        .0;
+    let rejected = dir.join("rejected.pdf");
+    assert!(
+        transform_pdf_object(
+            &original,
+            1,
+            EditableObjectKind::Shape,
+            compound_index,
+            target,
+            false,
+            &rejected
+        )
+        .is_err()
+    );
+    assert!(!rejected.exists());
+    let clipped_index = doc
+        .get_and_decode_page_content(id)
+        .unwrap()
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| op.operator == "f")
+        .nth(3)
+        .unwrap()
+        .0;
+    assert!(
+        transform_pdf_object(
+            &original,
+            1,
+            EditableObjectKind::Shape,
+            clipped_index,
+            target,
+            true,
+            &rejected
+        )
+        .is_err()
+    );
+    assert!(!rejected.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn editable_shape_transform_respects_rotated_crop_box_and_rejects_text_clipping() {
+    use pdf_core::{EditableObjectKind, transform_pdf_object};
+    let dir = temp_dir("object_rotated");
+    let original = dir.join("original.pdf");
+    let output = dir.join("output.pdf");
+    object_fixture(
+        &original,
+        b"1 0 0 rg 80 300 120 90 re f\nq BT /F1 24 Tf 7 Tr 100 650 Td (CLIPPING) Tj ET Q",
+    );
+    let mut doc = lopdf::Document::load(&original).unwrap();
+    let page_id = doc.get_pages()[&1];
+    doc.get_dictionary_mut(page_id).unwrap().set(
+        "CropBox",
+        vec![20.into(), 50.into(), 550.into(), 780.into()],
+    );
+    doc.get_dictionary_mut(page_id).unwrap().set("Rotate", 90);
+    doc.save(&original).unwrap();
+    let before = inspect_page_elements(&original, 1).unwrap();
+    let shape = &before.shape_blocks[0];
+    let clipped_text = before
+        .text_blocks
+        .iter()
+        .find(|t| t.text == "CLIPPING")
+        .unwrap();
+    assert!(!clipped_text.can_transform);
+    let target = NormalizedRect {
+        x: 0.6,
+        y: 0.5,
+        width: 0.2,
+        height: 0.15,
+    };
+    assert!(
+        transform_pdf_object(
+            &original,
+            1,
+            EditableObjectKind::Text,
+            clipped_text.op_index,
+            target,
+            false,
+            &output
+        )
+        .is_err()
+    );
+    assert!(!output.exists());
+    transform_pdf_object(
+        &original,
+        1,
+        EditableObjectKind::Shape,
+        shape.op_index,
+        target,
+        false,
+        &output,
+    )
+    .unwrap();
+    let after = inspect_page_elements(&output, 1).unwrap();
+    let shape = &after.shape_blocks[0];
+    assert_rect_close(
+        NormalizedRect {
+            x: shape.x,
+            y: shape.y,
+            width: shape.width,
+            height: shape.height,
+        },
+        target,
+        0.002,
+    );
+    assert_rect_close(
+        color_bounds(&rgb_page(&output, 1), 0).unwrap(),
+        target,
+        0.004,
+    );
+    assert_eq!(rgb_page(&original, 2), rgb_page(&output, 2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn editable_shape_transform_keeps_tagged_highlight_independently_removable() {
+    use pdf_core::{
+        EditableObjectKind, add_text_highlight, delete_annotation, list_annotations,
+        transform_pdf_object,
+    };
+    let dir = temp_dir("object_highlight");
+    let original = dir.join("original.pdf");
+    let highlighted = dir.join("highlighted.pdf");
+    let moved = dir.join("moved.pdf");
+    let restored = dir.join("restored.pdf");
+    let rejected = dir.join("rejected.pdf");
+    object_fixture(&original, b"1 0 0 rg 60 300 120 90 re f");
+    let highlight = NormalizedRect {
+        x: 0.1,
+        y: 0.15,
+        width: 0.3,
+        height: 0.06,
+    };
+    add_text_highlight(
+        &original,
+        1,
+        &[highlight],
+        RgbColor {
+            r: 1.0,
+            g: 0.9,
+            b: 0.2,
+        },
+        "Highlight annotation",
+        &highlighted,
+    )
+    .unwrap();
+    let before = inspect_page_elements(&highlighted, 1).unwrap();
+    assert_eq!(
+        before.shape_blocks.len(),
+        1,
+        "tagged annotation fill is not an editable shape"
+    );
+    let shape = &before.shape_blocks[0];
+    let target = NormalizedRect {
+        x: 0.6,
+        y: 0.7,
+        width: shape.width,
+        height: shape.height,
+    };
+    let doc = lopdf::Document::load(&highlighted).unwrap();
+    let page = doc.get_pages()[&1];
+    let content = doc.get_and_decode_page_content(page).unwrap();
+    let highlight_fill = content
+        .operations
+        .iter()
+        .rposition(|op| op.operator == "f")
+        .unwrap();
+    assert_ne!(highlight_fill, shape.op_index);
+    assert!(
+        transform_pdf_object(
+            &highlighted,
+            1,
+            EditableObjectKind::Shape,
+            highlight_fill,
+            target,
+            true,
+            &rejected,
+        )
+        .is_err()
+    );
+    assert!(!rejected.exists());
+    transform_pdf_object(
+        &highlighted,
+        1,
+        EditableObjectKind::Shape,
+        shape.op_index,
+        target,
+        false,
+        &moved,
+    )
+    .unwrap();
+
+    let original_img = rgb_page(&highlighted, 1);
+    let moved_img = rgb_page(&moved, 1);
+    for y in 0..original_img.height() / 3 {
+        for x in 0..original_img.width() {
+            assert_eq!(original_img.get_pixel(x, y), moved_img.get_pixel(x, y));
+        }
+    }
+    assert_rect_close(color_bounds(&moved_img, 0).unwrap(), target, 0.004);
+    let annotations = list_annotations(&moved).unwrap();
+    assert_eq!(annotations.len(), 1);
+    assert_eq!(annotations[0].contents, "Highlight annotation");
+    assert_eq!(annotations[0].subtype, "Highlight");
+    delete_annotation(&moved, 1, annotations[0].annot_index, &restored).unwrap();
+    assert!(list_annotations(&restored).unwrap().is_empty());
+    let restored_img = rgb_page(&restored, 1);
+    assert_eq!(
+        restored_img
+            .get_pixel(
+                ((highlight.x + highlight.width / 2.0) * restored_img.width() as f32) as u32,
+                ((highlight.y + highlight.height / 2.0) * restored_img.height() as f32) as u32,
+            )
+            .0,
+        [255, 255, 255]
+    );
+    assert_rect_close(color_bounds(&restored_img, 0).unwrap(), target, 0.004);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn editable_text_standard_font_duplicate_preserves_actual_horizontal_position() {
+    use pdf_core::{EditableObjectKind, transform_pdf_object};
+    let dir = temp_dir("object_standard_font");
+    let original = dir.join("original.pdf");
+    let moved = dir.join("moved.pdf");
+    let duplicated = dir.join("duplicated.pdf");
+    // Helvetica is Standard-14 without explicit /Widths. Its I advance is 278,
+    // not the old approximate 222, so a preceding long run exposes cumulative error.
+    object_fixture(&original, b"BT /F1 20 Tf 0 0 1 rg 60 730 Td (IIIIIIIIIIIIIIIIIIIIIIIII) Tj 1 0 0 rg [-3000 (MOVE)] TJ 0 1 0 rg [-3000 (KEEP)] TJ ET");
+    let before = inspect_page_elements(&original, 1).unwrap();
+    let selected = before
+        .text_blocks
+        .iter()
+        .find(|t| t.text == "MOVE")
+        .unwrap();
+    assert!(selected.can_transform);
+    let target = NormalizedRect {
+        x: selected.x,
+        y: 0.6,
+        width: selected.width,
+        height: selected.height,
+    };
+    transform_pdf_object(
+        &original,
+        1,
+        EditableObjectKind::Text,
+        selected.op_index,
+        target,
+        false,
+        &moved,
+    )
+    .unwrap();
+    transform_pdf_object(
+        &original,
+        1,
+        EditableObjectKind::Text,
+        selected.op_index,
+        target,
+        true,
+        &duplicated,
+    )
+    .unwrap();
+    // A pure move must not introduce tiny non-unit scales from the normalized
+    // rectangle's f32 round-trip. The two inserted matrices are exact inverses.
+    for path in [&moved, &duplicated] {
+        let doc = lopdf::Document::load(path).unwrap();
+        let content = doc
+            .get_and_decode_page_content(doc.get_pages()[&1])
+            .unwrap();
+        let cms: Vec<_> = content
+            .operations
+            .iter()
+            .filter(|op| op.operator == "cm")
+            .collect();
+        assert_eq!(cms.len(), 2);
+        let matrix = |op: &lopdf::content::Operation| {
+            op.operands
+                .iter()
+                .map(|operand| match operand {
+                    lopdf::Object::Real(n) => *n,
+                    lopdf::Object::Integer(n) => *n as f64,
+                    _ => panic!("non-numeric transform"),
+                })
+                .collect::<Vec<_>>()
+        };
+        let forward = matrix(cms[0]);
+        let inverse = matrix(cms[1]);
+        assert_eq!(forward[..4], [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(inverse[..4], [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(forward[4] + inverse[4], 0.0);
+        assert_eq!(forward[5] + inverse[5], 0.0);
+    }
+    let old = rgb_page(&original, 1);
+    let moved_img = rgb_page(&moved, 1);
+    let copied_img = rgb_page(&duplicated, 1);
+    let old_red = color_bounds(&old, 0).unwrap();
+    assert!(
+        (selected.x - old_red.x).abs() <= 0.008,
+        "overlay geometry must track actual glyphs"
+    );
+    let moved_red = color_bounds(&moved_img, 0).unwrap();
+    let cropped_copy = image::imageops::crop_imm(
+        &copied_img,
+        0,
+        copied_img.height() / 2,
+        copied_img.width(),
+        copied_img.height() - copied_img.height() / 2,
+    )
+    .to_image();
+    let copy_red = color_bounds(&cropped_copy, 0).unwrap();
+    assert!((old_red.x - moved_red.x).abs() <= 0.003);
+    assert!(
+        (old_red.x - copy_red.x).abs() <= 0.003,
+        "duplicated glyphs do not match original x: original {old_red:?}, copy {copy_red:?}"
+    );
+    assert!((old_red.width - copy_red.width).abs() <= 0.003);
+    let before_blue = color_bounds(&old, 2).unwrap();
+    assert_eq!(color_bounds(&moved_img, 2).unwrap(), before_blue);
+    assert_eq!(color_bounds(&copied_img, 2).unwrap(), before_blue);
+    let before_green = color_bounds(&old, 1).unwrap();
+    assert_eq!(color_bounds(&moved_img, 1).unwrap(), before_green);
+    assert_eq!(color_bounds(&copied_img, 1).unwrap(), before_green);
+    for y in 0..old.height() / 2 {
+        for x in 0..old.width() {
+            assert_eq!(old.get_pixel(x, y), copied_img.get_pixel(x, y));
+        }
+    }
+    let copy_info = inspect_page_elements(&duplicated, 1).unwrap();
+    assert_eq!(
+        copy_info
+            .text_blocks
+            .iter()
+            .filter(|t| t.text == "MOVE")
+            .count(),
+        2
+    );
+    assert_eq!(
+        copy_info
+            .text_blocks
+            .iter()
+            .filter(|t| t.text.starts_with("IIII"))
+            .count(),
+        1
+    );
+    let extracted = extract_text(&duplicated, Some(&[1])).unwrap();
+    assert_eq!(extracted.matches("MOVE").count(), 2);
+    assert_eq!(extracted.matches("KEEP").count(), 1);
+    assert_eq!(extracted.matches("IIIIIIIIIIIIIIIIIIIIIIIII").count(), 1);
+    let extract_fragments = |path: &std::path::Path| {
+        let doc = lopdf::Document::load(path).unwrap();
+        pdf_core::layout::extract_page_fragments(&doc, doc.get_pages()[&1])
+    };
+    let before_fragments = extract_fragments(&original);
+    let copy_fragments = extract_fragments(&duplicated);
+    let keep_before = before_fragments.iter().find(|f| f.text == "KEEP").unwrap();
+    let keep_after = copy_fragments.iter().find(|f| f.text == "KEEP").unwrap();
+    assert!((keep_before.x - keep_after.x).abs() < 0.01);
+    assert!((keep_before.y - keep_after.y).abs() < 0.01);
+    assert_eq!(rgb_page(&original, 2), rgb_page(&duplicated, 2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn editable_text_rejects_unknown_advances_but_supports_explicit_position_reset() {
+    use pdf_core::{EditableObjectKind, transform_pdf_object};
+    let dir = temp_dir("object_unknown_advance");
+    let original = dir.join("original.pdf");
+    let output = dir.join("output.pdf");
+    object_fixture(&original, b"BT /FX 20 Tf 60 730 Td (UNKNOWN) Tj /F1 20 Tf [-3000 (UNSAFE)] TJ 1 0 0 1 60 600 Tm (SAFE) Tj 800 Tz 1 0 0 1 60 500 Tm (WIDE) Tj /F1 180 Tf 100 Tz 1 0 0 1 60 280 Tm (X) Tj ET");
+    let mut doc = lopdf::Document::load(&original).unwrap();
+    let page = doc.get_pages()[&1];
+    let res_id = doc
+        .get_dictionary(page)
+        .unwrap()
+        .get(b"Resources")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1",
+        "BaseFont" => "UnknownCustomFont", "Encoding" => "WinAnsiEncoding",
+    });
+    let resources = doc.get_dictionary_mut(res_id).unwrap();
+    resources
+        .get_mut(b"Font")
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set("FX", font_id);
+    doc.save(&original).unwrap();
+    let before = inspect_page_elements(&original, 1).unwrap();
+    let unsafe_text = before
+        .text_blocks
+        .iter()
+        .find(|t| t.text == "UNSAFE")
+        .unwrap();
+    let wide_text = before
+        .text_blocks
+        .iter()
+        .find(|t| t.text == "WIDE")
+        .unwrap();
+    let safe_text = before
+        .text_blocks
+        .iter()
+        .find(|t| t.text == "SAFE")
+        .unwrap();
+    let large_text = before.text_blocks.iter().find(|t| t.text == "X").unwrap();
+    assert!(
+        !large_text.can_transform,
+        "clamped effective font height is not a precise transform rectangle"
+    );
+    assert!(
+        !unsafe_text.can_transform,
+        "unknown preceding glyph widths make the position uncertain"
+    );
+    assert!(
+        !wide_text.can_transform,
+        "clamped horizontal scaling cannot be used for precise duplication"
+    );
+    assert!(
+        safe_text.can_transform,
+        "explicit Tm resets the unknown preceding advance"
+    );
+    let target = NormalizedRect {
+        x: 0.6,
+        y: 0.8,
+        width: safe_text.width,
+        height: safe_text.height,
+    };
+    for block in [unsafe_text, wide_text, large_text] {
+        assert!(
+            transform_pdf_object(
+                &original,
+                1,
+                EditableObjectKind::Text,
+                block.op_index,
+                target,
+                true,
+                &output,
+            )
+            .is_err()
+        );
+        assert!(!output.exists());
+    }
+    transform_pdf_object(
+        &original,
+        1,
+        EditableObjectKind::Text,
+        safe_text.op_index,
+        target,
+        true,
+        &output,
+    )
+    .unwrap();
+    let text = extract_text(&output, Some(&[1])).unwrap();
+    assert_eq!(text.matches("SAFE").count(), 3); // UNSAFE contains SAFE, plus original + duplicate.
+    assert_eq!(text.matches("UNKNOWN").count(), 1);
+    assert_eq!(text.matches("WIDE").count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

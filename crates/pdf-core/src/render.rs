@@ -72,7 +72,9 @@ pub(crate) fn safe_render_scale(
     s = s.min(cap);
     if min_dim * s < 1.0 {
         let bumped = (1.0 / min_dim).min(cap_dim);
-        if max_dim * bumped <= MAX_RENDER_DIM && (w as f64 * bumped as f64) * (h as f64 * bumped as f64) <= MAX_RENDER_PIXELS {
+        if max_dim * bumped <= MAX_RENDER_DIM
+            && (w as f64 * bumped as f64) * (h as f64 * bumped as f64) <= MAX_RENDER_PIXELS
+        {
             s = bumped;
         }
     }
@@ -149,7 +151,8 @@ fn pixmap_to_rgb_image(pixmap: &hayro::vello_cpu::Pixmap) -> Result<RgbImage> {
 }
 
 fn encode_fast_rgb_png(rgb: &RgbImage) -> Result<Vec<u8>> {
-    let mut png_bytes = Vec::with_capacity((rgb.width() as usize * rgb.height() as usize) / 4 + 256);
+    let mut png_bytes =
+        Vec::with_capacity((rgb.width() as usize * rgb.height() as usize) / 4 + 256);
     let encoder = PngEncoder::new_with_quality(
         Cursor::new(&mut png_bytes),
         CompressionType::Fast,
@@ -168,8 +171,55 @@ pub(crate) fn encode_rgb_png(rgb: &RgbImage) -> Result<Vec<u8>> {
     encode_fast_rgb_png(rgb)
 }
 
+const MAX_XOBJECT_IMAGE_DIM: i64 = 65_535;
+const MAX_XOBJECT_IMAGE_PIXELS: i64 = 256_000_000;
+
+fn validate_image_dimensions(pdf_bytes: &[u8]) -> Result<()> {
+    let Ok(doc) = lopdf::Document::load_mem(pdf_bytes) else {
+        return Ok(());
+    };
+    for obj in doc.objects.values() {
+        let dict = match obj {
+            lopdf::Object::Stream(s) => &s.dict,
+            lopdf::Object::Dictionary(d) => d,
+            _ => continue,
+        };
+        let is_image = dict
+            .get(b"Subtype")
+            .ok()
+            .and_then(|o| o.as_name().ok())
+            .is_some_and(|n| n == b"Image");
+        if !is_image {
+            continue;
+        }
+        let w = dict
+            .get(b"Width")
+            .ok()
+            .and_then(|o| o.as_i64().ok())
+            .or_else(|| dict.get(b"W").ok().and_then(|o| o.as_i64().ok()));
+        let h = dict
+            .get(b"Height")
+            .ok()
+            .and_then(|o| o.as_i64().ok())
+            .or_else(|| dict.get(b"H").ok().and_then(|o| o.as_i64().ok()));
+        if let (Some(w), Some(h)) = (w, h)
+            && (w < 0
+                || h < 0
+                || w > MAX_XOBJECT_IMAGE_DIM
+                || h > MAX_XOBJECT_IMAGE_DIM
+                || w.saturating_mul(h) > MAX_XOBJECT_IMAGE_PIXELS)
+        {
+            return Err(PdfError::InvalidInput(format!(
+                "Image dimensions ({w}x{h}) exceed safe rendering limits"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn parse_pdf(mut pdf_bytes: Vec<u8>) -> Result<Pdf> {
     crate::load::normalize_xref(&mut pdf_bytes);
+    validate_image_dimensions(&pdf_bytes)?;
     Pdf::new(Arc::new(pdf_bytes))
         .map_err(|e| PdfError::Render(format!("Could not parse PDF for rendering: {e:?}")))
 }

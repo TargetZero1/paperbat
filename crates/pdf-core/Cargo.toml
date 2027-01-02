@@ -7,6 +7,7 @@ description = "Pure-Rust offline PDF rendering, organization, compression, signi
 
 [dependencies]
 hayro.workspace = true
+hayro-font = "0.6.0"
 lopdf.workspace = true
 image.workspace = true
 serde.workspace = true
@@ -26,6 +27,8 @@ p12-keystore = "0.4"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 unicode-bidi.workspace = true
 unicode-normalization.workspace = true
+# Pure-Rust OpenType shaping for Bengali conjuncts and positioned vowel signs.
+rustybuzz = "0.20.1"
 ocrs = { version = "0.14", default-features = false, features = ["onnx"], optional = true }
 rten = { version = "0.28", default-features = false, features = ["onnx_format"], optional = true }
 # Already in the tree via rten; direct dep so pdf-core can build input tensors.

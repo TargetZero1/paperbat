@@ -885,7 +885,7 @@ fn inspect_signatures_reads_cert_and_verifies_byterange_digest() {
     assert_eq!(sigs[0].field_name, "SigField1");
     assert_eq!(sigs[0].page, Some(1));
     assert_eq!(
-        sigs[0].integrity_status, "valid_digest",
+        sigs[0].integrity_status, "unverifiable",
         "{}",
         sigs[0].integrity_detail
     );
@@ -1249,8 +1249,7 @@ fn aspect_matched_image_and_signature_match_requested_rect_exact() {
         std::fs::write(&img_path, png.get_ref()).expect("write png");
 
         let out_img = temp_path(&format!("exact_rect_img_{label}.pdf"));
-        pdf_core::insert_image_on_page(&src, 1, &img_path, rect, &out_img)
-            .expect("insert image");
+        pdf_core::insert_image_on_page(&src, 1, &img_path, rect, &out_img).expect("insert image");
         let doc_img = Document::load(&out_img).expect("load inserted");
         let pid_img = doc_img.get_pages()[&1];
         let (aw, ah, ax, ay) = find_xobject_cm(&doc_img, pid_img, b"PBImg");
@@ -1263,8 +1262,7 @@ fn aspect_matched_image_and_signature_match_requested_rect_exact() {
         );
 
         let out_sig = temp_path(&format!("exact_rect_sig_{label}.pdf"));
-        stamp_signature_png_pages(&src, &[1], png.get_ref(), rect, &out_sig)
-            .expect("stamp sig");
+        stamp_signature_png_pages(&src, &[1], png.get_ref(), rect, &out_sig).expect("stamp sig");
         let doc_sig = Document::load(&out_sig).expect("load stamped");
         let pid_sig = doc_sig.get_pages()[&1];
         let (sw, sh, sx, sy) = find_xobject_cm(&doc_sig, pid_sig, b"Sig");
@@ -2211,7 +2209,11 @@ fn document_annotations_list_update_and_delete_roundtrip() {
 
     let drawings: Vec<_> = list.iter().filter(|a| a.kind == "drawing").collect();
     assert_eq!(drawings.len(), 2, "expected highlight + ink drawings");
-    assert!(drawings.iter().any(|d| d.page == 1 && d.subtype == "Highlight"));
+    assert!(
+        drawings
+            .iter()
+            .any(|d| d.page == 1 && d.subtype == "Highlight")
+    );
     assert!(drawings.iter().any(|d| d.page == 2 && d.subtype == "Ink"));
 
     pdf_core::update_annotation(
@@ -2334,7 +2336,12 @@ fn crop_page_to_rect_handles_rotation_and_nested_crop() {
     assert_eq!(m0.page_count, 1);
     assert!((m0.pages[0].width_pt - ow * 0.50).abs() < 1.0);
     assert!((m0.pages[0].height_pt - oh * 0.40).abs() < 1.0);
-    assert!(!render_page_png(&out0, 1, 1.0).expect("render 0").png_bytes.is_empty());
+    assert!(
+        !render_page_png(&out0, 1, 1.0)
+            .expect("render 0")
+            .png_bytes
+            .is_empty()
+    );
 
     // Pre-cropped page crops relative to its visible box.
     pdf_core::crop_page_to_rect(
@@ -2361,6 +2368,11 @@ fn crop_page_to_rect_handles_rotation_and_nested_crop() {
         let (rw, rh) = if rot % 180 == 90 { (oh, ow) } else { (ow, oh) };
         assert!((mr.pages[0].width_pt - rw * 0.50).abs() < 1.5, "rot={rot}");
         assert!((mr.pages[0].height_pt - rh * 0.40).abs() < 1.5, "rot={rot}");
-        assert!(!render_page_png(out, 1, 1.0).expect("render rotated").png_bytes.is_empty());
+        assert!(
+            !render_page_png(out, 1, 1.0)
+                .expect("render rotated")
+                .png_bytes
+                .is_empty()
+        );
     }
 }

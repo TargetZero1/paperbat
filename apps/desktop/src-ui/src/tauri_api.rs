@@ -288,6 +288,37 @@ pub struct NormPoint {
     pub y: f32,
 }
 
+/// One pen sample: position normalized to the displayed page, and pressure from 0 to 1.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct InkPoint {
+    pub x: f32,
+    pub y: f32,
+    pub pressure: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InkStroke {
+    pub page: u32,
+    pub points: Vec<InkPoint>,
+    /// Line width in points at neutral pressure.
+    pub width: f32,
+    pub color: RgbColor,
+}
+
+/// Address of a stroke stored in the PDF, valid for the file it was listed from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InkStrokeRef {
+    pub page: u32,
+    pub annot_index: usize,
+    pub stroke_index: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredInkStroke {
+    pub at: InkStrokeRef,
+    pub stroke: InkStroke,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CropMargins {
     pub top: f32,
@@ -355,6 +386,8 @@ pub struct EditableTextBlock {
     pub angle_deg: f32,
     #[serde(default)]
     pub detected_align: String,
+    #[serde(default)]
+    pub can_transform: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -372,6 +405,41 @@ pub struct EditableImageBlock {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    #[serde(default)]
+    pub can_transform: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EditableShapeBlock {
+    pub op_index: usize,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditableObjectKind {
+    Image,
+    Text,
+    Shape,
+}
+
+#[cfg(test)]
+mod editable_object_wire_tests {
+    use super::*;
+
+    #[test]
+    fn object_kind_matches_native_command_wire_values() {
+        for (kind, expected) in [
+            (EditableObjectKind::Text, "text"),
+            (EditableObjectKind::Image, "image"),
+            (EditableObjectKind::Shape, "shape"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), expected);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -383,6 +451,8 @@ pub struct PageEditableContent {
     pub page_height_pt: f32,
     pub text_blocks: Vec<EditableTextBlock>,
     pub image_blocks: Vec<EditableImageBlock>,
+    #[serde(default)]
+    pub shape_blocks: Vec<EditableShapeBlock>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1205,24 +1275,20 @@ pub async fn delete_annotation(
     .await
 }
 
-pub async fn add_freehand_ink(
+pub async fn list_ink_strokes(path: &str) -> Result<Vec<StoredInkStroke>, String> {
+    tauri_invoke("cmd_list_ink_strokes", &serde_json::json!({ "path": path })).await
+}
+
+/// Erase stored strokes and add new ones in one save.
+pub async fn edit_ink(
     input: &str,
-    page: u32,
-    strokes: &[Vec<NormPoint>],
-    stroke_width: f32,
-    color: RgbColor,
+    erase: &[InkStrokeRef],
+    add: &[InkStroke],
     output: &str,
 ) -> Result<(), String> {
     tauri_invoke_unit(
-        "cmd_add_freehand_ink",
-        &serde_json::json!({
-            "input": input,
-            "page": page,
-            "strokes": strokes,
-            "strokeWidth": stroke_width,
-            "color": color,
-            "output": output
-        }),
+        "cmd_edit_ink",
+        &serde_json::json!({ "input": input, "erase": erase, "add": add, "output": output }),
     )
     .await
 }
@@ -1267,6 +1333,61 @@ pub async fn summarize_pdf(path: &str, max_points: usize) -> Result<PdfSummary, 
     tauri_invoke(
         "cmd_summarize_pdf",
         &serde_json::json!({ "path": path, "maxPoints": max_points }),
+    )
+    .await
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PdfCitation {
+    pub path: String,
+    pub cite_key: String,
+    pub title: String,
+    pub authors: Vec<String>,
+    pub year: Option<u16>,
+    pub doi: Option<String>,
+    pub arxiv_id: Option<String>,
+    pub bibtex: String,
+    pub apa: String,
+    pub ieee: String,
+    pub markdown: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QuoteCitation {
+    pub path: String,
+    pub file_name: String,
+    pub page_number: u32,
+    pub score: f32,
+    pub quote: String,
+    pub cite_key: String,
+    pub inline_citation: String,
+    pub citation: PdfCitation,
+}
+
+pub async fn extract_citation(path: &str) -> Result<PdfCitation, String> {
+    tauri_invoke("cmd_extract_citation", &serde_json::json!({ "path": path })).await
+}
+
+pub async fn find_supporting_quotes(
+    paths: &[String],
+    claim: &str,
+    max_results: usize,
+) -> Result<Vec<QuoteCitation>, String> {
+    tauri_invoke(
+        "cmd_find_supporting_quotes",
+        &serde_json::json!({
+            "paths": paths,
+            "claim": claim,
+            "maxResults": max_results,
+        }),
+    )
+    .await
+}
+
+pub async fn export_bibtex_library(paths: &[String]) -> Result<String, String> {
+    tauri_invoke(
+        "cmd_export_bibtex_library",
+        &serde_json::json!({ "paths": paths }),
     )
     .await
 }
@@ -1408,6 +1529,22 @@ pub async fn export_html(input: &str, output: &str) -> Result<u32, String> {
     .await
 }
 
+pub async fn export_tables_csv(input: &str, output: &str) -> Result<usize, String> {
+    tauri_invoke(
+        "cmd_export_tables_csv",
+        &serde_json::json!({ "input": input, "output": output }),
+    )
+    .await
+}
+
+pub async fn export_tables_xlsx(input: &str, output: &str) -> Result<usize, String> {
+    tauri_invoke(
+        "cmd_export_tables_xlsx",
+        &serde_json::json!({ "input": input, "output": output }),
+    )
+    .await
+}
+
 pub async fn list_bookmarks(path: &str) -> Result<Vec<BookmarkItem>, String> {
     tauri_invoke("cmd_list_bookmarks", &serde_json::json!({ "path": path })).await
 }
@@ -1457,6 +1594,33 @@ pub async fn list_form_fields(path: &str) -> Result<Vec<FormFieldInfo>, String> 
     tauri_invoke("cmd_list_form_fields", &serde_json::json!({ "path": path })).await
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FormFieldKind {
+    Text,
+    Checkbox,
+    Radio,
+    Dropdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NewFormField {
+    pub page_number: u32,
+    pub name: String,
+    pub kind: FormFieldKind,
+    pub rect: NormalizedRect,
+    #[serde(default)]
+    pub default_value: Option<String>,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub multiline: bool,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub font_size: Option<f32>,
+}
+
 pub async fn fill_form_fields(
     input: &str,
     values: &HashMap<String, String>,
@@ -1465,6 +1629,112 @@ pub async fn fill_form_fields(
     tauri_invoke(
         "cmd_fill_form_fields",
         &serde_json::json!({ "input": input, "values": values, "output": output }),
+    )
+    .await
+}
+
+pub async fn add_form_fields(
+    input: &str,
+    fields: &[NewFormField],
+    output: &str,
+) -> Result<usize, String> {
+    tauri_invoke(
+        "cmd_add_form_fields",
+        &serde_json::json!({ "input": input, "fields": fields, "output": output }),
+    )
+    .await
+}
+
+pub async fn flatten_pdf(input: &str, output: &str) -> Result<usize, String> {
+    tauri_invoke(
+        "cmd_flatten_pdf",
+        &serde_json::json!({ "input": input, "output": output }),
+    )
+    .await
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexUpdateReport {
+    pub index_path: String,
+    pub total_documents: usize,
+    pub indexed_documents: usize,
+    pub skipped_unchanged: usize,
+    pub pruned_documents: usize,
+    pub failed_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IndexSearchHit {
+    pub path: String,
+    pub page_number: u32,
+    pub match_count: usize,
+    pub score: f32,
+    pub snippet: String,
+}
+
+pub async fn build_or_update_search_index(
+    dir: &str,
+    index_path: &str,
+    recursive: bool,
+) -> Result<IndexUpdateReport, String> {
+    tauri_invoke(
+        "cmd_build_or_update_search_index",
+        &serde_json::json!({
+            "dir": dir,
+            "indexPath": index_path,
+            "recursive": recursive,
+        }),
+    )
+    .await
+}
+
+pub async fn search_local_index(
+    index_path: &str,
+    query: &str,
+    max_results: usize,
+) -> Result<Vec<IndexSearchHit>, String> {
+    tauri_invoke(
+        "cmd_search_local_index",
+        &serde_json::json!({
+            "indexPath": index_path,
+            "query": query,
+            "maxResults": max_results,
+        }),
+    )
+    .await
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeasurementResult {
+    pub page_number: u32,
+    pub kind: String,
+    pub unit: String,
+    pub value: f64,
+    pub formatted: String,
+    pub raw_value_pt: f64,
+    pub scale_units_per_pt: f64,
+}
+
+pub async fn annotate_measurement(
+    input: &str,
+    page: u32,
+    kind: &str,
+    points: &[NormPoint],
+    unit: &str,
+    scale_ratio: Option<&str>,
+    output: &str,
+) -> Result<MeasurementResult, String> {
+    tauri_invoke(
+        "cmd_annotate_measurement",
+        &serde_json::json!({
+            "input": input,
+            "page": page,
+            "kind": kind,
+            "points": points,
+            "unit": unit,
+            "scaleRatio": scale_ratio,
+            "output": output,
+        }),
     )
     .await
 }
@@ -1522,10 +1792,23 @@ pub struct OcrStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OcrWord {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default)]
+    pub confidence: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OcrPageResult {
     pub page: u32,
     pub word_count: usize,
     pub text: String,
+    #[serde(default)]
+    pub words: Vec<OcrWord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1828,6 +2111,25 @@ pub async fn replace_pdf_image(
     .await
 }
 
+pub async fn transform_pdf_object(
+    input: &str,
+    page: u32,
+    kind: EditableObjectKind,
+    op_index: usize,
+    rect: NormalizedRect,
+    duplicate: bool,
+    output: &str,
+) -> Result<(), String> {
+    tauri_invoke_unit(
+        "cmd_transform_pdf_object",
+        &serde_json::json!({
+            "input": input, "page": page, "kind": kind, "opIndex": op_index,
+            "rect": rect, "duplicate": duplicate, "output": output,
+        }),
+    )
+    .await
+}
+
 pub async fn delete_pdf_image(
     input: &str,
     page: u32,
@@ -1922,7 +2224,10 @@ pub fn now_hhmm() -> String {
 
 #[cfg(test)]
 mod insert_wire_tests {
-    use super::{BookmarkItem, InsertDestination, InsertSource, PatternRedactReport};
+    use super::{
+        BookmarkItem, FormFieldKind, InsertDestination, InsertSource, NewFormField, NormalizedRect,
+        PatternRedactReport,
+    };
 
     #[test]
     fn insert_dtos_match_backend_wire_shape() {
@@ -1957,5 +2262,29 @@ mod insert_wire_tests {
         assert_eq!(report.matches_redacted, 4);
         assert_eq!(report.pages_affected, 2);
         assert_eq!(report.matched_samples, vec!["a***@b.com"]);
+    }
+
+    #[test]
+    fn new_form_field_dto_matches_backend_wire_shape() {
+        let field = NewFormField {
+            page_number: 2,
+            name: "country".to_string(),
+            kind: FormFieldKind::Dropdown,
+            rect: NormalizedRect {
+                x: 0.1,
+                y: 0.2,
+                width: 0.3,
+                height: 0.05,
+            },
+            default_value: Some("ID".to_string()),
+            options: vec!["ID".to_string(), "US".to_string()],
+            multiline: false,
+            read_only: false,
+            font_size: None,
+        };
+        let json = serde_json::to_string(&field).unwrap();
+        assert!(json.contains(r#""kind":"dropdown""#));
+        assert!(json.contains(r#""page_number":2"#));
+        assert!(json.contains(r#""options":["ID","US"]"#));
     }
 }

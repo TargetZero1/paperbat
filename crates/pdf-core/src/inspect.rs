@@ -28,7 +28,11 @@ pub struct PdfMetadata {
     pub pages: Vec<PageInfo>,
 }
 
-fn read_info_string(doc: &Document, info_dict: &lopdf::Dictionary, key: &[u8]) -> Option<String> {
+pub(crate) fn read_info_string(
+    doc: &Document,
+    info_dict: &lopdf::Dictionary,
+    key: &[u8],
+) -> Option<String> {
     let obj = info_dict.get(key).ok()?;
     let resolved = match obj {
         Object::Reference(id) => doc.get_object(*id).ok()?,
@@ -54,7 +58,7 @@ fn read_info_string(doc: &Document, info_dict: &lopdf::Dictionary, key: &[u8]) -
 }
 
 pub fn requires_password(path: &Path) -> Result<bool> {
-    let doc = match crate::load::document(path) {
+    let doc = match crate::load::document_raw(path) {
         Ok(d) => d,
         Err(lopdf::Error::InvalidPassword | lopdf::Error::Decryption(_)) => return Ok(true),
         Err(e) => return Err(PdfError::Lopdf(e)),
@@ -120,7 +124,7 @@ fn inspect_loaded_doc(path: &Path, meta: &std::fs::Metadata, doc: &Document) -> 
 
 pub fn inspect_pdf(path: &Path) -> Result<PdfMetadata> {
     let meta = std::fs::metadata(path)?;
-    let doc = match crate::load::document(path) {
+    let doc = match crate::load::document_raw(path) {
         Ok(d) => d,
         Err(lopdf::Error::InvalidPassword | lopdf::Error::Decryption(_)) => {
             return Err(PdfError::PasswordRequired);
@@ -132,16 +136,7 @@ pub fn inspect_pdf(path: &Path) -> Result<PdfMetadata> {
 
 pub fn inspect_pdf_unlocked(path: &Path) -> Result<PdfMetadata> {
     let meta = std::fs::metadata(path)?;
-    let mut doc = match crate::load::document(path) {
-        Ok(d) => d,
-        Err(lopdf::Error::InvalidPassword | lopdf::Error::Decryption(_)) => {
-            return Err(PdfError::PasswordRequired);
-        }
-        Err(e) => return Err(PdfError::Lopdf(e)),
-    };
-    if doc.is_encrypted() && doc.decrypt("").is_err() {
-        return Err(PdfError::PasswordRequired);
-    }
+    let doc = crate::load::document(path)?;
     Ok(inspect_loaded_doc(path, &meta, &doc))
 }
 

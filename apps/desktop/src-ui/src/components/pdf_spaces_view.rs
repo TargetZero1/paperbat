@@ -1,13 +1,54 @@
 use crate::i18n::use_i18n;
 use crate::icons::*;
 use crate::tauri_api::{
-    self, PdfMetadata, PdfSummary, SearchHit, format_bytes, storage_get, storage_set,
+    self, IndexSearchHit, IndexUpdateReport, PdfMetadata, PdfSummary, QuoteCitation, SearchHit,
+    format_bytes, storage_get, storage_set,
 };
+use crate::tool_registry::HomePrefs;
 use crate::types::StatusKind;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
+use wasm_bindgen::{JsCast, JsValue};
+
+fn copy_text_to_clipboard(text: &str) -> bool {
+    let Some(win) = web_sys::window() else {
+        return false;
+    };
+    let nav = win.navigator();
+    if let Ok(clip) = js_sys::Reflect::get(&nav, &JsValue::from_str("clipboard"))
+        && !clip.is_undefined()
+        && !clip.is_null()
+        && let Ok(write_fn) = js_sys::Reflect::get(&clip, &JsValue::from_str("writeText"))
+        && let Ok(func) = write_fn.dyn_into::<js_sys::Function>()
+    {
+        let _ = func.call1(&clip, &JsValue::from_str(text));
+        return true;
+    }
+    false
+}
 
 const SPACES_STORAGE_KEY: &str = "paperbat.spaces.v1";
+const INDEX_DIR_STORAGE_KEY: &str = "paperbat.spaces.index_dir.v1";
+const INDEX_FILE_STORAGE_KEY: &str = "paperbat.spaces.index_path.v1";
+
+fn default_index_path_for_dir(dir: &str) -> String {
+    let trimmed = dir.trim().trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        String::new()
+    } else if trimmed.contains('\\') {
+        format!("{trimmed}\\.paperbat-search-index.json")
+    } else {
+        format!("{trimmed}/.paperbat-search-index.json")
+    }
+}
+
+fn path_basename(path: &str) -> String {
+    path.rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+        .to_string()
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct SpaceFile {
@@ -56,6 +97,7 @@ fn save_spaces(spaces: &[PdfSpace]) {
 
 #[component]
 pub fn PdfSpacesView(
+    home_prefs: ReadSignal<HomePrefs>,
     on_open_pdf: Callback<String>,
     on_status: Callback<(StatusKind, String)>,
 ) -> impl IntoView {
@@ -71,6 +113,17 @@ pub fn PdfSpacesView(
     let (new_space_name, set_new_space_name) = signal(String::new());
     let (query, set_query) = signal(String::new());
     let (cross_hits, set_cross_hits) = signal::<Vec<CrossFileHit>>(Vec::new());
+    let (quote_hits, set_quote_hits) = signal::<Vec<QuoteCitation>>(Vec::new());
+    let init_idx_dir = storage_get(INDEX_DIR_STORAGE_KEY).unwrap_or_default();
+    let init_idx_file = storage_get(INDEX_FILE_STORAGE_KEY)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_index_path_for_dir(&init_idx_dir));
+    let (index_dir, set_index_dir) = signal(init_idx_dir);
+    let (index_file, set_index_file) = signal(init_idx_file);
+    let (index_recursive, set_index_recursive) = signal(true);
+    let (index_query, set_index_query) = signal(String::new());
+    let (index_report, set_index_report) = signal::<Option<IndexUpdateReport>>(None);
+    let (index_hits, set_index_hits) = signal::<Vec<IndexSearchHit>>(Vec::new());
     let (busy, set_busy) = signal(false);
 
     // Persist spaces to localStorage whenever they change
@@ -128,6 +181,7 @@ pub fn PdfSpacesView(
         set_active_space_id.set(id);
         set_new_space_name.set(String::new());
         set_cross_hits.set(Vec::new());
+        set_quote_hits.set(Vec::new());
         on_status.run((
             StatusKind::Ok,
             i18n.tf(
@@ -157,6 +211,7 @@ pub fn PdfSpacesView(
                 set_active_space_id.set(fallback);
             }
             set_cross_hits.set(Vec::new());
+            set_quote_hits.set(Vec::new());
             on_status.run((
                 StatusKind::Ok,
                 i18n.tf(
@@ -402,6 +457,200 @@ pub fn PdfSpacesView(
         });
     };
 
+    let handle_copy_bibtex_all = move |_| {
+        let paths: Vec<String> = active_files
+            .get_untracked()
+            .into_iter()
+            .map(|f| f.meta.file_path)
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let count = paths.len();
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::export_bibtex_library(&paths).await {
+                Ok(bib) => {
+                    if copy_text_to_clipboard(&bib) {
+                        on_status.run((
+                            StatusKind::Ok,
+                            i18n.tf(
+                                "spaces.status_bibtex_copied",
+                                "Copied BibTeX for {count} file(s).",
+                                &[("count", &count.to_string())],
+                            ),
+                        ));
+                    } else {
+                        on_status.run((
+                            StatusKind::Idle,
+                            i18n.t(
+                                "studio.status.clipboard_unavail",
+                                "Clipboard API unavailable in this view.",
+                            ),
+                        ));
+                    }
+                }
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.set(false);
+        });
+    };
+
+    let handle_cite_one = move |path: String, file_name: String| {
+        let style = home_prefs.get_untracked().default_citation_style;
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::extract_citation(&path).await {
+                Ok(cit) => {
+                    let (formatted, style_label) = match style.as_str() {
+                        "apa" => (cit.apa.as_str(), "APA"),
+                        "ieee" => (cit.ieee.as_str(), "IEEE"),
+                        "markdown" => (cit.markdown.as_str(), "Markdown"),
+                        _ => (cit.bibtex.as_str(), "BibTeX"),
+                    };
+                    if copy_text_to_clipboard(formatted) {
+                        on_status.run((
+                            StatusKind::Ok,
+                            i18n.tf(
+                                "spaces.status_cite_style_copied",
+                                "Copied {style} citation for {name}.",
+                                &[("style", style_label), ("name", &file_name)],
+                            ),
+                        ));
+                    } else {
+                        on_status.run((
+                            StatusKind::Idle,
+                            i18n.t(
+                                "studio.status.clipboard_unavail",
+                                "Clipboard API unavailable in this view.",
+                            ),
+                        ));
+                    }
+                }
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.set(false);
+        });
+    };
+
+    let handle_find_quotes = move |_| {
+        let claim = query.get_untracked().trim().to_string();
+        let paths: Vec<String> = active_files
+            .get_untracked()
+            .into_iter()
+            .map(|f| f.meta.file_path)
+            .collect();
+        if claim.is_empty() || paths.is_empty() {
+            return;
+        }
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::find_supporting_quotes(&paths, &claim, 12).await {
+                Ok(quotes) => {
+                    let count = quotes.len();
+                    set_quote_hits.set(quotes);
+                    if count == 0 {
+                        on_status.run((
+                            StatusKind::Idle,
+                            i18n.t(
+                                "spaces.status_no_quotes",
+                                "No supporting quotes found for that claim.",
+                            ),
+                        ));
+                    } else {
+                        on_status.run((
+                            StatusKind::Ok,
+                            i18n.tf(
+                                "spaces.status_quotes_found",
+                                "Found {count} supporting quote(s).",
+                                &[("count", &count.to_string())],
+                            ),
+                        ));
+                    }
+                }
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.set(false);
+        });
+    };
+
+    let handle_pick_index_dir = move |_| {
+        wasm_bindgen_futures::spawn_local(async move {
+            let Some(dir) = tauri_api::pick_output_dir().await else {
+                return;
+            };
+            let idx_path = default_index_path_for_dir(&dir);
+            storage_set(INDEX_DIR_STORAGE_KEY, &dir);
+            storage_set(INDEX_FILE_STORAGE_KEY, &idx_path);
+            set_index_dir.set(dir);
+            set_index_file.set(idx_path);
+            set_index_report.set(None);
+            set_index_hits.set(Vec::new());
+        });
+    };
+
+    let handle_build_index = move |_| {
+        let dir = index_dir.get_untracked().trim().to_string();
+        let idx = index_file.get_untracked().trim().to_string();
+        if dir.is_empty() || idx.is_empty() {
+            return;
+        }
+        let rec = index_recursive.get_untracked();
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::build_or_update_search_index(&dir, &idx, rec).await {
+                Ok(rep) => {
+                    let msg = i18n.tf(
+                        "spaces.status_index_built",
+                        "Indexed {total} PDF(s) ({updated} updated, {skipped} unchanged, {pruned} pruned).",
+                        &[
+                            ("total", &rep.total_documents.to_string()),
+                            ("updated", &rep.indexed_documents.to_string()),
+                            ("skipped", &rep.skipped_unchanged.to_string()),
+                            ("pruned", &rep.pruned_documents.to_string()),
+                        ],
+                    );
+                    set_index_report.set(Some(rep));
+                    on_status.run((StatusKind::Ok, msg));
+                }
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.set(false);
+        });
+    };
+
+    let handle_search_index = move |ev: leptos::ev::SubmitEvent| {
+        ev.prevent_default();
+        let idx = index_file.get_untracked().trim().to_string();
+        let q = index_query.get_untracked().trim().to_string();
+        if idx.is_empty() || q.is_empty() {
+            return;
+        }
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::search_local_index(&idx, &q, 30).await {
+                Ok(hits) => {
+                    let count = hits.len();
+                    set_index_hits.set(hits);
+                    on_status.run((
+                        if count > 0 {
+                            StatusKind::Ok
+                        } else {
+                            StatusKind::Idle
+                        },
+                        i18n.tf(
+                            "spaces.status_index_hits",
+                            "Found {count} hit(s) in local index.",
+                            &[("count", &count.to_string())],
+                        ),
+                    ));
+                }
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.set(false);
+        });
+    };
+
     view! {
         <div class="home-main" style="padding:20px 28px 36px">
             <div class="hero-banner" style="padding:24px 26px">
@@ -433,6 +682,16 @@ pub fn PdfSpacesView(
                         >
                             {svg_icon(IC_SPARKLES, 14, "currentColor")}
                             <span>{move || i18n.t("spaces.summarize_all", "Summarize All")}</span>
+                        </button>
+                        <button
+                            type="button"
+                            class="btn"
+                            disabled=move || busy.get() || active_files.get().is_empty()
+                            on:click=handle_copy_bibtex_all
+                            style="background:rgba(255,255,255,0.14);border-color:rgba(255,255,255,0.28);color:#ffffff"
+                        >
+                            {svg_icon(IC_COPY, 14, "currentColor")}
+                            <span>{move || i18n.t("spaces.copy_bibtex", "Copy BibTeX")}</span>
                         </button>
                         <button
                             type="button"
@@ -476,6 +735,7 @@ pub fn PdfSpacesView(
                                                 on:click=move |_| {
                                                     set_active_space_id.set(sid_select.clone());
                                                     set_cross_hits.set(Vec::new());
+                                                    set_quote_hits.set(Vec::new());
                                                 }
                                             >
                                                 {format!("{display_name} ({count})")}
@@ -543,6 +803,16 @@ pub fn PdfSpacesView(
                         {svg_icon(IC_SEARCH, 14, "currentColor")}
                         <span>{move || i18n.t("spaces.search_btn", "Search Space")}</span>
                     </button>
+                    <button
+                        type="button"
+                        class="btn"
+                        disabled=move || busy.get() || active_files.get().is_empty() || query.get().trim().is_empty()
+                        on:click=handle_find_quotes
+                        style="background:rgba(255,255,255,0.14);border-color:rgba(255,255,255,0.28);color:#ffffff;white-space:nowrap"
+                    >
+                        {svg_icon(IC_BOOKMARK, 14, "currentColor")}
+                        <span>{move || i18n.t("spaces.find_quotes", "Find Quotes")}</span>
+                    </button>
                 </form>
             </div>
 
@@ -605,6 +875,246 @@ pub fn PdfSpacesView(
                     </div>
                 </div>
             </div>
+
+            // Persistent Local Folder Search Index (Offline JSON)
+            <section class="home-panel" style="margin-top:16px">
+                <div class="home-panel-header">
+                    <div>
+                        <h2>{move || i18n.t("spaces.index_title", "Folder Search Index (Offline)")}</h2>
+                        <p class="home-panel-sub">
+                            {move || i18n.t("spaces.index_sub", "Build an incremental local index for a folder of PDFs to search instantly across large collections.")}
+                        </p>
+                    </div>
+                    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+                        <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--text-muted);cursor:pointer">
+                            <input
+                                type="checkbox"
+                                prop:checked=move || index_recursive.get()
+                                on:change=move |ev| set_index_recursive.set(event_target_checked(&ev))
+                            />
+                            <span>{move || i18n.t("spaces.index_recursive", "Subfolders")}</span>
+                        </label>
+                        <button
+                            type="button"
+                            class="btn btn-sm"
+                            disabled=move || busy.get()
+                            on:click=handle_pick_index_dir
+                        >
+                            {svg_icon(IC_FOLDER, 13, "currentColor")}
+                            <span>{move || i18n.t("spaces.index_pick_folder", "Pick Folder")}</span>
+                        </button>
+                        <button
+                            type="button"
+                            class="btn btn-sm btn-primary"
+                            disabled=move || busy.get() || index_dir.get().trim().is_empty()
+                            on:click=handle_build_index
+                        >
+                            {svg_icon(IC_LAYERS, 13, "currentColor")}
+                            <span>{move || i18n.t("spaces.index_build", "Build / Update Index")}</span>
+                        </button>
+                    </div>
+                </div>
+
+                <Show when=move || !index_dir.get().trim().is_empty()>
+                    <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:8px;word-break:break-all">
+                        {move || format!("{} -> {}", index_dir.get(), index_file.get())}
+                    </div>
+                </Show>
+
+                {move || index_report.get().map(|rep| view! {
+                    <div style="font-size:11.5px;color:var(--green-text);margin-bottom:8px">
+                        {i18n.tf(
+                            "spaces.status_index_built",
+                            "Indexed {total} PDF(s) ({updated} updated, {skipped} unchanged, {pruned} pruned).",
+                            &[
+                                ("total", &rep.total_documents.to_string()),
+                                ("updated", &rep.indexed_documents.to_string()),
+                                ("skipped", &rep.skipped_unchanged.to_string()),
+                                ("pruned", &rep.pruned_documents.to_string()),
+                            ],
+                        )}
+                    </div>
+                })}
+
+                <form on:submit=handle_search_index style="display:flex;gap:8px;align-items:center">
+                    <input
+                        type="text"
+                        class="input"
+                        prop:value=move || index_query.get()
+                        on:input=move |ev| set_index_query.set(event_target_value(&ev))
+                        placeholder=move || i18n.t("spaces.index_query_placeholder", "Search terms in your indexed folder…")
+                    />
+                    <button
+                        type="submit"
+                        class="btn btn-sm btn-primary"
+                        disabled=move || busy.get() || index_file.get().trim().is_empty() || index_query.get().trim().is_empty()
+                        style="white-space:nowrap"
+                    >
+                        {svg_icon(IC_SEARCH, 13, "currentColor")}
+                        <span>{move || i18n.t("spaces.index_search_btn", "Search Index")}</span>
+                    </button>
+                </form>
+
+                <Show when=move || !index_hits.get().is_empty()>
+                    <div style="margin-top:10px">
+                        {move || {
+                            index_hits
+                                .get()
+                                .into_iter()
+                                .map(|h| {
+                                    let open_path = h.path.clone();
+                                    let fname = path_basename(&h.path);
+                                    let page_s = h.page_number.to_string();
+                                    let cnt = h.match_count.to_string();
+                                    view! {
+                                        <div class="space-hit-row">
+                                            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+                                                <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap">
+                                                    {svg_icon(IC_FILE, 14, "var(--crimson-text)")}
+                                                    <strong style="color:var(--text)">{fname}</strong>
+                                                    <span class="all-tools-category-count">
+                                                        {move || i18n.tf("common.page_n_colon", "Page {page}:", &[("page", &page_s)])}
+                                                    </span>
+                                                    <span class="all-tools-category-count">
+                                                        {move || i18n.tf("spaces.hit_count", "{count} hit(s)", &[("count", &cnt)])}
+                                                    </span>
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-sm"
+                                                    on:click=move |_| on_open_pdf.run(open_path.clone())
+                                                >
+                                                    {svg_icon(IC_ARROW_RIGHT, 12, "currentColor")}
+                                                    <span>{move || i18n.t("common.open", "Open")}</span>
+                                                </button>
+                                            </div>
+                                            <div class="space-hit-snippet">
+                                                {format!("\u{2026}{}\u{2026}", h.snippet)}
+                                            </div>
+                                        </div>
+                                    }
+                                })
+                                .collect_view()
+                        }}
+                    </div>
+                </Show>
+            </section>
+
+            <Show when=move || !quote_hits.get().is_empty()>
+                <section class="home-panel" style="margin-top:16px">
+                    <div class="home-panel-header">
+                        <div>
+                            <h2>{move || i18n.t("spaces.quotes_title", "Supporting Quotes")}</h2>
+                            <p class="home-panel-sub">
+                                {move || {
+                                    let count = quote_hits.get().len();
+                                    let total = active_files.get().len();
+                                    i18n.tf(
+                                        "spaces.quotes_sub",
+                                        "Ranked {count} quote(s) across {total} document(s)",
+                                        &[("count", &count.to_string()), ("total", &total.to_string())],
+                                    )
+                                }}
+                            </p>
+                        </div>
+                        <button
+                            type="button"
+                            class="btn btn-sm"
+                            on:click=move |_| set_quote_hits.set(Vec::new())
+                        >
+                            {move || i18n.t("spaces.clear_results", "Clear results")}
+                        </button>
+                    </div>
+                    <div>
+                        {move || {
+                            quote_hits
+                                .get()
+                                .into_iter()
+                                .map(|q| {
+                                    let open_path = q.path.clone();
+                                    let quote_copy = format!("\"{}\" {}", q.quote, q.inline_citation);
+                                    let bib_copy = q.citation.bibtex.clone();
+                                    let file_name_copy = q.file_name.clone();
+                                    let page_s = q.page_number.to_string();
+                                    let score_pct = format!("{}%", (q.score * 100.0).round() as u32);
+                                    view! {
+                                        <div class="space-hit-row">
+                                            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
+                                                <div style="display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap">
+                                                    {svg_icon(IC_BOOKMARK, 14, "var(--crimson-text)")}
+                                                    <strong style="color:var(--text)">{q.file_name}</strong>
+                                                    <span class="all-tools-category-count">
+                                                        {move || i18n.tf("common.page_n_colon", "Page {page}:", &[("page", &page_s)])}
+                                                    </span>
+                                                    <span class="all-tools-category-count">{q.inline_citation}</span>
+                                                    <span class="all-tools-category-count">{score_pct}</span>
+                                                </div>
+                                                <div style="display:flex;gap:6px;flex-wrap:wrap">
+                                                    <button
+                                                        type="button"
+                                                        class="btn btn-sm"
+                                                        on:click=move |_| {
+                                                            if copy_text_to_clipboard(&quote_copy) {
+                                                                on_status.run((
+                                                                    StatusKind::Ok,
+                                                                    i18n.t("spaces.status_quote_copied", "Copied quote and citation."),
+                                                                ));
+                                                            } else {
+                                                                on_status.run((
+                                                                    StatusKind::Idle,
+                                                                    i18n.t("studio.status.clipboard_unavail", "Clipboard API unavailable in this view."),
+                                                                ));
+                                                            }
+                                                        }
+                                                    >
+                                                        {svg_icon(IC_COPY, 12, "currentColor")}
+                                                        <span>{move || i18n.t("spaces.copy_quote_cite", "Copy Quote + Cite")}</span>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="btn btn-sm"
+                                                        on:click=move |_| {
+                                                            if copy_text_to_clipboard(&bib_copy) {
+                                                                on_status.run((
+                                                                    StatusKind::Ok,
+                                                                    i18n.tf(
+                                                                        "spaces.status_cite_copied",
+                                                                        "Copied BibTeX citation for {name}.",
+                                                                        &[("name", &file_name_copy)],
+                                                                    ),
+                                                                ));
+                                                            } else {
+                                                                on_status.run((
+                                                                    StatusKind::Idle,
+                                                                    i18n.t("studio.status.clipboard_unavail", "Clipboard API unavailable in this view."),
+                                                                ));
+                                                            }
+                                                        }
+                                                    >
+                                                        {svg_icon(IC_CLIPBOARD, 12, "currentColor")}
+                                                        <span>{move || i18n.t("spaces.cite_one", "Cite")}</span>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="btn btn-sm"
+                                                        on:click=move |_| on_open_pdf.run(open_path.clone())
+                                                    >
+                                                        {svg_icon(IC_ARROW_RIGHT, 12, "currentColor")}
+                                                        <span>{move || i18n.t("common.open", "Open")}</span>
+                                                    </button>
+                                                </div>
+                                            </div>
+                                            <div class="space-hit-snippet" style="margin-top:6px;line-height:1.5">
+                                                {format!("\"{}\"", q.quote)}
+                                            </div>
+                                        </div>
+                                    }
+                                })
+                                .collect_view()
+                        }}
+                    </div>
+                </section>
+            </Show>
 
             <Show when=move || !cross_hits.get().is_empty()>
                 <section class="home-panel" style="margin-top:16px">
@@ -713,6 +1223,7 @@ pub fn PdfSpacesView(
                                     }
                                 });
                                 set_cross_hits.set(Vec::new());
+                                set_quote_hits.set(Vec::new());
                             }
                         >
                             {svg_icon(IC_TRASH, 13, "currentColor")}
@@ -755,8 +1266,10 @@ pub fn PdfSpacesView(
                                     .map(|f| {
                                         let path_open = f.meta.file_path.clone();
                                         let path_sum = f.meta.file_path.clone();
+                                        let path_cite = f.meta.file_path.clone();
                                         let path_rm = f.meta.file_path.clone();
                                         let name_sum = f.meta.file_name.clone();
+                                        let name_cite = f.meta.file_name.clone();
                                         let name_title = f.meta.file_name.clone();
                                         let name_open_aria = i18n.tf("spaces.open_aria", "Open {name}", &[("name", &f.meta.file_name)]);
                                         let name_rm_aria = i18n.tf("spaces.remove_aria", "Remove {name}", &[("name", &f.meta.file_name)]);
@@ -793,6 +1306,18 @@ pub fn PdfSpacesView(
                                                             }
                                                         >
                                                             {svg_icon(IC_SPARKLES, 14, "#a78bfa")}
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            class="mini-btn"
+                                                            title=move || i18n.t("spaces.cite_one", "Cite")
+                                                            aria-label=move || i18n.t("spaces.cite_one", "Cite")
+                                                            disabled=move || busy.get()
+                                                            on:click=move |_| {
+                                                                handle_cite_one(path_cite.clone(), name_cite.clone());
+                                                            }
+                                                        >
+                                                            {svg_icon(IC_BOOKMARK, 14, "currentColor")}
                                                         </button>
                                                         <button
                                                             type="button"

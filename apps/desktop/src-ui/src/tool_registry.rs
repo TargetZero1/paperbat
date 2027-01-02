@@ -55,6 +55,46 @@ pub struct HomePrefs {
     /// Show the floating quick-action pill at the bottom of the document view.
     #[serde(default = "default_true")]
     pub show_bottom_bar: bool,
+    #[serde(default = "default_true")]
+    pub remember_last_page: bool,
+    #[serde(default = "default_max_recent_files")]
+    pub max_recent_files: usize,
+    #[serde(default = "default_zoom_step_pct")]
+    pub zoom_step_pct: u32,
+    #[serde(default)]
+    pub annotation_author: String,
+    #[serde(default = "default_measure_unit")]
+    pub measure_unit: String,
+    #[serde(default = "default_measure_precision")]
+    pub measure_precision: u32,
+    #[serde(default = "default_measure_color")]
+    pub measure_color: String,
+    #[serde(default = "default_measure_scale_ratio")]
+    pub measure_scale_ratio: String,
+    #[serde(default = "default_print_duplex")]
+    pub default_print_duplex: String,
+    #[serde(default)]
+    pub default_print_grayscale: bool,
+    #[serde(default = "default_compress_preset")]
+    pub default_compress_preset: String,
+    #[serde(default = "default_export_format")]
+    pub default_export_format: String,
+    #[serde(default = "default_watermark_text")]
+    pub default_watermark_text: String,
+    #[serde(default = "default_bates_prefix")]
+    pub default_bates_prefix: String,
+    #[serde(default = "default_auto_str")]
+    pub default_ocr_engine: String,
+    #[serde(default = "default_auto_str")]
+    pub default_ocr_lang: String,
+    #[serde(default = "default_ocr_dpi")]
+    pub default_ocr_dpi: u32,
+    #[serde(default)]
+    pub default_ocr_force: bool,
+    #[serde(default = "default_citation_style")]
+    pub default_citation_style: String,
+    #[serde(default = "default_true")]
+    pub show_update_notes_preview: bool,
 }
 
 fn default_true() -> bool {
@@ -73,6 +113,67 @@ fn default_print_dpi() -> u32 {
     200
 }
 
+fn default_max_recent_files() -> usize {
+    30
+}
+
+fn default_zoom_step_pct() -> u32 {
+    10
+}
+
+fn default_measure_unit() -> String {
+    "mm".to_string()
+}
+
+fn default_measure_precision() -> u32 {
+    2
+}
+
+fn default_measure_color() -> String {
+    "#ef4444".to_string()
+}
+
+fn default_measure_scale_ratio() -> String {
+    "1:1".to_string()
+}
+
+fn default_print_duplex() -> String {
+    "simplex".to_string()
+}
+
+fn default_compress_preset() -> String {
+    "balanced".to_string()
+}
+
+fn default_export_format() -> String {
+    "docx".to_string()
+}
+
+fn default_watermark_text() -> String {
+    "CONFIDENTIAL".to_string()
+}
+
+fn default_bates_prefix() -> String {
+    "DOC-".to_string()
+}
+
+fn default_auto_str() -> String {
+    "auto".to_string()
+}
+
+fn default_ocr_dpi() -> u32 {
+    220
+}
+
+fn default_citation_style() -> String {
+    "bibtex".to_string()
+}
+
+fn is_valid_hex_color(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit)
+}
+
 impl Default for HomePrefs {
     fn default() -> Self {
         Self {
@@ -86,6 +187,26 @@ impl Default for HomePrefs {
             default_print_dpi: default_print_dpi(),
             default_print_margin_mm: 0,
             show_bottom_bar: true,
+            remember_last_page: true,
+            max_recent_files: default_max_recent_files(),
+            zoom_step_pct: default_zoom_step_pct(),
+            annotation_author: String::new(),
+            measure_unit: default_measure_unit(),
+            measure_precision: default_measure_precision(),
+            measure_color: default_measure_color(),
+            measure_scale_ratio: default_measure_scale_ratio(),
+            default_print_duplex: default_print_duplex(),
+            default_print_grayscale: false,
+            default_compress_preset: default_compress_preset(),
+            default_export_format: default_export_format(),
+            default_watermark_text: default_watermark_text(),
+            default_bates_prefix: default_bates_prefix(),
+            default_ocr_engine: default_auto_str(),
+            default_ocr_lang: default_auto_str(),
+            default_ocr_dpi: default_ocr_dpi(),
+            default_ocr_force: false,
+            default_citation_style: default_citation_style(),
+            show_update_notes_preview: true,
         }
     }
 }
@@ -108,6 +229,61 @@ pub fn load_home_prefs() -> HomePrefs {
             }
             if !matches!(p.default_print_margin_mm, 0 | 6 | 12) {
                 p.default_print_margin_mm = 0;
+            }
+            if !matches!(p.max_recent_files, 10 | 20 | 30 | 50) {
+                p.max_recent_files = default_max_recent_files();
+            }
+            if !matches!(p.zoom_step_pct, 5 | 10 | 15 | 25) {
+                p.zoom_step_pct = default_zoom_step_pct();
+            }
+            if !matches!(
+                p.measure_unit.as_str(),
+                "mm" | "cm" | "m" | "in" | "ft" | "pt"
+            ) {
+                p.measure_unit = default_measure_unit();
+            }
+            p.measure_precision = p.measure_precision.min(4);
+            if !is_valid_hex_color(&p.measure_color) {
+                p.measure_color = default_measure_color();
+            }
+            if !matches!(
+                p.measure_scale_ratio.as_str(),
+                "1:1" | "1:10" | "1:25" | "1:50" | "1:100" | "1:200"
+            ) {
+                p.measure_scale_ratio = default_measure_scale_ratio();
+            }
+            if !matches!(
+                p.default_print_duplex.as_str(),
+                "simplex" | "long_edge" | "short_edge"
+            ) {
+                p.default_print_duplex = default_print_duplex();
+            }
+            if !matches!(
+                p.default_compress_preset.as_str(),
+                "light" | "balanced" | "extreme"
+            ) {
+                p.default_compress_preset = default_compress_preset();
+            }
+            if !matches!(p.default_export_format.as_str(), "docx" | "md" | "html") {
+                p.default_export_format = default_export_format();
+            }
+            if !matches!(
+                p.default_ocr_engine.as_str(),
+                "auto" | "ocrs" | "ppocr" | "tesseract" | "windows"
+            ) {
+                p.default_ocr_engine = default_auto_str();
+            }
+            if p.default_ocr_lang.trim().is_empty() {
+                p.default_ocr_lang = default_auto_str();
+            }
+            if !matches!(p.default_ocr_dpi, 150 | 200 | 220 | 300) {
+                p.default_ocr_dpi = default_ocr_dpi();
+            }
+            if !matches!(
+                p.default_citation_style.as_str(),
+                "bibtex" | "apa" | "ieee" | "markdown"
+            ) {
+                p.default_citation_style = default_citation_style();
             }
             p
         })
@@ -669,5 +845,57 @@ mod tests {
         assert!(json.contains(r#""showBottomBar":false"#));
         let back: HomePrefs = serde_json::from_str(&json).expect("roundtrip prefs");
         assert!(!back.show_bottom_bar);
+    }
+
+    #[test]
+    fn expanded_preferences_keep_defaults_on_legacy_json_and_roundtrip() {
+        let legacy = r#"{"showHero":true}"#;
+        let prefs: HomePrefs = serde_json::from_str(legacy).expect("legacy parse");
+        assert!(prefs.remember_last_page);
+        assert_eq!(prefs.max_recent_files, 30);
+        assert_eq!(prefs.zoom_step_pct, 10);
+        assert_eq!(prefs.measure_unit, "mm");
+        assert_eq!(prefs.measure_precision, 2);
+        assert_eq!(prefs.measure_color, "#ef4444");
+        assert_eq!(prefs.measure_scale_ratio, "1:1");
+        assert_eq!(prefs.default_print_duplex, "simplex");
+        assert!(!prefs.default_print_grayscale);
+        assert_eq!(prefs.default_compress_preset, "balanced");
+        assert_eq!(prefs.default_export_format, "docx");
+        assert_eq!(prefs.default_watermark_text, "CONFIDENTIAL");
+        assert_eq!(prefs.default_bates_prefix, "DOC-");
+        assert_eq!(prefs.default_ocr_engine, "auto");
+        assert_eq!(prefs.default_ocr_lang, "auto");
+        assert_eq!(prefs.default_ocr_dpi, 220);
+        assert!(!prefs.default_ocr_force);
+        assert_eq!(prefs.default_citation_style, "bibtex");
+        assert!(prefs.show_update_notes_preview);
+
+        let custom = HomePrefs {
+            remember_last_page: false,
+            max_recent_files: 50,
+            zoom_step_pct: 15,
+            annotation_author: "Ada".to_string(),
+            measure_unit: "in".to_string(),
+            measure_precision: 3,
+            measure_color: "#22c55e".to_string(),
+            measure_scale_ratio: "1:50".to_string(),
+            default_print_duplex: "long_edge".to_string(),
+            default_print_grayscale: true,
+            default_compress_preset: "extreme".to_string(),
+            default_export_format: "md".to_string(),
+            default_watermark_text: "DRAFT".to_string(),
+            default_bates_prefix: "EX-".to_string(),
+            default_ocr_engine: "tesseract".to_string(),
+            default_ocr_lang: "eng".to_string(),
+            default_ocr_dpi: 300,
+            default_ocr_force: true,
+            default_citation_style: "apa".to_string(),
+            show_update_notes_preview: false,
+            ..HomePrefs::default()
+        };
+        let json = serde_json::to_string(&custom).expect("serialize custom");
+        let back: HomePrefs = serde_json::from_str(&json).expect("roundtrip custom");
+        assert_eq!(back, custom);
     }
 }

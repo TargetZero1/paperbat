@@ -283,7 +283,8 @@ impl Scrubber<'_> {
                     }
                     let metrics = fonts.get(&st.font).unwrap_or(&default_font);
                     let (bbox, advance) = text_extent(&op, encodings.get(&st.font), metrics, &st);
-                    let hit = overlaps_any(&self.regions, transformed_bbox(mat_mul(st.ctm, tm), bbox));
+                    let hit =
+                        overlaps_any(&self.regions, transformed_bbox(mat_mul(st.ctm, tm), bbox));
                     tm = mat_mul(tm, [1.0, 0.0, 0.0, 1.0, advance, 0.0]);
                     if hit {
                         changed = true;
@@ -832,7 +833,7 @@ pub fn add_redact_rect(
     rect: NormalizedRect,
     output: &Path,
 ) -> Result<()> {
-    let mut doc = crate::load::document(input)?;
+    let mut doc = crate::load::document_raw(input)?;
     if doc.is_encrypted() {
         return Err(PdfError::InvalidInput(
             "Document is password-protected; unlock it before redacting".into(),
@@ -962,9 +963,7 @@ fn find_credit_cards(s: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        if !bytes[i].is_ascii_digit()
-            || (i > 0 && bytes[i - 1].is_ascii_alphanumeric())
-        {
+        if !bytes[i].is_ascii_digit() || (i > 0 && bytes[i - 1].is_ascii_alphanumeric()) {
             i += 1;
             continue;
         }
@@ -977,7 +976,11 @@ fn find_credit_cards(s: &str) -> Vec<(usize, usize)> {
                 digits.push(b - b'0');
                 prev_sep = false;
                 j += 1;
-            } else if matches!(b, b' ' | b'-') && !prev_sep && j + 1 < bytes.len() && bytes[j + 1].is_ascii_digit() {
+            } else if matches!(b, b' ' | b'-')
+                && !prev_sep
+                && j + 1 < bytes.len()
+                && bytes[j + 1].is_ascii_digit()
+            {
                 prev_sep = true;
                 j += 1;
             } else {
@@ -1125,7 +1128,9 @@ fn find_phones(s: &str, excluded: &[(usize, usize)]) -> Vec<(usize, usize)> {
             && (10..=15).contains(&digit_count)
             && (has_sep || has_plus)
             && !excluded.iter().any(|&ex| ranges_overlap(ex, range))
-            && !out.iter().any(|&ex: &(usize, usize)| ranges_overlap(ex, range))
+            && !out
+                .iter()
+                .any(|&ex: &(usize, usize)| ranges_overlap(ex, range))
         {
             out.push(range);
             i = end.max(i + 1);
@@ -1284,7 +1289,7 @@ pub fn redact_text_patterns(
         ));
     }
 
-    let mut doc = crate::load::document(input)?;
+    let mut doc = crate::load::document_raw(input)?;
     if doc.is_encrypted() {
         return Err(PdfError::InvalidInput(
             "Document is password-protected; unlock it before redacting".into(),
@@ -1308,30 +1313,55 @@ pub fn redact_text_patterns(
     let mut matches_redacted = 0usize;
     let mut matched_samples = Vec::new();
 
-    for page_num in target_pages {
-        let Some(&page_id) = page_map.get(&page_num) else {
+    for page_num in &target_pages {
+        let Some(&page_id) = page_map.get(page_num) else {
             continue;
         };
-        let content = crate::edit_in_place::inspect_page_elements_in_doc(&doc, page_num)?;
+        let content = crate::edit_in_place::inspect_page_elements_for_redaction(&doc, *page_num)?;
         let mut rects = Vec::new();
         for block in &content.text_blocks {
             let total_chars = block.text.chars().count().max(1) as f32;
+            let angle = block.angle_deg.rem_euclid(360.0);
+            let is_horizontal =
+                !(15.0..=165.0).contains(&angle) && !(195.0..=345.0).contains(&angle);
+            let is_vertical = (75.0..=105.0).contains(&angle) || (255.0..=285.0).contains(&angle);
             let found =
                 find_line_pattern_matches(&block.text, presets, custom_terms, case_sensitive);
             for (start, end, label) in found {
-                let start_chars = block.text[..start].chars().count() as f32;
-                let end_chars = block.text[..end].chars().count() as f32;
-                let pad_x = 0.003f32;
-                let raw_x = block.x + block.width * (start_chars / total_chars) - pad_x;
-                let raw_right = block.x + block.width * (end_chars / total_chars) + pad_x;
-                let x = raw_x.clamp(0.0, 1.0);
-                let width = (raw_right.clamp(0.0, 1.0) - x).max(0.005);
-                rects.push(NormalizedRect {
-                    x,
-                    y: block.y.clamp(0.0, 1.0),
-                    width,
-                    height: block.height.clamp(0.005, 1.0),
-                });
+                let start_frac = block.text[..start].chars().count() as f32 / total_chars;
+                let end_frac = block.text[..end].chars().count() as f32 / total_chars;
+                let pad = 0.003f32;
+                let rect = if is_horizontal {
+                    let raw_x = block.x + block.width * start_frac - pad;
+                    let raw_right = block.x + block.width * end_frac + pad;
+                    let x = raw_x.clamp(0.0, 1.0);
+                    let width = (raw_right.clamp(0.0, 1.0) - x).max(0.005);
+                    NormalizedRect {
+                        x,
+                        y: block.y.clamp(0.0, 1.0),
+                        width,
+                        height: block.height.clamp(0.005, 1.0),
+                    }
+                } else if is_vertical {
+                    let raw_y = block.y + block.height * start_frac - pad;
+                    let raw_bottom = block.y + block.height * end_frac + pad;
+                    let y = raw_y.clamp(0.0, 1.0);
+                    let height = (raw_bottom.clamp(0.0, 1.0) - y).max(0.005);
+                    NormalizedRect {
+                        x: block.x.clamp(0.0, 1.0),
+                        y,
+                        width: block.width.clamp(0.005, 1.0),
+                        height,
+                    }
+                } else {
+                    NormalizedRect {
+                        x: block.x.clamp(0.0, 1.0),
+                        y: block.y.clamp(0.0, 1.0),
+                        width: block.width.clamp(0.005, 1.0),
+                        height: block.height.clamp(0.005, 1.0),
+                    }
+                };
+                rects.push(rect);
                 matches_redacted += 1;
                 if matched_samples.len() < 20 {
                     matched_samples.push(format!("{label} (page {page_num})"));
@@ -1339,18 +1369,38 @@ pub fn redact_text_patterns(
             }
         }
         if !rects.is_empty() {
-            pending_by_page.push((page_num, page_id, rects));
+            pending_by_page.push((*page_num, page_id, rects));
         }
     }
 
     let pages_affected = pending_by_page.len();
     if pages_affected > 0 {
         let mut replaced = HashSet::new();
+        let redacted_page_nums: Vec<u32> = pending_by_page.iter().map(|(n, _, _)| *n).collect();
         for (_, page_id, rects) in pending_by_page {
             replaced.extend(redact_regions_on_page(&mut doc, page_id, &rects)?);
         }
         delete_undrawn_xobjects(&mut doc, &replaced)?;
         doc.prune_objects();
+
+        // Re-check redacted pages so the reported count only reflects matches actually removed.
+        let mut remaining = 0usize;
+        for page_num in redacted_page_nums {
+            if let Ok(after) =
+                crate::edit_in_place::inspect_page_elements_for_redaction(&doc, page_num)
+            {
+                for block in &after.text_blocks {
+                    remaining += find_line_pattern_matches(
+                        &block.text,
+                        presets,
+                        custom_terms,
+                        case_sensitive,
+                    )
+                    .len();
+                }
+            }
+        }
+        matches_redacted = matches_redacted.saturating_sub(remaining);
     }
 
     crate::save_doc_atomic(&mut doc, output)?;

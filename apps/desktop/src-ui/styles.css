@@ -2540,7 +2540,8 @@ kbd,
   background: var(--bg-banner);
   border-bottom: 1px solid var(--bg-banner-border);
   color: var(--text);
-  padding: 7px 14px;
+  /* The quick bar floats over the left edge. */
+  padding: 7px 14px 7px 72px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2564,6 +2565,70 @@ kbd,
   cursor: grab;
   touch-action: none;
   user-select: none;
+}
+
+/* Without this a pen or finger pans the page, and the browser cancels the stroke. */
+.viewer-scroll.draw-mode .page-stage {
+  touch-action: none;
+  user-select: none;
+}
+
+/* Markers of existing comments must not catch the pen. */
+.viewer-scroll.draw-mode .pdf-annot-marker,
+.viewer-scroll.draw-mode .pdf-annot-drawing {
+  pointer-events: none;
+}
+
+.pdf-ink-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.ink-swatch {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 50%;
+  background-clip: content-box;
+  cursor: pointer;
+}
+
+.ink-swatch.active {
+  border-color: var(--blue);
+}
+
+.ink-separator {
+  width: 1px;
+  height: 18px;
+  background: var(--border);
+}
+
+.ink-width {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.ink-width.active {
+  border-color: var(--blue);
+}
+
+.ink-width > span {
+  border-radius: 50%;
+  background: currentColor;
 }
 
 .viewer-scroll.hand-panning {
@@ -4254,8 +4319,22 @@ kbd,
 }
 
 .edit-bbox-image {
+  cursor: move;
+  touch-action: none;
   border: 1.5px dashed rgba(168, 85, 247, 0.8);
   background: rgba(168, 85, 247, 0.04);
+}
+
+.existing-object-resize-handle {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  width: 10px;
+  height: 10px;
+  background: #fff;
+  border: 2px solid #a855f7;
+  cursor: nwse-resize;
+  touch-action: none;
 }
 
 .edit-bbox-image:hover,
@@ -4263,6 +4342,46 @@ kbd,
   border: 2px solid #a855f7;
   background: rgba(168, 85, 247, 0.18);
   box-shadow: 0 0 0 3px rgba(168, 85, 247, 0.24);
+}
+
+.edit-bbox-shape {
+  cursor: move;
+  touch-action: none;
+  border: 1.5px dashed rgba(20, 148, 105, 0.9);
+  background: rgba(20, 148, 105, 0.035);
+}
+
+.edit-bbox-shape:hover,
+.edit-bbox-shape.selected {
+  border: 2px solid #149469;
+  background: rgba(20, 148, 105, 0.16);
+  box-shadow: 0 0 0 3px rgba(20, 148, 105, 0.22);
+}
+
+.edit-bbox-text.object-arrange {
+  cursor: move;
+  touch-action: none;
+  min-width: 0;
+  min-height: 0;
+}
+
+.edit-bbox-text.object-unsupported,
+.edit-bbox-image.object-unsupported {
+  cursor: not-allowed;
+  border-color: var(--border-subtle);
+  background: transparent;
+}
+
+.edit-bbox-image.object-unsupported {
+  cursor: pointer;
+}
+
+.edit-bbox-text .existing-object-resize-handle {
+  border-color: #1473e6;
+}
+
+.edit-bbox-shape .existing-object-resize-handle {
+  border-color: #149469;
 }
 
 /* ================= RESPONSIVE REFINEMENTS ================= */
@@ -4511,8 +4630,8 @@ kbd,
 }
 
 .settings-modal {
-  width: min(680px, 94vw);
-  max-height: 86vh;
+  width: min(840px, 95vw);
+  max-height: 88vh;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -4520,22 +4639,26 @@ kbd,
 
 .settings-layout {
   display: grid;
-  grid-template-columns: 168px 1fr;
-  gap: 14px;
-  min-height: 290px;
+  grid-template-columns: 204px 1fr;
+  gap: 16px;
+  min-height: 400px;
   overflow: hidden;
 }
 
 .settings-tabs {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
   border-inline-end: 1px solid var(--border-subtle);
   padding-inline-end: 10px;
+  overflow-y: auto;
 }
 
 .settings-tab {
   appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
@@ -4545,6 +4668,7 @@ kbd,
   font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
 }
 
 .settings-tab:hover {
@@ -4553,9 +4677,66 @@ kbd,
 }
 
 .settings-tab.active {
-  background: var(--bg-card-elevated);
-  border-color: var(--border);
+  background: var(--crimson-soft);
+  border-color: var(--crimson);
+  color: var(--crimson-text);
+  font-weight: 600;
+}
+
+.settings-group-title {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-faint);
+}
+
+.settings-color-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-color-input {
+  width: 34px;
+  height: 28px;
+  padding: 2px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  cursor: pointer;
+}
+
+.settings-hex-chip {
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
   color: var(--text);
+}
+
+.settings-measure-preview {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.settings-measure-line {
+  flex: 1;
+  height: 2px;
+  border-radius: 99px;
+}
+
+.settings-measure-badge {
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: 12px;
+  font-weight: 600;
+  background: var(--bg-card-elevated);
+  white-space: nowrap;
 }
 
 .settings-body {
@@ -4831,4 +5012,142 @@ kbd,
   border-bottom: 1px solid var(--danger-border);
   color: var(--danger-text);
   font-size: 12.5px;
+}
+
+/* ================= RIGHT-SIDE UPDATE NOTIFICATION CARD ================= */
+@keyframes updateToastIn {
+  from {
+    opacity: 0;
+    transform: translateY(-10px) translateX(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) translateX(0);
+  }
+}
+
+.update-toast {
+  position: fixed;
+  top: 56px;
+  inset-inline-end: 18px;
+  width: min(370px, calc(100vw - 24px));
+  z-index: 950;
+  background: var(--bg-card-elevated);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.34), 0 2px 8px rgba(0, 0, 0, 0.16);
+  overflow: hidden;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  animation: updateToastIn 0.22s ease-out;
+}
+
+.update-toast-accent {
+  position: absolute;
+  top: 0;
+  inset-inline: 0;
+  height: 3px;
+  background: linear-gradient(90deg, var(--crimson), #f43f5e);
+}
+
+.update-toast-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.update-toast-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  background: var(--crimson-soft);
+  color: var(--crimson-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.update-toast-titles {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.update-toast-version {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--crimson-text);
+}
+
+.update-toast-notes {
+  margin: 0;
+  padding-inline-start: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.update-toast-trust {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.update-toast-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.update-toast-track {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-input);
+  overflow: hidden;
+}
+
+.update-toast-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--crimson), #f43f5e);
+  transition: width 0.16s ease;
+}
+
+.update-toast-warn {
+  font-size: 11.5px;
+  color: #d97706;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+  border-radius: 7px;
+  padding: 6px 8px;
+}
+
+.update-toast-error {
+  font-size: 11.5px;
+  color: var(--danger-text);
+  background: var(--danger-soft);
+  border: 1px solid var(--danger-border);
+  border-radius: 7px;
+  padding: 6px 8px;
+}
+
+.update-toast-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
 }

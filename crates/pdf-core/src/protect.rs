@@ -94,7 +94,7 @@ pub fn protect_pdf_with_permissions(
         return Err(PdfError::InvalidInput("Password cannot be empty".into()));
     }
 
-    let mut doc = crate::load::document(input)?;
+    let mut doc = crate::load::document_raw(input)?;
     if doc.is_encrypted() {
         return Err(PdfError::InvalidInput(
             "Document is already password-protected; unlock it first".into(),

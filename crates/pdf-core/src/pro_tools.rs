@@ -29,7 +29,7 @@ pub struct DocumentAnnotation {
     pub color: RgbColor,
 }
 
-fn invert_affine(m: [f32; 6]) -> [f32; 6] {
+pub(crate) fn invert_affine(m: [f32; 6]) -> [f32; 6] {
     let [a, b, c, d, e, f] = m;
     let det = a * d - b * c;
     if det.abs() < 1e-6 {
@@ -86,7 +86,10 @@ fn num_f32(obj: &Object) -> Option<f32> {
     }
 }
 
-fn get_page_annots(doc: &Document, page_id: ObjectId) -> (Vec<Object>, Option<ObjectId>) {
+pub(crate) fn get_page_annots(
+    doc: &Document,
+    page_id: ObjectId,
+) -> (Vec<Object>, Option<ObjectId>) {
     let Ok(pd) = doc.get_object(page_id).and_then(Object::as_dict) else {
         return (Vec::new(), None);
     };
@@ -105,7 +108,7 @@ fn get_page_annots(doc: &Document, page_id: ObjectId) -> (Vec<Object>, Option<Ob
     }
 }
 
-fn set_page_annots(
+pub(crate) fn set_page_annots(
     doc: &mut Document,
     page_id: ObjectId,
     annots_ref: Option<ObjectId>,
@@ -627,20 +630,24 @@ pub fn sanitize_pdf_deep(input: &Path, output: &Path) -> Result<SanitizeReport> 
                     report.piece_info_removed += 1;
                 }
             }
-            if let Ok(names_obj) = cat.get(b"Names") {
-                names_ref = names_obj.as_reference().ok();
-            } else if let Ok(names_dict) = cat.get_mut(b"Names").and_then(Object::as_dict_mut) {
-                if let Some(ef) = names_dict.remove(b"EmbeddedFiles") {
-                    if let Ok(id) = ef.as_reference() {
-                        to_remove_objs.push(id);
+            if let Ok(names_obj) = cat.get_mut(b"Names") {
+                match names_obj {
+                    Object::Reference(id) => names_ref = Some(*id),
+                    Object::Dictionary(names_dict) => {
+                        if let Some(ef) = names_dict.remove(b"EmbeddedFiles") {
+                            if let Ok(id) = ef.as_reference() {
+                                to_remove_objs.push(id);
+                            }
+                            report.embedded_files_removed += 1;
+                        }
+                        if let Some(js) = names_dict.remove(b"JavaScript") {
+                            if let Ok(id) = js.as_reference() {
+                                to_remove_objs.push(id);
+                            }
+                            report.javascript_removed += 1;
+                        }
                     }
-                    report.embedded_files_removed += 1;
-                }
-                if let Some(js) = names_dict.remove(b"JavaScript") {
-                    if let Ok(id) = js.as_reference() {
-                        to_remove_objs.push(id);
-                    }
-                    report.javascript_removed += 1;
+                    _ => {}
                 }
             }
         }

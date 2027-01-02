@@ -159,11 +159,6 @@ impl Drop for TempDir {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn ps_quote(p: &Path) -> String {
-    format!("'{}'", p.to_string_lossy().replace('\'', "''"))
-}
-
 fn libreoffice_profile_arg(profile_dir: &Path) -> String {
     let s = profile_dir.to_string_lossy().replace('\\', "/");
     if s.starts_with('/') {
@@ -204,15 +199,11 @@ pub fn convert_external(
             // straight to a temp PDF.
             let tmp_pdf = tmp.0.join("converted.pdf");
             #[cfg(not(target_os = "macos"))]
-            let script = format!(
-                "$ErrorActionPreference='Stop'; $w=$null; $d=$null; \
-                 try {{ $w=New-Object -ComObject Word.Application; $w.Visible=$false; $w.DisplayAlerts=0; \
-                 $d=$w.Documents.Open({}, $false, $true); \
-                 $d.ExportAsFixedFormat({}, 17) }} \
-                 finally {{ if ($null -ne $d) {{ $d.Close($false) }}; if ($null -ne $w) {{ $w.Quit() }} }}",
-                ps_quote(input),
-                ps_quote(&tmp_pdf)
-            );
+            let script = "$ErrorActionPreference='Stop'; $w=$null; $d=$null; \
+                 try { $w=New-Object -ComObject Word.Application; $w.Visible=$false; $w.DisplayAlerts=0; \
+                 $d=$w.Documents.Open($env:PAPERBAT_WORD_INPUT, $false, $true); \
+                 $d.ExportAsFixedFormat($env:PAPERBAT_WORD_OUTPUT, 17) } \
+                 finally { if ($null -ne $d) { $d.Close($false) }; if ($null -ne $w) { $w.Quit() } }";
             #[cfg(target_os = "macos")]
             let c = {
                 let script = "on run argv\n\
@@ -231,14 +222,16 @@ pub fn convert_external(
             #[cfg(not(target_os = "macos"))]
             let mut c = Command::new("powershell.exe");
             #[cfg(not(target_os = "macos"))]
-            c.args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &script,
-            ]);
+            c.env("PAPERBAT_WORD_INPUT", input)
+                .env("PAPERBAT_WORD_OUTPUT", &tmp_pdf)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    script,
+                ]);
             c
         }
     };

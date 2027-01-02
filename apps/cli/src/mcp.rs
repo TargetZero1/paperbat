@@ -1,17 +1,20 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pdf_core::{
-    CertSignOptions, CompressOptions, CompressPreset, CropMargins, FormFieldKind,
-    HeaderFooterConfig, ImageExportFormat, NewFormField, NormalizedRect, OcrRunOptions,
-    PageSizePreset, PdfALevel, PreflightProfile, ProtectPermissions, RedactPreset, RgbColor,
+    CertSignOptions, CitationStyle, CompressOptions, CompressPreset, CropMargins, FormFieldKind,
+    HeaderFooterConfig, ImageExportFormat, InkStroke, InkStrokeRef, MeasurementKind,
+    MeasurementUnit, NewFormField, NormPoint, NormalizedRect, OcrRunOptions, PageSizePreset,
+    PdfALevel, PreflightProfile, ProtectPermissions, RedactPreset, RgbColor,
     SignatureExtractOptions, SigningIdentity, SigningTime, add_bookmark, add_form_field,
     add_header_footer_bates, add_highlight_rect, add_redact_rect, add_stamp, add_sticky_note,
-    add_text_annotation, add_watermark, build_or_update_search_index, burst_pdf, compare_pdfs,
-    compare_pdfs_all_pages, compress_pdf, create_template_pdf_localized, crop_pages,
-    delete_bookmark, docx_to_pdf, export_pages_to_images, export_tables_to_csv,
-    export_tables_to_xlsx, export_to_docx, export_to_html, export_to_markdown,
-    extract_signature_image, extract_tables, extract_text, fill_form_fields, flatten_pdf,
-    images_to_pdf, insert_blank_page, insert_file_pages_after, insert_image_on_page, inspect_pdf,
-    inspect_signatures, list_bookmarks, list_form_fields, merge_pdfs, ocr_pdf_with_options,
+    add_text_annotation, add_watermark, annotate_measurement, build_or_update_search_index,
+    burst_pdf, calibrate_scale, compare_pdfs, compare_pdfs_all_pages, compress_pdf,
+    convert_to_pdfa_with_fonts, create_template_pdf_localized, crop_pages, delete_bookmark,
+    docx_to_pdf, edit_ink, export_pages_to_images, export_tables_to_csv, export_tables_to_xlsx,
+    export_to_docx, export_to_html, export_to_markdown, extract_citation, extract_ocr_suspects,
+    extract_signature_image, extract_tables, extract_text, fill_form_fields,
+    find_supporting_quotes, flatten_pdf, images_to_pdf, insert_blank_page, insert_file_pages_after,
+    insert_image_on_page, inspect_pdf, inspect_signatures, list_bookmarks, list_form_fields,
+    list_ink_strokes, measure_on_page, merge_pdfs, ocr_confidence_summary, ocr_pdf_with_options,
     parse_page_ranges, preflight_audit_with_profile, protect_pdf_with_permissions,
     redact_text_patterns, render_page_png, resize_pages, rotate_pages, sanitize_pdf_deep,
     search_local_index, search_text, sign_pdf_with_certificate, split_pdf, split_pdf_by_bookmarks,
@@ -34,6 +37,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "pdf_list_forms",
     "pdf_preflight",
     "pdf_validate_pdfa",
+    "pdf_list_ink_strokes",
     "pdf_compare",
     "pdf_compare_all",
     "pdf_extract_tables",
@@ -41,6 +45,9 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "pdf_signatures",
     "pdf_search",
     "pdf_index_search",
+    "pdf_measure",
+    "pdf_extract_citation",
+    "pdf_find_quotes",
 ];
 
 /// Access-control policy for the opt-in stdio MCP server.
@@ -383,6 +390,9 @@ fn tool_definitions() -> Value {
         .cloned()
         .unwrap_or_default();
     if let Some(more) = tool_definitions_part2().as_array() {
+        tools.extend(more.iter().cloned());
+    }
+    if let Some(more) = tool_definitions_part3().as_array() {
         tools.extend(more.iter().cloned());
     }
     Value::Array(tools)
@@ -750,7 +760,8 @@ fn tool_definitions_part1() -> Value {
                         "engine": { "type": "string", "enum": ["auto", "ocrs", "ppocr", "tesseract", "windows"], "default": "auto" },
                         "force": { "type": "boolean", "default": false, "description": "Re-OCR pages that already contain extractable text" },
                         "models_dir": { "type": "string", "description": "Optional directory with ocrs or ppocr ONNX model files" },
-                        "detect_orientation": { "type": "boolean", "default": false, "description": "Correct upside-down lines with the optional PP-OCR orientation model (ppocr engine only)" }
+                        "detect_orientation": { "type": "boolean", "default": false, "description": "Correct upside-down lines with the optional PP-OCR orientation model (ppocr engine only)" },
+                        "min_confidence": { "type": "number", "minimum": 0, "maximum": 100, "description": "Optional confidence threshold (0..100) to include confidence_summary and suspects alongside OCR output" }
                     },
                     "required": ["input"]
                 }
@@ -1499,7 +1510,12 @@ fn tool_definitions_part2() -> Value {
                             "output"
                     ]
             }
-    },
+    }
+    ])
+}
+
+fn tool_definitions_part3() -> Value {
+    json!([
     {
             "name": "pdf_index_build",
             "description": "Build or incrementally update a persistent JSON full-text search index for PDFs in a folder.",
@@ -1524,6 +1540,129 @@ fn tool_definitions_part2() -> Value {
                             "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 20 }
                     },
                     "required": ["index", "query"]
+            }
+    },
+    {
+            "name": "pdf_measure",
+            "description": "Compute calibrated distance, perimeter, or area on a PDF page using normalized [0..1] points.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "path": { "type": "string" },
+                            "page": { "type": "integer", "minimum": 1, "default": 1 },
+                            "kind": { "type": "string", "enum": ["distance", "perimeter", "area"], "default": "distance" },
+                            "points": { "type": "array", "items": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "required": ["x", "y"] } },
+                            "unit": { "type": "string", "enum": ["pt", "in", "mm", "cm", "m", "ft"], "default": "mm" },
+                            "calibration": {
+                                    "type": "object",
+                                    "properties": {
+                                            "p1": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "required": ["x", "y"] },
+                                            "p2": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "required": ["x", "y"] },
+                                            "known_value": { "type": "number" },
+                                            "unit": { "type": "string", "enum": ["pt", "in", "mm", "cm", "m", "ft"] }
+                                    }
+                            }
+                    },
+                    "required": ["path", "points"]
+            }
+    },
+    {
+            "name": "pdf_annotate_measurement",
+            "description": "Measure distance, perimeter, or area on a PDF page and draw the vector overlay and label onto output.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "input": { "type": "string" },
+                            "output": { "type": "string" },
+                            "page": { "type": "integer", "minimum": 1, "default": 1 },
+                            "kind": { "type": "string", "enum": ["distance", "perimeter", "area"], "default": "distance" },
+                            "points": { "type": "array", "items": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "required": ["x", "y"] } },
+                            "unit": { "type": "string", "enum": ["pt", "in", "mm", "cm", "m", "ft"], "default": "mm" },
+                            "calibration": {
+                                    "type": "object",
+                                    "properties": {
+                                            "p1": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "required": ["x", "y"] },
+                                            "p2": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "required": ["x", "y"] },
+                                            "known_value": { "type": "number" },
+                                            "unit": { "type": "string", "enum": ["pt", "in", "mm", "cm", "m", "ft"] }
+                                    }
+                            }
+                    },
+                    "required": ["input", "output", "points"]
+            }
+    },
+    {
+            "name": "pdf_convert_pdfa",
+            "description": "Prepare a PDF toward PDF/A-1b, PDF/A-2b, or PDF/A-3b compliance (strips forbidden active/script entries, re-encodes LZW, writes XMP pdfaid metadata, optionally attaches a real ICC OutputIntent) and report remaining blockers honestly.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "input": { "type": "string" },
+                            "output": { "type": "string" },
+                            "level": { "type": "string", "enum": ["1b", "2b", "3b"], "default": "1b" },
+                            "icc_path": { "type": "string" },
+                            "output_condition": { "type": "string" },
+                            "embed_fonts": { "type": "boolean", "default": false }
+                    },
+                    "required": ["input", "output"]
+            }
+    },
+    {
+            "name": "pdf_list_ink_strokes",
+            "description": "List stored /Ink annotation strokes (with stroke references and pressure values) in a PDF.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "path": { "type": "string" }
+                    },
+                    "required": ["path"]
+            }
+    },
+    {
+            "name": "pdf_edit_ink",
+            "description": "Add and/or erase /Ink annotation strokes (with pen pressure, width, and RGB color) in a single save pass.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "input": { "type": "string" },
+                            "output": { "type": "string" },
+                            "erase": {
+                                    "type": "array",
+                                    "description": "Array of { page, annot_index, stroke_index } objects to erase."
+                            },
+                            "add": {
+                                    "type": "array",
+                                    "description": "Array of { page, points: [{ x, y, pressure }], width, color: { r, g, b } } strokes to add."
+                            }
+                    },
+                    "required": ["input", "output"]
+            }
+    },
+    {
+            "name": "pdf_extract_citation",
+            "description": "Extract offline bibliographic metadata (title, authors, year, DOI, arXiv ID) and formatted BibTeX, APA, IEEE, and Markdown citations from a PDF.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "path": { "type": "string" },
+                            "style": { "type": "string", "enum": ["all", "bibtex", "apa", "ieee", "markdown"], "default": "all" }
+                    },
+                    "required": ["path"]
+            }
+    },
+    {
+            "name": "pdf_find_quotes",
+            "description": "Find ranked supporting quotes with page numbers and inline citations across local PDF files or a folder for a claim.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "claim": { "type": "string" },
+                            "paths": { "type": "array", "items": { "type": "string" } },
+                            "dir": { "type": "string" },
+                            "recursive": { "type": "boolean", "default": true },
+                            "max_results": { "type": "integer", "minimum": 1, "maximum": 100, "default": 10 }
+                    },
+                    "required": ["claim"]
             }
     },
     {
@@ -2118,7 +2257,17 @@ fn dispatch_tool(name: &str, args: &Value, policy: &McpSecurityPolicy) -> Result
             };
             let res = ocr_pdf_with_options(&input, output.as_deref(), &opts)
                 .map_err(|e| e.to_string())?;
-            Ok(json!([{ "type": "text", "text": to_pretty_json(&res)? }]))
+            if let Some(min_conf) = args.get("min_confidence").and_then(Value::as_f64) {
+                let threshold = min_conf as f32;
+                let payload = json!({
+                    "ocr": res,
+                    "confidence_summary": ocr_confidence_summary(&res, threshold),
+                    "suspects": extract_ocr_suspects(&res, threshold),
+                });
+                Ok(json!([{ "type": "text", "text": to_pretty_json(&payload)? }]))
+            } else {
+                Ok(json!([{ "type": "text", "text": to_pretty_json(&res)? }]))
+            }
         }
         "pdf_compare" => {
             let a = policy.check_read_path(&get_str("a")?)?;
@@ -2513,12 +2662,240 @@ fn dispatch_tool(name: &str, args: &Value, policy: &McpSecurityPolicy) -> Result
             let hits = search_local_index(&index, &query, limit).map_err(|e| e.to_string())?;
             Ok(json!([{ "type": "text", "text": to_pretty_json(&hits)? }]))
         }
+        "pdf_measure" | "pdf_annotate_measurement" => {
+            let is_write = name == "pdf_annotate_measurement";
+            let input = if is_write {
+                policy.check_read_path(&get_str("input")?)?
+            } else {
+                policy.check_read_path(&get_str("path")?)?
+            };
+            let page = args.get("page").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let kind_str = args
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("distance");
+            let kind = MeasurementKind::from_name(kind_str).ok_or_else(|| {
+                format!(
+                    "Unknown measurement kind '{kind_str}'. Expected: distance, perimeter, or area"
+                )
+            })?;
+            let unit_str = args.get("unit").and_then(Value::as_str).unwrap_or("mm");
+            let unit = MeasurementUnit::from_name(unit_str).ok_or_else(|| {
+                format!("Unknown unit '{unit_str}'. Expected: pt, in, mm, cm, m, or ft")
+            })?;
+            let parse_obj_pt = |v: &Value| -> Result<NormPoint, String> {
+                let x = v
+                    .get("x")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "Point missing numeric 'x'".to_string())?
+                    as f32;
+                let y = v
+                    .get("y")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "Point missing numeric 'y'".to_string())?
+                    as f32;
+                Ok(NormPoint { x, y })
+            };
+            let pts: Vec<NormPoint> = args
+                .get("points")
+                .and_then(Value::as_array)
+                .ok_or_else(|| "Missing array argument 'points'".to_string())?
+                .iter()
+                .map(parse_obj_pt)
+                .collect::<Result<_, _>>()?;
+            let cal = if let Some(cobj) = args.get("calibration").and_then(Value::as_object) {
+                let p1 = cobj
+                    .get("p1")
+                    .ok_or_else(|| "Calibration missing 'p1'".to_string())
+                    .and_then(parse_obj_pt)?;
+                let p2 = cobj
+                    .get("p2")
+                    .ok_or_else(|| "Calibration missing 'p2'".to_string())
+                    .and_then(parse_obj_pt)?;
+                let known = cobj
+                    .get("known_value")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "Calibration missing numeric 'known_value'".to_string())?;
+                let cunit = match cobj.get("unit").and_then(Value::as_str) {
+                    Some(u) => MeasurementUnit::from_name(u)
+                        .ok_or_else(|| format!("Unknown calibration unit '{u}'"))?,
+                    None => unit,
+                };
+                let meta = inspect_pdf(&input).map_err(|e| e.to_string())?;
+                let info = meta
+                    .pages
+                    .iter()
+                    .find(|p| p.page_number == page)
+                    .ok_or_else(|| format!("Page {page} out of range"))?;
+                Some(
+                    calibrate_scale(info.width_pt, info.height_pt, p1, p2, known, cunit)
+                        .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            };
+            let res = if is_write {
+                let output = policy.check_write_file(&get_str("output")?)?;
+                annotate_measurement(&input, page, kind, &pts, unit, cal.as_ref(), &output)
+                    .map_err(|e| e.to_string())?
+            } else {
+                measure_on_page(&input, page, kind, &pts, unit, cal.as_ref())
+                    .map_err(|e| e.to_string())?
+            };
+            Ok(json!([{ "type": "text", "text": to_pretty_json(&res)? }]))
+        }
+        "pdf_convert_pdfa" => {
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let output = policy.check_write_file(&get_str("output")?)?;
+            let level_name = args.get("level").and_then(Value::as_str).unwrap_or("1b");
+            let level = PdfALevel::from_name(level_name).ok_or_else(|| {
+                format!("Unknown PDF/A level '{level_name}'. Expected: 1b, 2b, or 3b")
+            })?;
+            let icc_bytes = match args.get("icc_path").and_then(Value::as_str) {
+                Some(raw) if !raw.trim().is_empty() => {
+                    let p = policy.check_read_path(raw)?;
+                    Some(std::fs::read(p).map_err(|e| format!("Failed to read ICC profile: {e}"))?)
+                }
+                _ => None,
+            };
+            let condition = args.get("output_condition").and_then(Value::as_str);
+            let embed_fonts = args
+                .get("embed_fonts")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let report = convert_to_pdfa_with_fonts(
+                &input,
+                level,
+                icc_bytes.as_deref(),
+                condition,
+                embed_fonts,
+                &output,
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(json!([{ "type": "text", "text": to_pretty_json(&report)? }]))
+        }
+        "pdf_list_ink_strokes" => {
+            let path = policy.check_read_path(&get_str("path")?)?;
+            let strokes = list_ink_strokes(&path).map_err(|e| e.to_string())?;
+            Ok(json!([{ "type": "text", "text": to_pretty_json(&strokes)? }]))
+        }
+        "pdf_edit_ink" => {
+            let input = policy.check_read_path(&get_str("input")?)?;
+            let output = policy.check_write_file(&get_str("output")?)?;
+            let erase: Vec<InkStrokeRef> = match args.get("erase") {
+                Some(v) => {
+                    serde_json::from_value(v.clone()).map_err(|e| format!("Invalid erase: {e}"))?
+                }
+                None => Vec::new(),
+            };
+            let add: Vec<InkStroke> = match args.get("add") {
+                Some(v) => {
+                    serde_json::from_value(v.clone()).map_err(|e| format!("Invalid add: {e}"))?
+                }
+                None => Vec::new(),
+            };
+            if erase.is_empty() && add.is_empty() {
+                return Err("Provide at least one stroke in 'erase' or 'add'".into());
+            }
+            edit_ink(&input, &erase, &add, &output).map_err(|e| e.to_string())?;
+            Ok(json!([{
+                "type": "text",
+                "text": format!(
+                    "Updated /Ink annotations (erased {}, added {}) -> {}",
+                    erase.len(),
+                    add.len(),
+                    output.display()
+                )
+            }]))
+        }
+        "pdf_extract_citation" => {
+            let path = policy.check_read_path(&get_str("path")?)?;
+            let cit = extract_citation(&path).map_err(|e| e.to_string())?;
+            let style = args.get("style").and_then(Value::as_str).unwrap_or("all");
+            if style.eq_ignore_ascii_case("all") {
+                Ok(json!([{ "type": "text", "text": to_pretty_json(&cit)? }]))
+            } else {
+                let parsed = CitationStyle::from_name(style).ok_or_else(|| {
+                    format!("Unknown citation style '{style}'. Expected: all, bibtex, apa, ieee, or markdown")
+                })?;
+                Ok(json!([{ "type": "text", "text": cit.format_style(parsed) }]))
+            }
+        }
+        "pdf_find_quotes" => {
+            let claim = get_str("claim")?;
+            let max_results = args
+                .get("max_results")
+                .and_then(Value::as_u64)
+                .unwrap_or(10) as usize;
+            let mut paths = Vec::new();
+            if let Some(arr) = args.get("paths").and_then(Value::as_array) {
+                for v in arr {
+                    if let Some(raw) = v.as_str() {
+                        paths.push(policy.check_read_path(raw)?);
+                    }
+                }
+            }
+            if let Some(dir_raw) = args.get("dir").and_then(Value::as_str)
+                && !dir_raw.trim().is_empty()
+            {
+                let dir = policy.check_read_dir(dir_raw)?;
+                let recursive = args
+                    .get("recursive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                collect_mcp_pdfs(&dir, recursive, 0, 200, &mut paths);
+            }
+            if paths.is_empty() {
+                return Err("Provide at least one path in 'paths' or a folder in 'dir'".into());
+            }
+            let quotes =
+                find_supporting_quotes(&paths, &claim, max_results).map_err(|e| e.to_string())?;
+            Ok(json!([{ "type": "text", "text": to_pretty_json(&quotes)? }]))
+        }
         "pdf_search" => {
             let path = policy.check_read_path(&get_str("path")?)?;
             let hits = search_text(&path, &get_str("query")?).map_err(|e| e.to_string())?;
             Ok(json!([{ "type": "text", "text": to_pretty_json(&hits)? }]))
         }
         _ => Err(format!("Unknown tool: {name}")),
+    }
+}
+
+fn collect_mcp_pdfs(
+    dir: &Path,
+    recursive: bool,
+    depth: usize,
+    max_files: usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > 16 || out.len() >= max_files {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    items.sort();
+    for path in items {
+        if out.len() >= max_files {
+            break;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() && recursive {
+            collect_mcp_pdfs(&path, true, depth + 1, max_files, out);
+        } else if meta.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+        {
+            out.push(path);
+        }
     }
 }
 
@@ -2600,7 +2977,7 @@ mod tests {
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
-        assert_eq!(names.len(), 56);
+        assert_eq!(names.len(), 63);
         for expected in [
             "pdf_word_to_pdf",
             "pdf_template",
@@ -2613,11 +2990,18 @@ mod tests {
             "pdf_extract_tables",
             "pdf_export_tables",
             "pdf_validate_pdfa",
+            "pdf_convert_pdfa",
+            "pdf_list_ink_strokes",
+            "pdf_edit_ink",
             "pdf_index_build",
             "pdf_index_search",
+            "pdf_measure",
+            "pdf_annotate_measurement",
             "pdf_add_bookmark",
             "pdf_delete_bookmark",
             "pdf_protect",
+            "pdf_extract_citation",
+            "pdf_find_quotes",
             "pdf_search",
         ] {
             assert!(names.contains(&expected), "missing {expected}");
@@ -2655,6 +3039,9 @@ mod tests {
         assert!(dispatch_tool("pdf_resize_pages", &json!({}), &ro).is_err());
         assert!(dispatch_tool("pdf_export_tables", &json!({}), &ro).is_err());
         assert!(dispatch_tool("pdf_index_build", &json!({}), &ro).is_err());
+        assert!(dispatch_tool("pdf_annotate_measurement", &json!({}), &ro).is_err());
+        assert!(dispatch_tool("pdf_convert_pdfa", &json!({}), &ro).is_err());
+        assert!(dispatch_tool("pdf_edit_ink", &json!({}), &ro).is_err());
         assert!(dispatch_tool("pdf_add_bookmark", &json!({}), &ro).is_err());
         assert!(dispatch_tool("pdf_delete_bookmark", &json!({}), &ro).is_err());
         assert!(
@@ -2665,10 +3052,75 @@ mod tests {
             )
             .is_ok()
         );
+        // Round-trip /Ink add -> list (read-only allowed) -> erase.
+        let inked = base.join("inked.pdf");
+        dispatch_tool(
+            "pdf_edit_ink",
+            &json!({
+                "input": template.to_str().unwrap(),
+                "output": inked.to_str().unwrap(),
+                "add": [{
+                    "page": 1,
+                    "points": [
+                        { "x": 0.1, "y": 0.2, "pressure": 0.4 },
+                        { "x": 0.3, "y": 0.4, "pressure": 0.8 }
+                    ],
+                    "width": 2.5,
+                    "color": { "r": 0.0, "g": 0.2, "b": 0.8 }
+                }]
+            }),
+            &policy,
+        )
+        .unwrap();
+        let listed = dispatch_tool(
+            "pdf_list_ink_strokes",
+            &json!({ "path": inked.to_str().unwrap() }),
+            &ro,
+        )
+        .unwrap();
+        let strokes: Vec<Value> =
+            serde_json::from_str(listed[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(strokes.len(), 1);
+        let erased = base.join("erased.pdf");
+        dispatch_tool(
+            "pdf_edit_ink",
+            &json!({
+                "input": inked.to_str().unwrap(),
+                "output": erased.to_str().unwrap(),
+                "erase": [strokes[0]["at"].clone()]
+            }),
+            &policy,
+        )
+        .unwrap();
+        let after = dispatch_tool(
+            "pdf_list_ink_strokes",
+            &json!({ "path": erased.to_str().unwrap() }),
+            &ro,
+        )
+        .unwrap();
+        let remaining: Vec<Value> =
+            serde_json::from_str(after[0]["text"].as_str().unwrap()).unwrap();
+        assert!(remaining.is_empty());
         assert!(
             dispatch_tool(
                 "pdf_search",
                 &json!({ "path": template.to_str().unwrap(), "query": "x" }),
+                &ro
+            )
+            .is_ok()
+        );
+        assert!(
+            dispatch_tool(
+                "pdf_extract_citation",
+                &json!({ "path": template.to_str().unwrap() }),
+                &ro
+            )
+            .is_ok()
+        );
+        assert!(
+            dispatch_tool(
+                "pdf_find_quotes",
+                &json!({ "paths": [template.to_str().unwrap()], "claim": "invoice" }),
                 &ro
             )
             .is_ok()

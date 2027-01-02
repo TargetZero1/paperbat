@@ -2,15 +2,18 @@
 
 pub mod annotate;
 pub mod cert_sign;
+pub mod citations;
 pub mod compress;
 pub mod convert;
 pub mod edit_in_place;
 pub mod export_docs;
 pub mod fonts;
 pub mod forms_bookmarks;
+pub mod ink;
 pub mod inspect;
 pub mod layout;
 mod load;
+pub mod measure;
 pub mod ocr;
 pub mod ocr_ppocr;
 pub mod organize;
@@ -109,12 +112,17 @@ pub use cert_sign::{
     AppearanceLabels, CertSignOptions, NewIdentity, SigningIdentity, SigningIdentityInfo,
     SigningTime, create_identity_pkcs12, sign_pdf_with_certificate, write_identity_file,
 };
+pub use citations::{
+    CitationStyle, PdfCitation, QuoteCitation, export_bibtex_library, extract_citation,
+    find_supporting_quotes,
+};
 pub use compress::{CompressOptions, CompressPreset, CompressionReport, compress_pdf};
 pub use convert::{create_sample_pdf, docx_to_pdf, images_to_pdf};
 pub use edit_in_place::{
-    EditableImageBlock, EditableTextBlock, PageEditableContent, TextEditStyle, delete_pdf_image,
-    edit_text_block_in_place, edit_text_block_styled, find_and_replace_text, inspect_page_elements,
-    replace_pdf_image, rotate_pdf_image,
+    EditableImageBlock, EditableObjectKind, EditableShapeBlock, EditableTextBlock,
+    PageEditableContent, TextEditStyle, delete_pdf_image, edit_text_block_in_place,
+    edit_text_block_styled, find_and_replace_text, inspect_page_elements, replace_pdf_image,
+    reposition_pdf_image, rotate_pdf_image, transform_pdf_object,
 };
 pub use export_docs::{
     ExtractedTable, export_tables_to_csv, export_tables_to_xlsx, export_to_docx, export_to_html,
@@ -122,25 +130,35 @@ pub use export_docs::{
 };
 pub use fonts::{SystemFontFamily, list_system_fonts};
 pub use forms_bookmarks::{
-    BookmarkItem, BookmarkSplitFile, FormFieldInfo, FormFieldKind, NewFormField, PdfAIssue,
-    PdfALevel, PdfAReport, PdfASeverity, PreflightProfile, PreflightReport, add_bookmark,
-    add_form_field, add_form_fields, burst_pdf, delete_bookmark, fill_form_fields, flatten_pdf,
-    insert_blank_page, insert_image_on_page, list_bookmarks, list_form_fields, preflight_audit,
-    preflight_audit_with_profile, read_image_preview_png, set_bookmarks, split_pdf_by_bookmarks,
-    validate_pdfa,
+    BookmarkItem, BookmarkSplitFile, FormFieldInfo, FormFieldKind, NewFormField,
+    PdfAConversionReport, PdfAIssue, PdfALevel, PdfAReport, PdfASeverity, PreflightProfile,
+    PreflightReport, add_bookmark, add_form_field, add_form_fields, burst_pdf, convert_to_pdfa,
+    delete_bookmark, fill_form_fields, flatten_pdf, insert_blank_page, insert_image_on_page,
+    list_bookmarks, list_form_fields, preflight_audit, preflight_audit_with_profile,
+    read_image_preview_png, set_bookmarks, split_pdf_by_bookmarks, validate_pdfa,
+    convert_to_pdfa_with_fonts,
+};
+pub use ink::{
+    InkPoint, InkStroke, InkStrokeRef, NEUTRAL_PRESSURE, StoredInkStroke, edit_ink, ink_width,
+    list_ink_strokes,
 };
 pub use inspect::{
     PageInfo, PdfMetadata, SearchHighlight, SearchHit, SearchMatch, extract_text, inspect_pdf,
     inspect_pdf_unlocked, requires_password, search_text, unlock_pdf,
 };
+pub use measure::{
+    MeasurementCalibration, MeasurementKind, MeasurementResult, MeasurementUnit,
+    annotate_measurement, calibrate_scale, measure_on_page, measure_points,
+};
 #[cfg(feature = "ocr")]
 pub use ocr::OcrsEngine;
 pub use ocr::{
-    DETECTION_MODEL_FILE, OCRS_MODELS_URL, OcrEngineLanguages, OcrPageResult, OcrResult,
-    OcrRunOptions, OcrStatus, OcrWord, RECOGNITION_MODEL_FILE, ocr_engine_supports_language,
-    ocr_pdf, ocr_pdf_with_options, ocr_pdf_with_progress, ocr_status, ocr_status_with_models_dir,
-    parse_tesseract_langs, parse_tesseract_tsv, parse_windows_ocr_json, parse_windows_ocr_langs,
-    resolve_ocrs_models_dir, resolve_tesseract_language,
+    DETECTION_MODEL_FILE, OCRS_MODELS_URL, OcrConfidenceSummary, OcrEngineLanguages, OcrPageResult,
+    OcrResult, OcrRunOptions, OcrStatus, OcrSuspect, OcrWord, RECOGNITION_MODEL_FILE,
+    extract_ocr_suspects, normalize_confidence_pct, ocr_confidence_summary,
+    ocr_engine_supports_language, ocr_pdf, ocr_pdf_with_options, ocr_pdf_with_progress, ocr_status,
+    ocr_status_with_models_dir, parse_tesseract_langs, parse_tesseract_tsv, parse_windows_ocr_json,
+    parse_windows_ocr_langs, resolve_ocrs_models_dir, resolve_tesseract_language,
 };
 #[cfg(feature = "ocr")]
 pub use ocr_ppocr::PpOcrEngine;

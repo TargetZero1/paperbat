@@ -102,8 +102,9 @@ impl OcrsEngine {
             recognition_model: Some(load(RECOGNITION_MODEL_FILE)?),
             ..Default::default()
         };
-        let engine = ocrs::OcrEngine::new(params)
-            .map_err(|e| PdfError::InvalidInput(format!("Failed to initialize ocrs engine: {e}")))?;
+        let engine = ocrs::OcrEngine::new(params).map_err(|e| {
+            PdfError::InvalidInput(format!("Failed to initialize ocrs engine: {e}"))
+        })?;
         Ok(Self { engine })
     }
 
@@ -237,6 +238,128 @@ pub struct OcrPageResult {
     pub page: u32,
     pub word_count: usize,
     pub text: String,
+    #[serde(default)]
+    pub words: Vec<OcrWord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrSuspect {
+    pub page: u32,
+    pub word_index: usize,
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub confidence_pct: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OcrConfidenceSummary {
+    pub threshold_pct: f32,
+    pub scored_words: usize,
+    pub unscored_words: usize,
+    pub suspect_count: usize,
+    pub average_confidence_pct: Option<f32>,
+    pub lowest_confidence_pct: Option<f32>,
+}
+
+/// Normalize OCR word confidence to `0.0..=100.0` percentage across engines.
+///
+/// PP-OCRv5 reports mean CTC probability in `0.0..=1.0`, while Tesseract reports `0.0..=100.0`.
+pub fn normalize_confidence_pct(raw: f32) -> f32 {
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    let scaled = if raw <= 1.0 { raw * 100.0 } else { raw };
+    scaled.clamp(0.0, 100.0)
+}
+
+/// Collect every scored OCR word whose normalized confidence falls below `min_confidence_pct`,
+/// sorted lowest-confidence first so reviewers can inspect the riskiest words immediately.
+pub fn extract_ocr_suspects(result: &OcrResult, min_confidence_pct: f32) -> Vec<OcrSuspect> {
+    let threshold = if min_confidence_pct.is_finite() {
+        min_confidence_pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let mut suspects = Vec::new();
+    for page in &result.pages {
+        for (word_index, word) in page.words.iter().enumerate() {
+            let Some(raw) = word.confidence else {
+                continue;
+            };
+            let pct = normalize_confidence_pct(raw);
+            if pct < threshold {
+                suspects.push(OcrSuspect {
+                    page: page.page,
+                    word_index,
+                    text: word.text.clone(),
+                    x: word.x,
+                    y: word.y,
+                    width: word.width,
+                    height: word.height,
+                    confidence_pct: pct,
+                });
+            }
+        }
+    }
+    suspects.sort_by(|a, b| {
+        a.confidence_pct
+            .total_cmp(&b.confidence_pct)
+            .then_with(|| a.page.cmp(&b.page))
+            .then_with(|| a.word_index.cmp(&b.word_index))
+    });
+    suspects
+}
+
+/// Compute aggregate confidence metrics and suspect counts for an [`OcrResult`].
+pub fn ocr_confidence_summary(result: &OcrResult, min_confidence_pct: f32) -> OcrConfidenceSummary {
+    let threshold_pct = if min_confidence_pct.is_finite() {
+        min_confidence_pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let mut scored_words = 0usize;
+    let mut unscored_words = 0usize;
+    let mut suspect_count = 0usize;
+    let mut sum = 0.0f64;
+    let mut lowest: Option<f32> = None;
+
+    for page in &result.pages {
+        for word in &page.words {
+            match word.confidence {
+                Some(raw) => {
+                    let pct = normalize_confidence_pct(raw);
+                    scored_words += 1;
+                    sum += f64::from(pct);
+                    if pct < threshold_pct {
+                        suspect_count += 1;
+                    }
+                    lowest = Some(match lowest {
+                        Some(prev) => prev.min(pct),
+                        None => pct,
+                    });
+                }
+                None => unscored_words += 1,
+            }
+        }
+    }
+
+    let average_confidence_pct = if scored_words > 0 {
+        Some((sum / scored_words as f64) as f32)
+    } else {
+        None
+    };
+
+    OcrConfidenceSummary {
+        threshold_pct,
+        scored_words,
+        unscored_words,
+        suspect_count,
+        average_confidence_pct,
+        lowest_confidence_pct: lowest,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -379,9 +502,7 @@ fn collect_engine_languages(
             ],
         });
     }
-    if probe_tesseract
-        && let Some(bin) = tesseract_bin
-    {
+    if probe_tesseract && let Some(bin) = tesseract_bin {
         groups.push(OcrEngineLanguages {
             engine: "tesseract".to_string(),
             languages: list_tesseract_langs(bin),
@@ -716,8 +837,17 @@ fn map_lang_to_bcp47(lang: &str) -> Option<String> {
         "chi_tra" | "zh-tw" | "zh-hant" => "zh-Hant",
         "vie" | "vi" => "vi",
         "hin" | "hi" => "hi",
-        other if other.contains('-') && other.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') => {
-            return Some(lang.trim().split(['+', ',', ' ']).next().unwrap_or(other).to_string());
+        other
+            if other.contains('-')
+                && other.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') =>
+        {
+            return Some(
+                lang.trim()
+                    .split(['+', ',', ' '])
+                    .next()
+                    .unwrap_or(other)
+                    .to_string(),
+            );
         }
         _ => return None,
     };
@@ -739,17 +869,7 @@ fn run_tesseract_on_png(
 
     let mut cmd = Command::new(bin);
     cmd.args([
-        "stdin",
-        "stdout",
-        "--oem",
-        "1",
-        "--psm",
-        "3",
-        "--dpi",
-        &dpi_arg,
-        "-l",
-        &lang_arg,
-        "tsv",
+        "stdin", "stdout", "--oem", "1", "--psm", "3", "--dpi", &dpi_arg, "-l", &lang_arg, "tsv",
     ])
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
@@ -794,10 +914,8 @@ fn run_windows_ocr_batch(
     }
 
     let seq = OCR_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let session_dir = std::env::temp_dir().join(format!(
-        "paperbat-ocr-win-{}-{seq}",
-        std::process::id()
-    ));
+    let session_dir =
+        std::env::temp_dir().join(format!("paperbat-ocr-win-{}-{seq}", std::process::id()));
     std::fs::create_dir_all(&session_dir)?;
     let _guard = TempDirGuard(session_dir.clone());
 
@@ -1474,7 +1592,10 @@ fn graft_invisible_text_layer(
                 );
                 ops.push(Operation::new(
                     "BDC",
-                    vec![Object::Name(b"Span".to_vec()), Object::Dictionary(span_dict)],
+                    vec![
+                        Object::Name(b"Span".to_vec()),
+                        Object::Dictionary(span_dict),
+                    ],
                 ));
             }
 
@@ -1985,9 +2106,11 @@ where
         let mut skipped: HashMap<u32, bool> = HashMap::new();
         for &page_num in &target_pages {
             if !opts.force
-                && page_map
-                    .get(&page_num)
-                    .is_some_and(|&pid| !crate::layout::extract_page_text(&doc, pid).trim().is_empty())
+                && page_map.get(&page_num).is_some_and(|&pid| {
+                    !crate::layout::extract_page_text(&doc, pid)
+                        .trim()
+                        .is_empty()
+                })
             {
                 skipped.insert(page_num, true);
                 continue;
@@ -2015,6 +2138,7 @@ where
                     page: page_num,
                     word_count: 0,
                     text: String::new(),
+                    words: Vec::new(),
                 });
                 on_progress((i + 1) as u32, total_targets, &chosen_engine);
                 continue;
@@ -2033,20 +2157,24 @@ where
                 page: page_num,
                 word_count: words.len(),
                 text,
+                words,
             });
             on_progress((i + 1) as u32, total_targets, &chosen_engine);
         }
     } else {
         for (i, &page_num) in target_pages.iter().enumerate() {
             if !opts.force
-                && page_map
-                    .get(&page_num)
-                    .is_some_and(|&pid| !crate::layout::extract_page_text(&doc, pid).trim().is_empty())
+                && page_map.get(&page_num).is_some_and(|&pid| {
+                    !crate::layout::extract_page_text(&doc, pid)
+                        .trim()
+                        .is_empty()
+                })
             {
                 page_results.push(OcrPageResult {
                     page: page_num,
                     word_count: 0,
                     text: String::new(),
+                    words: Vec::new(),
                 });
                 on_progress((i + 1) as u32, total_targets, &chosen_engine);
                 continue;
@@ -2096,7 +2224,14 @@ where
                             .into(),
                     )
                 })?;
-                run_tesseract_on_png(bin, &png, rgb.width(), rgb.height(), &tesseract_lang, eff_dpi)?
+                run_tesseract_on_png(
+                    bin,
+                    &png,
+                    rgb.width(),
+                    rgb.height(),
+                    &tesseract_lang,
+                    eff_dpi,
+                )?
             };
 
             if let Some(ref mut col) = collector
@@ -2113,6 +2248,7 @@ where
                 page: page_num,
                 word_count: words.len(),
                 text,
+                words,
             });
             on_progress((i + 1) as u32, total_targets, &chosen_engine);
         }
@@ -2158,7 +2294,12 @@ mod tests {
     use super::*;
     use lopdf::content::Content;
 
-    fn make_blank_pdf(page_count: usize, media: [i64; 4], crop: Option<[i64; 4]>, rotate: i64) -> Document {
+    fn make_blank_pdf(
+        page_count: usize,
+        media: [i64; 4],
+        crop: Option<[i64; 4]>,
+        rotate: i64,
+    ) -> Document {
         let mut doc = Document::with_version("1.5");
         let pages_id = doc.new_object_id();
         let mut kids = Vec::with_capacity(page_count);
@@ -2319,7 +2460,10 @@ mod tests {
             .expect_err("fra is not installed");
         let msg = err.to_string();
         assert!(msg.contains("'fra'"), "unexpected error: {msg}");
-        assert!(msg.contains("tesseract: eng, ara, osd"), "unexpected error: {msg}");
+        assert!(
+            msg.contains("tesseract: eng, ara, osd"),
+            "unexpected error: {msg}"
+        );
         // BCP-47 spellings and compounds validate against traineddata names.
         assert_eq!(
             choose_ocr_engine(&all, "tesseract", "ar-EG+en", true, false, false).unwrap(),
@@ -2329,7 +2473,10 @@ mod tests {
         // An engine with no language data reports that, not a guessed code.
         let bare = vec![group("tesseract", &[])];
         let err = choose_ocr_engine(&bare, "auto", "eng", true, false, false).unwrap_err();
-        assert!(err.to_string().contains("no OCR language is installed"), "{err}");
+        assert!(
+            err.to_string().contains("no OCR language is installed"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -2355,7 +2502,9 @@ mod tests {
     #[test]
     fn parses_engine_language_listings() {
         assert_eq!(
-            parse_tesseract_langs("List of available languages in \"/usr/share\":\neng\nara\neng\n"),
+            parse_tesseract_langs(
+                "List of available languages in \"/usr/share\":\neng\nara\neng\n"
+            ),
             vec!["eng".to_string(), "ara".to_string()]
         );
         assert_eq!(
@@ -2430,7 +2579,11 @@ mod tests {
         assert_eq!(glyphless_count, 1);
 
         // Entire 3-page PDF with 6 scripts stays tiny (< 4 KB).
-        assert!(raw.len() < 4096, "PDF unexpectedly large: {} bytes", raw.len());
+        assert!(
+            raw.len() < 4096,
+            "PDF unexpectedly large: {} bytes",
+            raw.len()
+        );
 
         // Zero '?' replacements and spaces preserved across all scripts.
         let t1 = reloaded.extract_text(&[1]).unwrap();
@@ -2452,9 +2605,16 @@ mod tests {
         let p1_content = Content::decode(&p1_bytes).unwrap();
         let has_actual_text = p1_content.operations.iter().any(|op| {
             op.operator == "BDC"
-                && op.operands.get(1).and_then(|o| o.as_dict().ok()).is_some_and(|d| d.has(b"ActualText"))
+                && op
+                    .operands
+                    .get(1)
+                    .and_then(|o| o.as_dict().ok())
+                    .is_some_and(|d| d.has(b"ActualText"))
         });
-        assert!(has_actual_text, "expected /ActualText span for RTL OCR words");
+        assert!(
+            has_actual_text,
+            "expected /ActualText span for RTL OCR words"
+        );
     }
 
     #[test]
@@ -2467,7 +2627,8 @@ mod tests {
         ] {
             let mut doc = make_blank_pdf(1, [0, 0, 612, 792], crop, rot);
             let page_id = *doc.get_pages().values().next().unwrap();
-            let orig_stream = doc.add_object(Stream::new(dictionary! {}, b"q 0 0 100 100 re f".to_vec()));
+            let orig_stream =
+                doc.add_object(Stream::new(dictionary! {}, b"q 0 0 100 100 re f".to_vec()));
             doc.get_object_mut(page_id)
                 .unwrap()
                 .as_dict_mut()
@@ -2543,12 +2704,16 @@ mod tests {
         assert_eq!(ocr_streams, 1, "expected re-OCR to replace prior layer");
 
         let txt = doc.extract_text(&[1]).unwrap();
-        assert!(txt.contains("SecondPass"), "missing replacement text: {txt}");
+        assert!(
+            txt.contains("SecondPass"),
+            "missing replacement text: {txt}"
+        );
         assert!(!txt.contains("FirstPass"), "old OCR layer survived: {txt}");
 
         let mut buf = Vec::new();
         doc.save_to(&mut buf).unwrap();
-        let tmp = std::env::temp_dir().join(format!("paperbat-reocr-edit-{}.pdf", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("paperbat-reocr-edit-{}.pdf", std::process::id()));
         std::fs::write(&tmp, &buf).unwrap();
         let editable = crate::edit_in_place::inspect_page_elements(&tmp, 1).unwrap();
         let _ = std::fs::remove_file(&tmp);

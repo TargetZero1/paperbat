@@ -7,15 +7,16 @@ use crate::components::page_drag::{DragAxis, PageDrag, apply_slot_move};
 use crate::components::signature_modal::SignatureModal;
 use crate::i18n::use_i18n;
 use crate::icons::*;
+use crate::ink::{self, INK_WIDTHS, InkSession, PageSlot};
 use crate::tauri_api::{
     self, BookmarkItem, CompareReport, CropMargins, DocumentAnnotation, EditableImageBlock,
-    EditableTextBlock, FormFieldInfo, HeaderFooterConfig, NormPoint, NormalizedRect,
-    PageEditableContent, PageTransform, PatternRedactReport, PdfSummary, PreflightReport,
-    RenderedPage, RgbColor, SearchHit, SignatureInfo, SystemFontFamily, format_bytes, hex_to_rgb,
-    rgb_to_hex,
+    EditableObjectKind, EditableTextBlock, FormFieldInfo, HeaderFooterConfig, InkPoint, NormPoint,
+    NormalizedRect, PageEditableContent, PageInfo, PageTransform, PatternRedactReport, PdfSummary,
+    PreflightReport, RenderedPage, RgbColor, SearchHit, SignatureInfo, SystemFontFamily,
+    format_bytes, hex_to_rgb, rgb_to_hex,
 };
 use crate::tool_registry::HomePrefs;
-use crate::types::{OpenTab, OrganizeGridItem, StatusKind};
+use crate::types::{AppliedEdit, AppliedSignature, OpenTab, OrganizeGridItem, StatusKind};
 use leptos::prelude::*;
 use std::collections::HashMap;
 use wasm_bindgen::{JsCast, JsValue};
@@ -238,6 +239,7 @@ enum RightDrawerTab {
     Forms,
     Signatures,
     Preflight,
+    Measure,
     Metadata,
     Summary,
     Text,
@@ -454,6 +456,157 @@ fn active_stage_el(idx: usize) -> Option<web_sys::Element> {
     web_sys::window()?
         .document()?
         .get_element_by_id(&format!("pdf-page-stage-{idx}"))
+}
+
+/// What a pointer does on the page while Freehand Draw is active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DrawPointer {
+    Draw,
+    Erase,
+    Pan,
+    Ignore,
+}
+
+/// Pens and the left mouse button draw. Fingers draw until a pen has been used on this device;
+/// from then on they scroll, and a palm resting next to the pen does nothing. A pen erases with
+/// its other end or while its side button is held.
+fn classify_draw_pointer(
+    pointer_type: &str,
+    button: i16,
+    buttons: u16,
+    eraser_selected: bool,
+    pen_used_before: bool,
+    pen_active: bool,
+) -> DrawPointer {
+    const SIDE_BUTTON: u16 = 2;
+    const ERASER_END: u16 = 32;
+    let tool = if eraser_selected {
+        DrawPointer::Erase
+    } else {
+        DrawPointer::Draw
+    };
+    match pointer_type {
+        "touch" if pen_active => DrawPointer::Ignore,
+        "touch" if pen_used_before => DrawPointer::Pan,
+        "touch" => tool,
+        "pen" if buttons & (SIDE_BUTTON | ERASER_END) != 0 || button == 2 || button == 5 => {
+            DrawPointer::Erase
+        }
+        "pen" => tool,
+        _ if button == 0 => tool,
+        _ => DrawPointer::Ignore,
+    }
+}
+
+/// A palm often touches the screen just before or after the pen tip.
+const PALM_GUARD_MS: f64 = 500.0;
+const PEN_USED_STORAGE_KEY: &str = "paperbat.studio.pen_used";
+
+/// Radius of the eraser on screen, in CSS pixels.
+const ERASER_RADIUS_PX: f64 = 9.0;
+const ERASER_CURSOR: &str = "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='22' height='22'%3E%3Ccircle cx='11' cy='11' r='9' fill='white' fill-opacity='.6' stroke='%23333' stroke-width='1.5'/%3E%3C/svg%3E\") 11 11, crosshair";
+
+/// One-finger scroll while Freehand Draw keeps the browser from panning.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FingerPan {
+    pointer_id: i32,
+    x: f64,
+    y: f64,
+    time: f64,
+    /// Speed in CSS pixels per millisecond, so that the page glides on after the finger lifts.
+    vx: f64,
+    vy: f64,
+}
+
+impl FingerPan {
+    /// Move the finger and return how far to scroll.
+    fn move_to(&mut self, x: f64, y: f64, time: f64) -> (f64, f64) {
+        let (dx, dy) = (self.x - x, self.y - y);
+        let dt = (time - self.time).max(1.0);
+        self.vx = self.vx * 0.6 + dx / dt * 0.4;
+        self.vy = self.vy * 0.6 + dy / dt * 0.4;
+        (self.x, self.y, self.time) = (x, y, time);
+        (dx, dy)
+    }
+}
+
+/// Keep scrolling with falling speed until it stops or `glide` changes.
+fn glide_on(
+    viewer: web_sys::HtmlElement,
+    glide: StoredValue<u32>,
+    run: u32,
+    speed: (f64, f64),
+    last: f64,
+) {
+    request_animation_frame(move || {
+        if glide.try_get_value() != Some(run) || speed.0.hypot(speed.1) < 0.03 {
+            return;
+        }
+        let now = js_sys::Date::now();
+        let dt = (now - last).clamp(1.0, 50.0);
+        viewer.scroll_by_with_x_and_y(speed.0 * dt, speed.1 * dt);
+        let slower = (-dt / 325.0).exp();
+        glide_on(
+            viewer,
+            glide,
+            run,
+            (speed.0 * slower, speed.1 * slower),
+            now,
+        );
+    });
+}
+
+/// `clientX` or `clientY` with the fractions that the typed getters drop.
+fn event_number(ev: &wasm_bindgen::JsValue, name: &str) -> Option<f64> {
+    js_sys::Reflect::get(ev, &wasm_bindgen::JsValue::from_str(name))
+        .ok()?
+        .as_f64()
+}
+
+/// All samples since the last event. Browsers merge fast pen input into one event per frame.
+fn coalesced_events(ev: &web_sys::PointerEvent) -> Vec<wasm_bindgen::JsValue> {
+    let events = js_sys::Reflect::get(ev, &wasm_bindgen::JsValue::from_str("getCoalescedEvents"))
+        .ok()
+        .and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+        .and_then(|f| f.call0(ev).ok())
+        .map(|list| js_sys::Array::from(&list).to_vec())
+        .unwrap_or_default();
+    if events.is_empty() {
+        vec![ev.clone().into()]
+    } else {
+        events
+    }
+}
+
+/// Pen position and pressure on a page stage.
+fn ink_points(
+    ev: &web_sys::PointerEvent,
+    events: &[wasm_bindgen::JsValue],
+    stage: &web_sys::Element,
+) -> Vec<InkPoint> {
+    let rect = stage.get_bounding_client_rect();
+    if rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return Vec::new();
+    }
+    let is_pen = ev.pointer_type() == "pen";
+    events
+        .iter()
+        .filter_map(|e| {
+            let x = (event_number(e, "clientX")? - rect.left()) / rect.width();
+            let y = (event_number(e, "clientY")? - rect.top()) / rect.height();
+            // Only pens measure pressure.
+            let pressure = if is_pen {
+                event_number(e, "pressure").unwrap_or(0.5) as f32
+            } else {
+                ink::NEUTRAL_PRESSURE
+            };
+            Some(InkPoint {
+                x: x.clamp(0.0, 1.0) as f32,
+                y: y.clamp(0.0, 1.0) as f32,
+                pressure,
+            })
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -805,6 +958,117 @@ struct DragInteraction {
     orig: NormalizedRect,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ObjectSelection {
+    kind: EditableObjectKind,
+    op_index: usize,
+    rect: NormalizedRect,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ExistingObjectDrag {
+    page: u32,
+    kind: EditableObjectKind,
+    op_index: usize,
+    pointer_id: i32,
+    start: NormPoint,
+    original: NormalizedRect,
+    rect: NormalizedRect,
+    resize: bool,
+}
+
+impl ExistingObjectDrag {
+    fn update(&mut self, point: NormPoint) {
+        let dx = point.x - self.start.x;
+        let dy = point.y - self.start.y;
+        let o = self.original;
+        self.rect = if self.resize {
+            let max_w = (1.0 - o.x).max(0.0);
+            let max_h = (1.0 - o.y).max(0.0);
+            NormalizedRect {
+                width: (o.width + dx).clamp(0.005_f32.min(max_w), max_w),
+                height: (o.height + dy).clamp(0.005_f32.min(max_h), max_h),
+                ..o
+            }
+        } else {
+            NormalizedRect {
+                x: (o.x + dx).clamp(0.0, (1.0 - o.width).max(0.0)),
+                y: (o.y + dy).clamp(0.0, (1.0 - o.height).max(0.0)),
+                ..o
+            }
+        };
+    }
+}
+
+fn duplicate_object_rect(mut rect: NormalizedRect) -> NormalizedRect {
+    let offset = |pos: f32, size: f32| {
+        if pos + size + 0.025 <= 1.0 {
+            pos + 0.025
+        } else {
+            (pos - 0.025).max(0.0)
+        }
+    };
+    rect.x = offset(rect.x, rect.width);
+    rect.y = offset(rect.y, rect.height);
+    rect
+}
+
+#[cfg(test)]
+mod object_drag_tests {
+    use super::*;
+
+    #[test]
+    fn object_drag_clamps_move_and_resize_to_page() {
+        let original = NormalizedRect {
+            x: 0.2,
+            y: 0.2,
+            width: 0.3,
+            height: 0.3,
+        };
+        let mut drag = ExistingObjectDrag {
+            page: 1,
+            kind: EditableObjectKind::Image,
+            op_index: 0,
+            pointer_id: 1,
+            start: NormPoint { x: 0.2, y: 0.2 },
+            original,
+            rect: original,
+            resize: false,
+        };
+        drag.update(NormPoint { x: 1.0, y: 1.0 });
+        assert!((drag.rect.x - 0.7).abs() < 1e-6);
+        assert!((drag.rect.y - 0.7).abs() < 1e-6);
+        assert_eq!(drag.rect.width, original.width);
+        drag.resize = true;
+        drag.update(NormPoint { x: 1.0, y: 1.0 });
+        assert_eq!(drag.rect.x, original.x);
+        assert!((drag.rect.width - 0.8).abs() < 1e-6);
+        drag.update(NormPoint { x: 0.0, y: 0.0 });
+        assert!(drag.rect.width > 0.0);
+    }
+    #[test]
+    fn duplicate_offset_preserves_size_and_stays_on_page() {
+        let original = NormalizedRect {
+            x: 0.8,
+            y: 0.8,
+            width: 0.2,
+            height: 0.2,
+        };
+        let copy = duplicate_object_rect(original);
+        assert!(copy.x < original.x && copy.y < original.y);
+        assert_eq!(copy.width, original.width);
+        assert_eq!(copy.height, original.height);
+        assert!(copy.x + copy.width <= 1.0 && copy.y + copy.height <= 1.0);
+        let full_page = NormalizedRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        };
+        assert_eq!(duplicate_object_rect(full_page), full_page);
+    }
+}
+
 /// Radius of the active render window around the current page.
 const RENDER_WINDOW_RADIUS: usize = 5;
 /// Radius of retained page images around the current page (eviction hysteresis).
@@ -965,6 +1229,21 @@ fn viewer_dpr() -> f32 {
         .filter(|d| d.is_finite() && *d > 0.0)
         .unwrap_or(1.0)
         .clamp(1.0, 3.0)
+}
+
+/// Size of a page on screen in points.
+fn page_display_size(meta: &[PageInfo], item: &OrganizeGridItem) -> (f32, f32) {
+    let (w, h) = meta
+        .iter()
+        .find(|mp| mp.page_number == item.source_page)
+        .map(|mp| (mp.width_pt.max(120.0), mp.height_pt.max(120.0)))
+        .unwrap_or((595.28, 841.89));
+    // inspect_pdf already returns displayed (rotated) dimensions; only swap for unsaved UI rotation.
+    if (item.rotate_delta % 180).abs() == 90 {
+        (h, w)
+    } else {
+        (w, h)
+    }
 }
 
 /// Snap stage CSS dimensions to exact physical pixels at the active DPR.
@@ -1420,10 +1699,14 @@ fn remember_page_index(original_path: &str, index: usize) {
 #[component]
 pub fn DocumentStudio(
     tab: Signal<OpenTab>,
+    ink: InkSession,
+    /// Write the ink that is still waiting to the working file.
+    on_commit_ink: Callback<()>,
     home_prefs: ReadSignal<HomePrefs>,
-    on_apply_edit: Callback<(String, String)>,
+    on_apply_edit: Callback<AppliedEdit>,
     /// A signed revision (working file) and where the user saved it, if they did.
-    on_signed: Callback<(String, Option<String>)>,
+    on_signed: Callback<AppliedSignature>,
+    on_pending_order: Callback<(String, Option<Vec<PageTransform>>)>,
     on_undo: Callback<()>,
     on_redo: Callback<()>,
     on_save: Callback<()>,
@@ -1433,14 +1716,33 @@ pub fn DocumentStudio(
 ) -> impl IntoView {
     let i18n = use_i18n();
     let initial_tab = tab.get_untracked();
-    let initial_pages = build_page_items(&initial_tab);
+    let (initial_pages, initial_dirty_order) =
+        if let Some(pending) = &initial_tab.pending_page_transforms {
+            let rebuilt = pending
+                .iter()
+                .enumerate()
+                .map(|(i, p)| OrganizeGridItem {
+                    id: format!("{}-pending-{i}", initial_tab.id),
+                    source_page: p.source_page,
+                    rotate_delta: p.rotate_delta,
+                })
+                .collect();
+            (rebuilt, true)
+        } else {
+            (build_page_items(&initial_tab), false)
+        };
     let initial_split = format!("1-{}", initial_tab.meta.page_count.clamp(1, 2));
-    // Reopen the document on the page it was last viewed on.
-    let initial_page_index = restored_page_index(
-        tauri_api::storage_get(LAST_PAGE_STORAGE_KEY).as_deref(),
-        &initial_tab.original_path,
-        initial_pages.len(),
-    );
+    let init_home_prefs = crate::tool_registry::load_home_prefs();
+    // Reopen the document on the page it was last viewed on when enabled.
+    let initial_page_index = if init_home_prefs.remember_last_page {
+        restored_page_index(
+            tauri_api::storage_get(LAST_PAGE_STORAGE_KEY).as_deref(),
+            &initial_tab.original_path,
+            initial_pages.len(),
+        )
+    } else {
+        0
+    };
 
     // Layout & active mode signals
     let (left_open, set_left_open) = signal(true);
@@ -1492,9 +1794,8 @@ pub fn DocumentStudio(
 
     // Pages & render state
     let (pages, set_pages) = signal::<Vec<OrganizeGridItem>>(initial_pages);
-    let (dirty_order, set_dirty_order) = signal(false);
+    let (dirty_order, set_dirty_order) = signal(initial_dirty_order);
     let (active_index, set_active_index) = signal::<usize>(initial_page_index);
-    let init_home_prefs = crate::tool_registry::load_home_prefs();
     let init_zoom = match init_home_prefs.default_zoom_mode.as_str() {
         "actual" => 1.0_f32,
         "fit_page" => 0.95_f32,
@@ -1518,16 +1819,18 @@ pub fn DocumentStudio(
     let (split_spec, set_split_spec) = signal(initial_split);
     let (burst_size, set_burst_size) = signal::<u32>(1);
     let (bookmark_split_depth, set_bookmark_split_depth) = signal::<u32>(0);
-    let (compress_preset, set_compress_preset) = signal("balanced".to_string());
-    let (export_format, set_export_format) = signal("docx".to_string());
+    let (compress_preset, set_compress_preset) =
+        signal(init_home_prefs.default_compress_preset.clone());
+    let (export_format, set_export_format) = signal(init_home_prefs.default_export_format.clone());
     let (password_input, set_password_input) = signal(String::new());
-    let (watermark_text, set_watermark_text) = signal("CONFIDENTIAL".to_string());
+    let (watermark_text, set_watermark_text) =
+        signal(init_home_prefs.default_watermark_text.clone());
     let (watermark_opacity, set_watermark_opacity) = signal::<f32>(0.2);
     let (crop_margin_pct, set_crop_margin_pct) = signal::<u32>(5);
     let (header_text, set_header_text) = signal(String::new());
     let (footer_text, set_footer_text) = signal(String::new());
     let (include_page_nums, set_include_page_nums) = signal(true);
-    let (bates_prefix, set_bates_prefix) = signal("DOC-".to_string());
+    let (bates_prefix, set_bates_prefix) = signal(init_home_prefs.default_bates_prefix.clone());
 
     // Interactive overlays
     let (sig_modal_open, set_sig_modal_open) = signal(false);
@@ -1583,8 +1886,8 @@ pub fn DocumentStudio(
     let (print_scale_percent, set_print_scale_percent) = signal::<u32>(100);
     let (print_margin_mm, set_print_margin_mm) =
         signal::<u32>(init_home_prefs.default_print_margin_mm);
-    let (print_grayscale, set_print_grayscale) = signal(false);
-    let (print_duplex, set_print_duplex) = signal("simplex".to_string());
+    let (print_grayscale, set_print_grayscale) = signal(init_home_prefs.default_print_grayscale);
+    let (print_duplex, set_print_duplex) = signal(init_home_prefs.default_print_duplex.clone());
     let (print_page_subset, set_print_page_subset) = signal("all".to_string());
     let (print_reverse_order, set_print_reverse_order) = signal(false);
     let (print_preview_idx, set_print_preview_idx) = signal::<usize>(0);
@@ -1617,9 +1920,14 @@ pub fn DocumentStudio(
     let (stamp_index, set_stamp_index) = signal::<usize>(0);
 
     // Freehand ink drawing
-    let (ink_strokes, set_ink_strokes) = signal::<Vec<Vec<NormPoint>>>(Vec::new());
-    let drawing_ink = StoredValue::new(false);
-    let (ink_color, set_ink_color) = signal(TEXT_COLORS[2]);
+    // Pointer that is drawing or erasing right now.
+    let drawing_ink = StoredValue::new(None::<i32>);
+    let finger_pan = StoredValue::new(None::<FingerPan>);
+    // Changes whenever a glide after a finger scroll has to stop.
+    let glide = StoredValue::new(0_u32);
+    let pen_used =
+        StoredValue::new(tauri_api::storage_get(PEN_USED_STORAGE_KEY).as_deref() == Some("1"));
+    let last_pen_event = StoredValue::new(f64::MIN);
 
     // Search, Summary, Compare, Bookmarks, Forms, Preflight & Extracted Text
     let (search_query, set_search_query) = signal(String::new());
@@ -1657,6 +1965,16 @@ pub fn DocumentStudio(
         signal::<Option<PatternRedactReport>>(None);
     let (form_fields, set_form_fields) = signal::<Option<Vec<FormFieldInfo>>>(None);
     let (form_draft, set_form_draft) = signal::<HashMap<String, String>>(HashMap::new());
+    let (new_field_name, set_new_field_name) = signal(String::new());
+    let (new_field_kind, set_new_field_kind) = signal("text".to_string());
+    let (new_field_default, set_new_field_default) = signal(String::new());
+    let (new_field_options, set_new_field_options) = signal(String::new());
+    let (new_field_x, set_new_field_x) = signal::<f32>(12.0);
+    let (new_field_y, set_new_field_y) = signal::<f32>(20.0);
+    let (new_field_w, set_new_field_w) = signal::<f32>(36.0);
+    let (new_field_h, set_new_field_h) = signal::<f32>(5.0);
+    let (new_field_multiline, set_new_field_multiline) = signal(false);
+    let (new_field_readonly, set_new_field_readonly) = signal(false);
     let (signatures_info, set_signatures_info) = signal::<Option<Vec<SignatureInfo>>>(None);
     let (preflight, set_preflight) = signal::<Option<PreflightReport>>(None);
 
@@ -1665,6 +1983,9 @@ pub fn DocumentStudio(
     let (selected_text_block, set_selected_text_block) = signal::<Option<EditableTextBlock>>(None);
     let (selected_image_block, set_selected_image_block) =
         signal::<Option<EditableImageBlock>>(None);
+    let (selected_object, set_selected_object) = signal::<Option<ObjectSelection>>(None);
+    let (arrange_objects, set_arrange_objects) = signal(false);
+    let (object_drag, set_object_drag) = signal::<Option<ExistingObjectDrag>>(None);
     let (edit_block_value, set_edit_block_value) = signal(String::new());
     let (edit_block_font_size, set_edit_block_font_size) = signal::<f32>(12.0);
     let (edit_block_font_family, set_edit_block_font_family) = signal("original".to_string());
@@ -1728,13 +2049,21 @@ pub fn DocumentStudio(
 
     // Offline OCR state (built-in ocrs, Tesseract, and native Windows OCR)
     let (ocr_status_info, set_ocr_status_info) = signal::<Option<tauri_api::OcrStatus>>(None);
-    let (ocr_lang, set_ocr_lang) = signal("auto".to_string());
-    let (ocr_engine, set_ocr_engine) = signal("auto".to_string());
+    let (ocr_lang, set_ocr_lang) = signal(init_home_prefs.default_ocr_lang.clone());
+    let (ocr_engine, set_ocr_engine) = signal(init_home_prefs.default_ocr_engine.clone());
     let (ocr_scope, set_ocr_scope) = signal("current".to_string());
     let (ocr_range, set_ocr_range) = signal("1".to_string());
-    let (ocr_dpi, set_ocr_dpi) = signal::<u32>(220);
-    let (ocr_force, set_ocr_force) = signal(false);
+    let (ocr_dpi, set_ocr_dpi) = signal::<u32>(init_home_prefs.default_ocr_dpi);
+    let (ocr_force, set_ocr_force) = signal(init_home_prefs.default_ocr_force);
     let (ocr_progress, set_ocr_progress) = signal::<Option<(u32, u32, String)>>(None);
+    let (ocr_last_pages, set_ocr_last_pages) = signal::<Vec<tauri_api::OcrPageResult>>(Vec::new());
+    let (ocr_min_conf, set_ocr_min_conf) = signal::<f32>(75.0);
+    let (show_ocr_suspects, set_show_ocr_suspects) = signal(true);
+    let (meas_kind, set_meas_kind) = signal("distance".to_string());
+    let (meas_unit, set_meas_unit) = signal(init_home_prefs.measure_unit.clone());
+    let (meas_scale, set_meas_scale) = signal(init_home_prefs.measure_scale_ratio.clone());
+    let (meas_points, set_meas_points) =
+        signal::<Vec<(f32, f32)>>(vec![(20.0, 30.0), (60.0, 30.0)]);
     // PP-OCR Arabic-script model pack download state.
     let (ppocr_downloading, set_ppocr_downloading) = signal(false);
     let (ppocr_dl_progress, set_ppocr_dl_progress) =
@@ -1816,7 +2145,7 @@ pub fn DocumentStudio(
     };
 
     let handle_run_ocr = move |_| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let total = pages.with_untracked(Vec::len).max(1) as u32;
         let cur = pages
             .with_untracked(|list| {
@@ -1866,12 +2195,17 @@ pub fn DocumentStudio(
                         let engine = res.engine_used.clone();
                         let words = res.total_words;
                         let pages_n = res.pages_processed;
+                        set_ocr_last_pages.try_set(res.pages);
                         set_extracted_text.try_set(Some(res.text));
                         set_right_tab.try_set(Some(RightDrawerTab::Text));
-                        on_apply_edit.run((
-                            out,
-                            format!("OCR ({engine}): {words} word(s) across {pages_n} page(s)"),
-                        ));
+                        on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out,
+                            label: format!(
+                                "OCR ({engine}): {words} word(s) across {pages_n} page(s)"
+                            ),
+                        });
                     }
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
@@ -1887,7 +2221,7 @@ pub fn DocumentStudio(
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_api::list_annotations(&path).await {
                 Ok(list) => {
-                    if tab.with_untracked(|t| t.meta.file_path == path) {
+                    if tab.try_with_untracked(|t| t.meta.file_path == path) == Some(true) {
                         let mut drafts = HashMap::with_capacity(list.len());
                         for a in &list {
                             if a.kind == "comment" {
@@ -1899,7 +2233,7 @@ pub fn DocumentStudio(
                     }
                 }
                 Err(_) => {
-                    if tab.with_untracked(|t| t.meta.file_path == path) {
+                    if tab.try_with_untracked(|t| t.meta.file_path == path) == Some(true) {
                         set_annotations.try_set(Vec::new());
                     }
                 }
@@ -1963,7 +2297,7 @@ pub fn DocumentStudio(
         if next_text == annot.contents {
             return;
         }
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let page = annot.page;
         let annot_index = annot.annot_index;
         set_busy.set(true);
@@ -1979,8 +2313,12 @@ pub fn DocumentStudio(
                 )
                 .await
                 {
-                    Ok(()) => on_apply_edit
-                        .run((out, i18n.t("studio.comments.updated", "Updated comment"))),
+                    Ok(()) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: i18n.t("studio.comments.updated", "Updated comment"),
+                    }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -1990,7 +2328,7 @@ pub fn DocumentStudio(
     };
 
     let toggle_comment_done = move |annot: DocumentAnnotation| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let page = annot.page;
         let annot_index = annot.annot_index;
         let next_done = !annot.done;
@@ -2007,14 +2345,16 @@ pub fn DocumentStudio(
                 )
                 .await
                 {
-                    Ok(()) => on_apply_edit.run((
-                        out,
-                        if next_done {
+                    Ok(()) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: if next_done {
                             i18n.t("studio.comments.marked_done", "Marked comment done")
                         } else {
                             i18n.t("studio.comments.reopened", "Reopened comment")
                         },
-                    )),
+                    }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -2024,7 +2364,7 @@ pub fn DocumentStudio(
     };
 
     let delete_annot_item = move |annot: DocumentAnnotation| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let page = annot.page;
         let annot_index = annot.annot_index;
         let id = annot.id.clone();
@@ -2043,7 +2383,12 @@ pub fn DocumentStudio(
                             if focused_annot_id.get_untracked().as_deref() == Some(id.as_str()) {
                                 set_focused_annot_id.try_set(None);
                             }
-                            on_apply_edit.run((out, deleted_msg));
+                            on_apply_edit.run(AppliedEdit {
+                                tab_id: src_tab_id,
+                                source_path: path,
+                                new_path: out,
+                                label: deleted_msg,
+                            });
                         }
                         Err(err) => on_status.run((StatusKind::Err, err)),
                     }
@@ -2317,6 +2662,8 @@ pub fn DocumentStudio(
         let latest_prefs = crate::tool_registry::load_home_prefs();
         set_print_dpi.set(latest_prefs.default_print_dpi);
         set_print_margin_mm.set(latest_prefs.default_print_margin_mm);
+        set_print_duplex.set(latest_prefs.default_print_duplex);
+        set_print_grayscale.set(latest_prefs.default_print_grayscale);
         set_print_current_view_rect.set(view_rect);
         set_print_current_view_page.set(current_source_page.get_untracked());
         set_print_current_view_rot.set(current_rotate_delta.get_untracked());
@@ -2380,6 +2727,8 @@ pub fn DocumentStudio(
         set_selected_text_block.set(None);
         set_selected_image_block.set(None);
         set_selection_popover.set(None);
+        set_selected_object.set(None);
+        set_object_drag.set(None);
         match mode {
             QuickMode::Comment => {
                 set_left_open.set(true);
@@ -2405,7 +2754,6 @@ pub fn DocumentStudio(
                 width: 0.28,
                 height: 0.075,
             }),
-            QuickMode::Draw => set_ink_strokes.set(Vec::new()),
             _ => {}
         }
     };
@@ -2457,7 +2805,7 @@ pub fn DocumentStudio(
         };
         set_marker_hex.set(hex);
         dismiss_text_selection();
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let page = current_source_page.get_untracked();
         set_busy.set(true);
         wasm_bindgen_futures::spawn_local(async move {
@@ -2479,7 +2827,12 @@ pub fn DocumentStudio(
                         }
                         _ => i18n.t("studio.text_highlight.applied", "Highlighted selected text"),
                     };
-                    on_apply_edit.run((out, msg));
+                    on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: msg,
+                    });
                 }
                 Err(err) => on_status.run((StatusKind::Err, err)),
             }
@@ -2593,11 +2946,24 @@ pub fn DocumentStudio(
         if tab_changed || path != last_file_path.get_value() {
             last_tab_id.set_value(current.id.clone());
             last_file_path.set_value(path);
-            let new_pages = build_page_items(&current);
+            let (new_pages, has_pending) = if let Some(pending) = &current.pending_page_transforms {
+                let rebuilt = pending
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| OrganizeGridItem {
+                        id: format!("{}-pending-{i}", current.id),
+                        source_page: p.source_page,
+                        rotate_delta: p.rotate_delta,
+                    })
+                    .collect();
+                (rebuilt, true)
+            } else {
+                (build_page_items(&current), false)
+            };
             let new_page_len = new_pages.len();
             let page_count = current.meta.page_count;
             set_pages.set(new_pages);
-            set_dirty_order.set(false);
+            set_dirty_order.set(has_pending);
             set_search_hits.set(Vec::new());
             if tab_changed {
                 pending_zoom_anchor.set_value(None);
@@ -2608,11 +2974,15 @@ pub fn DocumentStudio(
                     }
                 }
                 // Reopen the document on the page it was last viewed on (clamped).
-                let restored_index = restored_page_index(
-                    tauri_api::storage_get(LAST_PAGE_STORAGE_KEY).as_deref(),
-                    &current.original_path,
-                    new_page_len,
-                );
+                let restored_index = if home_prefs.get_untracked().remember_last_page {
+                    restored_page_index(
+                        tauri_api::storage_get(LAST_PAGE_STORAGE_KEY).as_deref(),
+                        &current.original_path,
+                        new_page_len,
+                    )
+                } else {
+                    0
+                };
                 set_active_index.set(restored_index);
                 scroll_to_page_after_layout(restored_index);
                 set_rendered_pages.set(HashMap::new());
@@ -2627,6 +2997,7 @@ pub fn DocumentStudio(
                 set_pending_insert_image_preview.set(None);
                 set_pending_insert_image_aspect.set(None);
                 set_organize_grid_open.set(false);
+                set_ocr_last_pages.set(Vec::new());
             } else {
                 set_active_index.update(|cur| {
                     let max_idx = (page_count as usize).saturating_sub(1);
@@ -2648,11 +3019,17 @@ pub fn DocumentStudio(
             set_form_draft.set(HashMap::new());
             set_signatures_info.set(None);
             set_preflight.set(None);
-            set_ink_strokes.set(Vec::new());
+            ink.path_changed(&current.id, &current.meta.file_path);
+            if tab_changed {
+                // Strokes belong to the document they were drawn on.
+                on_commit_ink.run(());
+            }
             set_editable_content.set(None);
             set_selected_text_block.set(None);
             set_selected_image_block.set(None);
             set_selection_popover.set(None);
+            set_selected_object.set(None);
+            set_object_drag.set(None);
             set_edit_block_pos_override.set(None);
             set_popover_offset.set((0.0, 0.0));
             set_split_spec.set(format!("1-{}", page_count.clamp(1, 2)));
@@ -2719,6 +3096,7 @@ pub fn DocumentStudio(
                         });
                     }
                     StudioToolId::InsertBlank => {
+                        let src_tab_id = current.id.clone();
                         let path = current.meta.file_path.clone();
                         let after = current_source_page.get_untracked();
                         set_busy.set(true);
@@ -2726,14 +3104,16 @@ pub fn DocumentStudio(
                             match tauri_api::create_temp_output("blank").await {
                                 Ok(out) => {
                                     match tauri_api::insert_blank_page(&path, after, &out).await {
-                                        Ok(_) => on_apply_edit.run((
-                                            out,
-                                            i18n.tf(
+                                        Ok(_) => on_apply_edit.run(AppliedEdit {
+                                            tab_id: src_tab_id,
+                                            source_path: path,
+                                            new_path: out,
+                                            label: i18n.tf(
                                                 "studio.status.blank_inserted",
                                                 "Inserted blank A4 page after page {page}",
                                                 &[("page", &after.to_string())],
                                             ),
-                                        )),
+                                        }),
                                         Err(err) => on_status.run((StatusKind::Err, err)),
                                     }
                                 }
@@ -2747,6 +3127,7 @@ pub fn DocumentStudio(
                         set_insert_dialog_open.set(true);
                     }
                     StudioToolId::ScanPage => {
+                        let src_tab_id = current.id.clone();
                         let path = current.meta.file_path.clone();
                         let after = current_source_page.get_untracked();
                         set_busy.set(true);
@@ -2758,9 +3139,11 @@ pub fn DocumentStudio(
                             match tauri_api::create_temp_output("scan_insert").await {
                                 Ok(out) => {
                                     match tauri_api::scan_insert_page(&path, after, &out).await {
-                                        Ok(count) => on_apply_edit.run((
-                                            out,
-                                            i18n.tf(
+                                        Ok(count) => on_apply_edit.run(AppliedEdit {
+                                            tab_id: src_tab_id,
+                                            source_path: path,
+                                            new_path: out,
+                                            label: i18n.tf(
                                                 "studio.status.scan_inserted",
                                                 "Scanned and inserted {count} page(s) after page {page}",
                                                 &[
@@ -2768,7 +3151,7 @@ pub fn DocumentStudio(
                                                     ("page", &after.to_string()),
                                                 ],
                                             ),
-                                        )),
+                                        }),
                                         Err(err) => {
                                             on_status.run(tauri_api::format_scan_error(&i18n, &err))
                                         }
@@ -2849,18 +3232,21 @@ pub fn DocumentStudio(
                         });
                     }
                     StudioToolId::Sanitize => {
+                        let src_tab_id = current.id.clone();
                         let path = current.meta.file_path.clone();
                         set_busy.set(true);
                         wasm_bindgen_futures::spawn_local(async move {
                             match tauri_api::create_temp_output("sanitize").await {
                                 Ok(out) => match tauri_api::sanitize_metadata(&path, &out).await {
-                                    Ok(_) => on_apply_edit.run((
-                                        out,
-                                        i18n.t(
+                                    Ok(_) => on_apply_edit.run(AppliedEdit {
+                                        tab_id: src_tab_id,
+                                        source_path: path,
+                                        new_path: out,
+                                        label: i18n.t(
                                             "studio.status.sanitized",
                                             "Sanitized hidden metadata",
                                         ),
-                                    )),
+                                    }),
                                     Err(err) => on_status.run((StatusKind::Err, err)),
                                 },
                                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -2923,9 +3309,91 @@ pub fn DocumentStudio(
             remembered_page_ctx.set_value(ctx);
             return;
         }
-        if page_len > 0 && index < page_len {
+        if page_len > 0 && index < page_len && home_prefs.get_untracked().remember_last_page {
             remember_page_index(&tab.with_untracked(|t| t.original_path.clone()), index);
         }
+    });
+
+    Effect::new(move |_| ink.set_edit_running(busy.get()));
+    on_cleanup(move || ink.set_edit_running(false));
+
+    // Ink preview: repaint after the page elements have their new size.
+    let ink_repaint_queued = StoredValue::new(false);
+    Effect::new(move |_| {
+        ink.track();
+        pages.track();
+        rendered_pages.track();
+        zoom.track();
+        dpr.track();
+        tab.track();
+        presentation_mode.track();
+        if ink_repaint_queued.get_value() {
+            return;
+        }
+        ink_repaint_queued.set_value(true);
+        request_animation_frame(move || {
+            if ink_repaint_queued.try_set_value(false).is_some() {
+                return;
+            }
+            let slots: Vec<PageSlot> = tab.with_untracked(|t| {
+                pages.with_untracked(|list| {
+                    list.iter()
+                        .enumerate()
+                        .map(|(idx, item)| {
+                            let size = page_display_size(&t.meta.pages, item);
+                            (idx, item.source_page, size)
+                        })
+                        .collect()
+                })
+            });
+            ink.repaint(&tab.with_untracked(|t| t.id.clone()), &slots);
+        });
+    });
+
+    // Leaving Freehand Draw, for whatever reason, writes the strokes instead of dropping them.
+    Effect::new(move |was_drawing: Option<bool>| {
+        let drawing = quick_mode.get() == QuickMode::Draw;
+        if was_drawing == Some(true) && !drawing {
+            on_commit_ink.run(());
+        }
+        drawing
+    });
+    on_cleanup(move || on_commit_ink.run(()));
+    Effect::new(move |_| {
+        if print_modal_open.get() || organize_grid_open.get() {
+            on_commit_ink.run(());
+        }
+    });
+    // Other tools work on the file, so write the strokes as soon as the user turns to them.
+    let ink_pointer_handle =
+        window_event_listener(leptos::ev::pointerdown, move |e: web_sys::PointerEvent| {
+            let stays = e
+                .target()
+                .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+                .and_then(|el| {
+                    el.closest(".viewer-scroll, [data-keeps-ink]")
+                        .ok()
+                        .flatten()
+                })
+                .is_some();
+            if quick_mode.get_untracked() == QuickMode::Draw && !stays {
+                on_commit_ink.run(());
+            }
+        });
+    on_cleanup(move || ink_pointer_handle.remove());
+
+    // The eraser needs the strokes that are stored in the PDF.
+    Effect::new(move |_| {
+        let path = tab.with(|t| t.meta.file_path.clone());
+        if quick_mode.get() != QuickMode::Draw {
+            return;
+        }
+        wasm_bindgen_futures::spawn_local(async move {
+            let list = tauri_api::list_ink_strokes(&path).await.unwrap_or_default();
+            if tab.try_with_untracked(|t| t.meta.file_path == path) == Some(true) {
+                ink.set_stored(path, list);
+            }
+        });
     });
 
     // Render only a window of pages around the active page, center-out, and
@@ -2934,7 +3402,7 @@ pub fn DocumentStudio(
     // immediately instead of queueing behind every page of a large file
     // (issue #53: blank pages and unbounded WebView memory on big PDFs).
     Effect::new(move |_| {
-        let path = tab.with(|t| t.meta.file_path.clone());
+        let (tab_id, path) = tab.with(|t| (t.id.clone(), t.meta.file_path.clone()));
         let page_nums: Vec<u32> = pages.with(|list| list.iter().map(|p| p.source_page).collect());
         let scale = (zoom.get() * dpr.get()).clamp(0.15, 6.0);
         // Tracked on purpose: scrolling to another page must reprioritize.
@@ -3014,6 +3482,12 @@ pub fn DocumentStudio(
                             return;
                         }
                         last_page_pixels = u64::from(res.width) * u64::from(res.height);
+                        let (settled_tab, settled_path) = (tab_id.clone(), path.clone());
+                        // By then the browser has decoded the new image, so ink does not flicker.
+                        set_timeout(
+                            move || ink.page_rendered(&settled_tab, &settled_path, pnum),
+                            std::time::Duration::from_millis(150),
+                        );
                         set_rendered_pages.try_update(|map| {
                             map.insert(pnum, res);
                             evict_excess_retained_pages(
@@ -3060,6 +3534,8 @@ pub fn DocumentStudio(
         set_selected_text_block.set(None);
         set_selected_image_block.set(None);
         set_selection_popover.set(None);
+        set_selected_object.set(None);
+        set_object_drag.set(None);
 
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_api::inspect_page_elements(&path, page_num).await {
@@ -3250,6 +3726,8 @@ pub fn DocumentStudio(
                     }
                     set_selected_text_block.set(None);
                     set_selected_image_block.set(None);
+                    set_selected_object.set(None);
+                    set_object_drag.set(None);
                     place_image(img_path, visible_page_center());
                 }
                 Ok(None) => on_status.run((
@@ -3448,14 +3926,16 @@ pub fn DocumentStudio(
             }
             if ctrl && (key == "=" || key == "+") {
                 e.prevent_default();
-                let snapped = (visual_zoom.get_untracked() * 10.0).round() / 10.0;
-                apply_anchored_zoom(snapped + 0.10, None, false);
+                let step = (home_prefs.get_untracked().zoom_step_pct.clamp(5, 25) as f32) / 100.0;
+                let snapped = (visual_zoom.get_untracked() / step).round() * step;
+                apply_anchored_zoom(snapped + step, None, false);
                 return;
             }
             if ctrl && key == "-" {
                 e.prevent_default();
-                let snapped = (visual_zoom.get_untracked() * 10.0).round() / 10.0;
-                apply_anchored_zoom(snapped - 0.10, None, false);
+                let step = (home_prefs.get_untracked().zoom_step_pct.clamp(5, 25) as f32) / 100.0;
+                let snapped = (visual_zoom.get_untracked() / step).round() * step;
+                apply_anchored_zoom(snapped - step, None, false);
                 return;
             }
             if key == "F11" || (ctrl && key.eq_ignore_ascii_case("l")) {
@@ -3601,12 +4081,13 @@ pub fn DocumentStudio(
                 set_quick_mode.set(QuickMode::Select);
                 set_selected_text_block.set(None);
                 set_selected_image_block.set(None);
+                set_selected_object.set(None);
+                set_object_drag.set(None);
                 set_pending_sig.set(None);
                 set_pending_sig_aspect.set(None);
                 set_pending_insert_image.set(None);
                 set_pending_insert_image_preview.set(None);
                 set_pending_insert_image_aspect.set(None);
-                set_ink_strokes.set(Vec::new());
                 set_compare_report.set(None);
                 set_organize_grid_open.set(false);
                 return;
@@ -3760,11 +4241,13 @@ pub fn DocumentStudio(
                     // Fine continuous deltas from precision touchpad pinch zoom smoothly.
                     let is_discrete_wheel = e.delta_mode() != 0 || dy.abs() >= 48.0;
                     let next = if is_discrete_wheel {
-                        let snapped = (cur * 10.0).round() / 10.0;
+                        let step =
+                            (home_prefs.get_untracked().zoom_step_pct.clamp(5, 25) as f32) / 100.0;
+                        let snapped = (cur / step).round() * step;
                         if dy < 0.0 {
-                            snapped + 0.10
+                            snapped + step
                         } else if dy > 0.0 {
-                            snapped - 0.10
+                            snapped - step
                         } else {
                             cur
                         }
@@ -3882,9 +4365,8 @@ pub fn DocumentStudio(
         });
     }
 
-    // Coordinate conversion helper for active page stage
-    let get_norm_point = move |client_x: i32, client_y: i32| -> Option<NormPoint> {
-        let stage = active_stage_el(active_index.get_untracked())?;
+    // Coordinate conversion helpers: for one page stage, and for the active one
+    let norm_point_in = |stage: &web_sys::Element, client_x: i32, client_y: i32| {
         let rect = stage.get_bounding_client_rect();
         if rect.width() <= 0.0 || rect.height() <= 0.0 {
             return None;
@@ -3892,6 +4374,149 @@ pub fn DocumentStudio(
         let x = ((client_x as f64 - rect.left()) / rect.width()).clamp(0.0, 1.0) as f32;
         let y = ((client_y as f64 - rect.top()) / rect.height()).clamp(0.0, 1.0) as f32;
         Some(NormPoint { x, y })
+    };
+    let get_norm_point = move |client_x: i32, client_y: i32| -> Option<NormPoint> {
+        let stage = active_stage_el(active_index.get_untracked())?;
+        norm_point_in(&stage, client_x, client_y)
+    };
+
+    // Existing-object edits use an outline preview and commit once on pointer-up.
+    let start_existing_object_drag = move |ev: leptos::ev::PointerEvent,
+                                           selection: ObjectSelection,
+                                           image: Option<EditableImageBlock>,
+                                           resize: bool| {
+        ev.stop_propagation();
+        if ev.button() != 0 || busy.get_untracked() || current_rotate_delta.get_untracked() != 0 {
+            return;
+        }
+        let Some(start) = get_norm_point(ev.client_x(), ev.client_y()) else {
+            return;
+        };
+        let Some(el) = ev
+            .current_target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        else {
+            return;
+        };
+        if el.set_pointer_capture(ev.pointer_id()).is_err() {
+            return;
+        }
+        ev.prevent_default();
+        set_selected_text_block.set(None);
+        set_selected_image_block.set(image);
+        set_selected_object.set(Some(selection));
+        set_object_drag.set(Some(ExistingObjectDrag {
+            page: current_source_page.get_untracked(),
+            kind: selection.kind,
+            op_index: selection.op_index,
+            pointer_id: ev.pointer_id(),
+            start,
+            original: selection.rect,
+            rect: selection.rect,
+            resize,
+        }));
+    };
+    let move_existing_object_drag = move |ev: leptos::ev::PointerEvent| {
+        let Some(mut drag) = object_drag.get_untracked() else {
+            return;
+        };
+        if drag.pointer_id != ev.pointer_id() {
+            return;
+        }
+        ev.stop_propagation();
+        if let Some(point) = get_norm_point(ev.client_x(), ev.client_y()) {
+            drag.update(point);
+            set_object_drag.set(Some(drag));
+        }
+    };
+    let apply_object_transform = move |page, selection: ObjectSelection, rect, duplicate| {
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::create_temp_output("edit-object").await {
+                Ok(out) => match tauri_api::transform_pdf_object(
+                    &path,
+                    page,
+                    selection.kind,
+                    selection.op_index,
+                    rect,
+                    duplicate,
+                    &out,
+                )
+                .await
+                {
+                    Ok(()) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: if duplicate {
+                            i18n.t(
+                                "studio.status.duplicated_object",
+                                "Duplicated editable object",
+                            )
+                        } else {
+                            i18n.t(
+                                "studio.status.repositioned_object",
+                                "Repositioned editable object",
+                            )
+                        },
+                    }),
+                    Err(err) => on_status.run((StatusKind::Err, err)),
+                },
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.try_set(false);
+        });
+    };
+    let finish_existing_object_drag = move |ev: leptos::ev::PointerEvent| {
+        let Some(mut drag) = object_drag.get_untracked() else {
+            return;
+        };
+        if drag.pointer_id != ev.pointer_id() {
+            return;
+        }
+        ev.stop_propagation();
+        set_object_drag.set(None);
+        if let Some(point) = get_norm_point(ev.client_x(), ev.client_y()) {
+            drag.update(point);
+        }
+        if drag.page != current_source_page.get_untracked()
+            || busy.get_untracked()
+            || current_rotate_delta.get_untracked() != 0
+            || drag.rect == drag.original
+        {
+            return;
+        }
+        apply_object_transform(
+            drag.page,
+            ObjectSelection {
+                kind: drag.kind,
+                op_index: drag.op_index,
+                rect: drag.original,
+            },
+            drag.rect,
+            false,
+        );
+    };
+    let cancel_existing_object_drag = move |ev: leptos::ev::PointerEvent| {
+        if object_drag.with_untracked(|d| d.is_some_and(|d| d.pointer_id == ev.pointer_id())) {
+            ev.stop_propagation();
+            set_object_drag.set(None);
+        }
+    };
+    let handle_duplicate_object = move |_| {
+        let Some(selection) = selected_object.get_untracked() else {
+            return;
+        };
+        if busy.get_untracked() || current_rotate_delta.get_untracked() != 0 {
+            return;
+        }
+        apply_object_transform(
+            current_source_page.get_untracked(),
+            selection,
+            duplicate_object_rect(selection.rect),
+            true,
+        );
     };
 
     // Draggable & Corner-Resizable Overlay Pointer Handlers
@@ -4035,26 +4660,103 @@ pub fn DocumentStudio(
     // Point where a new certificate box was started, and the box it replaces.
     let drawing_box = StoredValue::new(None::<(NormPoint, NormalizedRect)>);
 
-    let on_stage_pointer_down = move |ev: leptos::ev::PointerEvent| {
+    // A hovering pen already counts, so the first palm contact is recognized too.
+    let note_pen = move |ev: &leptos::ev::PointerEvent| {
+        if ev.pointer_type() == "pen" {
+            last_pen_event.set_value(js_sys::Date::now());
+            if !pen_used.get_value() {
+                pen_used.set_value(true);
+                tauri_api::storage_set(PEN_USED_STORAGE_KEY, "1");
+            }
+        }
+    };
+
+    // Erasing ink that is stored in the PDF changes the file at once.
+    let finish_erasing = move || {
+        if ink.finish_erase() {
+            on_commit_ink.run(());
+        }
+    };
+    let ink_target = move || tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
+    let eraser_radius_pt = |stage: &web_sys::Element, page_width: f32| {
+        let css_width = stage.get_bounding_client_rect().width().max(1.0);
+        (ERASER_RADIUS_PX / css_width) as f32 * page_width
+    };
+
+    let start_draw_pointer = move |ev: &leptos::ev::PointerEvent, slot: PageSlot| {
+        note_pen(ev);
+        glide.update_value(|n| *n = n.wrapping_add(1));
+        if current_rotate_delta.get_untracked() != 0 {
+            return;
+        }
+        let Some(stage) = ev
+            .current_target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        else {
+            return;
+        };
+        let pen_active = js_sys::Date::now() - last_pen_event.get_value() < PALM_GUARD_MS;
+        let action = classify_draw_pointer(
+            &ev.pointer_type(),
+            ev.button(),
+            ev.buttons(),
+            ink.eraser.get_untracked(),
+            pen_used.get_value(),
+            pen_active,
+        );
+        match action {
+            DrawPointer::Draw | DrawPointer::Erase if drawing_ink.get_value().is_none() => {
+                let Some(first) = ink_points(ev, &[ev.clone().into()], &stage).pop() else {
+                    return;
+                };
+                let _ = stage.set_pointer_capture(ev.pointer_id());
+                drawing_ink.set_value(Some(ev.pointer_id()));
+                let (tab_id, path) = ink_target();
+                if action == DrawPointer::Erase {
+                    let radius = eraser_radius_pt(&stage, slot.2.0);
+                    ink.start_erase(tab_id, &path, slot, first, radius);
+                } else {
+                    ink.start_stroke(tab_id, slot, first, &stage);
+                }
+            }
+            DrawPointer::Pan if finger_pan.get_value().is_none() => {
+                let _ = stage.set_pointer_capture(ev.pointer_id());
+                finger_pan.set_value(Some(FingerPan {
+                    pointer_id: ev.pointer_id(),
+                    x: f64::from(ev.client_x()),
+                    y: f64::from(ev.client_y()),
+                    time: js_sys::Date::now(),
+                    vx: 0.0,
+                    vy: 0.0,
+                }));
+            }
+            // A second finger zooms, so it ends the one-finger scroll or the line it began.
+            DrawPointer::Pan => finger_pan.set_value(None),
+            DrawPointer::Draw | DrawPointer::Erase if ev.pointer_type() == "touch" => {
+                drawing_ink.set_value(None);
+                ink.cancel_stroke();
+                finish_erasing();
+            }
+            DrawPointer::Draw | DrawPointer::Erase | DrawPointer::Ignore => {}
+        }
+    };
+
+    let on_stage_pointer_down = move |ev: leptos::ev::PointerEvent, slot: PageSlot| {
+        if quick_mode.get_untracked() == QuickMode::Draw {
+            start_draw_pointer(&ev, slot);
+            return;
+        }
         let Some(pt) = get_norm_point(ev.client_x(), ev.client_y()) else {
             return;
         };
         match quick_mode.get_untracked() {
             QuickMode::Text => set_text_pos.set(pt),
             QuickMode::Comment => set_note_pos.set(pt),
-            QuickMode::Draw => {
-                if let Some(el) = ev
-                    .current_target()
-                    .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
-                {
-                    let _ = el.set_pointer_capture(ev.pointer_id());
-                }
-                drawing_ink.set_value(true);
-                set_ink_strokes.update(|strokes| strokes.push(vec![pt]));
-            }
             QuickMode::EditContent => {
                 set_selected_text_block.set(None);
                 set_selected_image_block.set(None);
+                set_selected_object.set(None);
+                set_object_drag.set(None);
             }
             QuickMode::Highlight
             | QuickMode::Redact
@@ -4079,7 +4781,7 @@ pub fn DocumentStudio(
             // Pressing on the page starts a new selection (or clears it): hide the palette
             // until the button is released and the fresh selection has been read.
             QuickMode::Select => set_selection_popover.set(None),
-            QuickMode::CertSign | QuickMode::Hand => {}
+            QuickMode::CertSign | QuickMode::Draw | QuickMode::Hand => {}
         }
     };
 
@@ -4095,22 +4797,40 @@ pub fn DocumentStudio(
             }
             return;
         }
-        if quick_mode.get_untracked() != QuickMode::Draw || !drawing_ink.get_value() {
+        if quick_mode.get_untracked() != QuickMode::Draw {
             return;
         }
-        let Some(pt) = get_norm_point(ev.client_x(), ev.client_y()) else {
+        note_pen(&ev);
+        if let Some(mut pan) = finger_pan.get_value()
+            && pan.pointer_id == ev.pointer_id()
+        {
+            let (x, y) = (f64::from(ev.client_x()), f64::from(ev.client_y()));
+            let (dx, dy) = pan.move_to(x, y, js_sys::Date::now());
+            finger_pan.set_value(Some(pan));
+            if let Some(viewer) = viewer_ref.get_untracked() {
+                viewer.scroll_by_with_x_and_y(dx, dy);
+            }
+            return;
+        }
+        if drawing_ink.get_value() != Some(ev.pointer_id()) {
+            return;
+        }
+        let Some(stage) = ev
+            .current_target()
+            .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+        else {
             return;
         };
-        set_ink_strokes.update(|strokes| {
-            if let Some(last) = strokes.last_mut() {
-                last.push(pt);
-            } else {
-                strokes.push(vec![pt]);
-            }
-        });
+        let samples = ink_points(&ev, &coalesced_events(&ev), &stage);
+        ink.extend_stroke(&samples, &stage);
+        if let Some(page_width) = ink.erasing_page_width() {
+            let radius = eraser_radius_pt(&stage, page_width);
+            ink.extend_erase(&ink_target().1, &samples, radius);
+        }
     };
 
-    let on_stage_pointer_up = move |_: leptos::ev::PointerEvent| {
+    // Also runs on pointercancel: without it a hovering pen would keep extending the stroke.
+    let on_stage_pointer_up = move |ev: leptos::ev::PointerEvent| {
         if let Some((_, previous)) = drawing_box.get_value() {
             drawing_box.set_value(None);
             // A click without a real drag keeps the box that was there.
@@ -4119,7 +4839,29 @@ pub fn DocumentStudio(
                 set_overlay_rect.set(previous);
             }
         }
-        drawing_ink.set_value(false);
+        if drawing_ink.get_value() == Some(ev.pointer_id()) {
+            drawing_ink.set_value(None);
+            if let Some(stage) = ev
+                .current_target()
+                .and_then(|t| t.dyn_into::<web_sys::Element>().ok())
+            {
+                ink.finish_stroke(&stage);
+            }
+            finish_erasing();
+        }
+        if let Some(pan) = finger_pan.get_value()
+            && pan.pointer_id == ev.pointer_id()
+        {
+            finger_pan.set_value(None);
+            let now = js_sys::Date::now();
+            // A finger that rests before it lifts stops the page where it is.
+            if now - pan.time < 80.0
+                && let Some(viewer) = viewer_ref.get_untracked()
+            {
+                let run = glide.get_value();
+                glide_on(viewer.into(), glide, run, (pan.vx, pan.vy), now);
+            }
+        }
     };
 
     // -----------------------------------------------------------------------
@@ -4296,6 +5038,41 @@ pub fn DocumentStudio(
                         Ok(None)
                     }
                 }
+                "csv" => {
+                    if let Some(out) =
+                        tauri_api::pick_save_with_ext(&format!("{stem}.csv"), "CSV Tables", "csv")
+                            .await
+                    {
+                        tauri_api::export_tables_csv(&path, &out).await.map(|n| {
+                            Some(i18n.tf(
+                                "studio.status.exported_csv",
+                                "Exported {count} table(s) to CSV -> {out}",
+                                &[("count", &n.to_string()), ("out", &out)],
+                            ))
+                        })
+                    } else {
+                        Ok(None)
+                    }
+                }
+                "xlsx" => {
+                    if let Some(out) = tauri_api::pick_save_with_ext(
+                        &format!("{stem}.xlsx"),
+                        "Excel Workbook",
+                        "xlsx",
+                    )
+                    .await
+                    {
+                        tauri_api::export_tables_xlsx(&path, &out).await.map(|n| {
+                            Some(i18n.tf(
+                                "studio.status.exported_xlsx",
+                                "Exported {count} table(s) to Excel (.xlsx) -> {out}",
+                                &[("count", &n.to_string()), ("out", &out)],
+                            ))
+                        })
+                    } else {
+                        Ok(None)
+                    }
+                }
                 img_fmt => {
                     if let Some(dir) = tauri_api::pick_output_dir().await {
                         tauri_api::export_images(&path, &dir, img_fmt, 150.0, None)
@@ -4375,8 +5152,24 @@ pub fn DocumentStudio(
         });
     };
 
+    // Keep the owning tab's pending page transforms synced without reading `tab.get()`.
+    Effect::new(move |_| {
+        let is_dirty = dirty_order.get();
+        let list = pages.get();
+        let cur_id = last_tab_id.get_value();
+        let next = is_dirty.then(|| {
+            list.into_iter()
+                .map(|p| PageTransform {
+                    source_page: p.source_page,
+                    rotate_delta: p.rotate_delta,
+                })
+                .collect()
+        });
+        on_pending_order.run((cur_id, next));
+    });
+
     let handle_save_organized_live = move || {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let transforms: Vec<PageTransform> = pages.with_untracked(|list| {
             list.iter()
                 .map(|p| PageTransform {
@@ -4391,14 +5184,19 @@ pub fn DocumentStudio(
             match tauri_api::create_temp_output("organize").await {
                 Ok(out) => match tauri_api::save_organized(&path, &transforms, &out).await {
                     Ok(_) => {
-                        on_apply_edit.run((
-                            out,
-                            i18n.tf(
+                        if last_tab_id.get_value() == src_tab_id {
+                            set_dirty_order.try_set(false);
+                        }
+                        on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out,
+                            label: i18n.tf(
                                 "studio.status.organized",
                                 "Applied page organization ({count} pages)",
                                 &[("count", &total.to_string())],
                             ),
-                        ));
+                        });
                         set_organize_grid_open.try_set(false);
                     }
                     Err(err) => on_status.run((StatusKind::Err, err)),
@@ -4409,21 +5207,32 @@ pub fn DocumentStudio(
         });
     };
 
+    // A rotation that is not applied yet is only previewed, so strokes would end up elsewhere on
+    // the page. Freehand Draw applies it first.
+    Effect::new(move |_| {
+        let rotated = pages.with(|list| list.iter().any(|p| p.rotate_delta != 0));
+        if rotated && quick_mode.get() == QuickMode::Draw && !busy.get_untracked() {
+            handle_save_organized_live();
+        }
+    });
+
     let handle_insert_blank_page = move |after_page_1_based: u32| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         set_busy.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_api::create_temp_output("blank").await {
                 Ok(out) => {
                     match tauri_api::insert_blank_page(&path, after_page_1_based, &out).await {
-                        Ok(_) => on_apply_edit.run((
-                            out,
-                            i18n.tf(
+                        Ok(_) => on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out,
+                            label: i18n.tf(
                                 "studio.status.blank_inserted",
                                 "Inserted blank A4 page after page {page}",
                                 &[("page", &after_page_1_based.to_string())],
                             ),
-                        )),
+                        }),
                         Err(err) => on_status.run((StatusKind::Err, err)),
                     }
                 }
@@ -4439,7 +5248,7 @@ pub fn DocumentStudio(
     };
 
     let handle_scan_insert_page = move |after_page_1_based: u32| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         set_busy.set(true);
         on_status.run((
             StatusKind::Idle,
@@ -4449,9 +5258,11 @@ pub fn DocumentStudio(
             match tauri_api::create_temp_output("scan_insert").await {
                 Ok(out) => {
                     match tauri_api::scan_insert_page(&path, after_page_1_based, &out).await {
-                        Ok(count) => on_apply_edit.run((
-                            out,
-                            i18n.tf(
+                        Ok(count) => on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out,
+                            label: i18n.tf(
                                 "studio.status.scan_inserted",
                                 "Scanned and inserted {count} page(s) after page {page}",
                                 &[
@@ -4459,7 +5270,7 @@ pub fn DocumentStudio(
                                     ("page", &after_page_1_based.to_string()),
                                 ],
                             ),
-                        )),
+                        }),
                         Err(err) => on_status.run(tauri_api::format_scan_error(&i18n, &err)),
                     }
                 }
@@ -4619,26 +5430,28 @@ pub fn DocumentStudio(
     };
 
     let handle_merge = move |_| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         wasm_bindgen_futures::spawn_local(async move {
             let picked = tauri_api::pick_multiple_pdfs().await;
             if picked.is_empty() {
                 return;
             }
             set_busy.try_set(true);
-            let mut inputs = vec![path];
+            let mut inputs = vec![path.clone()];
             inputs.extend(picked);
             let total = inputs.len();
             match tauri_api::create_temp_output("merge").await {
                 Ok(out) => match tauri_api::merge_pdfs(&inputs, &out).await {
-                    Ok(_) => on_apply_edit.run((
-                        out,
-                        i18n.tf(
+                    Ok(_) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: i18n.tf(
                             "studio.status.combined",
                             "Combined {count} PDFs",
                             &[("count", &total.to_string())],
                         ),
-                    )),
+                    }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -4730,7 +5543,7 @@ pub fn DocumentStudio(
     };
 
     let handle_save_bookmarks = move |_| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let max_page = tab.with_untracked(|t| t.meta.page_count.max(1));
         let mut cleaned: Vec<BookmarkItem> = bookmark_draft
             .get_untracked()
@@ -4753,14 +5566,16 @@ pub fn DocumentStudio(
                     Ok(count) => {
                         set_bookmark_editing.try_set(false);
                         set_bookmarks.try_set(Some(cleaned));
-                        on_apply_edit.run((
-                            out,
-                            i18n.tf(
+                        on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out,
+                            label: i18n.tf(
                                 "studio.status.saved_bookmarks",
                                 "Saved {count} bookmark(s)",
                                 &[("count", &count.to_string())],
                             ),
-                        ));
+                        });
                     }
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
@@ -4791,7 +5606,7 @@ pub fn DocumentStudio(
         if presets.is_empty() && custom_terms.is_empty() {
             return;
         }
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let case_sensitive = redact_case_sensitive.get_untracked();
         let pages_opt = if redact_current_page_only.get_untracked() {
             Some(vec![current_source_page.get_untracked()])
@@ -4825,9 +5640,11 @@ pub fn DocumentStudio(
                                     ),
                                 ));
                             } else {
-                                on_apply_edit.run((
-                                    out,
-                                    i18n.tf(
+                                on_apply_edit.run(AppliedEdit {
+                                    tab_id: src_tab_id,
+                                    source_path: path,
+                                    new_path: out,
+                                    label: i18n.tf(
                                         "studio.status.redacted_patterns",
                                         "Redacted {count} match(es) across {pages} page(s)",
                                         &[
@@ -4835,7 +5652,7 @@ pub fn DocumentStudio(
                                             ("pages", &pages_affected.to_string()),
                                         ],
                                     ),
-                                ));
+                                });
                             }
                         }
                         Err(err) => on_status.run((StatusKind::Err, err)),
@@ -4848,16 +5665,149 @@ pub fn DocumentStudio(
     };
 
     let handle_save_forms = move |_| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let values = form_draft.get_untracked();
         set_busy.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_api::create_temp_output("forms").await {
                 Ok(out) => match tauri_api::fill_form_fields(&path, &values, &out).await {
-                    Ok(_) => on_apply_edit.run((
-                        out,
-                        i18n.t("studio.status.filled_forms", "Filled PDF form fields"),
-                    )),
+                    Ok(_) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: i18n.t("studio.status.filled_forms", "Filled PDF form fields"),
+                    }),
+                    Err(err) => on_status.run((StatusKind::Err, err)),
+                },
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.try_set(false);
+        });
+    };
+
+    let handle_add_form_field = move |_| {
+        let page = current_source_page.get_untracked();
+        let field = match build_designer_form_field(
+            page,
+            &new_field_name.get_untracked(),
+            &new_field_kind.get_untracked(),
+            &new_field_default.get_untracked(),
+            &new_field_options.get_untracked(),
+            new_field_x.get_untracked(),
+            new_field_y.get_untracked(),
+            new_field_w.get_untracked(),
+            new_field_h.get_untracked(),
+            new_field_multiline.get_untracked(),
+            new_field_readonly.get_untracked(),
+        ) {
+            Ok(f) => f,
+            Err(err) => {
+                on_status.run((StatusKind::Err, err));
+                return;
+            }
+        };
+        let fname = field.name.clone();
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::create_temp_output("add_form_field").await {
+                Ok(out) => match tauri_api::add_form_fields(&path, &[field], &out).await {
+                    Ok(_) => {
+                        set_new_field_name.try_set(String::new());
+                        set_new_field_default.try_set(String::new());
+                        on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out,
+                            label: i18n.tf(
+                                "studio.status.added_form_field",
+                                "Added form field \"{name}\" on page {page}",
+                                &[("name", &fname), ("page", &page.to_string())],
+                            ),
+                        });
+                    }
+                    Err(err) => on_status.run((StatusKind::Err, err)),
+                },
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.try_set(false);
+        });
+    };
+
+    let handle_bake_measurement = move |_| {
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
+        let page = current_source_page.get_untracked();
+        let kind = meas_kind.get_untracked();
+        let unit = meas_unit.get_untracked();
+        let scale = meas_scale.get_untracked();
+        let pts: Vec<NormPoint> = meas_points
+            .get_untracked()
+            .into_iter()
+            .map(|(x, y)| NormPoint {
+                x: (x / 100.0).clamp(0.0, 1.0),
+                y: (y / 100.0).clamp(0.0, 1.0),
+            })
+            .collect();
+        let needed = if kind == "distance" { 2 } else { 3 };
+        if pts.len() < needed {
+            on_status.run((
+                StatusKind::Err,
+                i18n.tf(
+                    "studio.measure.err_points",
+                    "Add at least {count} point(s) for this measurement.",
+                    &[("count", &needed.to_string())],
+                ),
+            ));
+            return;
+        }
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::create_temp_output("measured").await {
+                Ok(out) => match tauri_api::annotate_measurement(
+                    &path,
+                    page,
+                    &kind,
+                    &pts,
+                    &unit,
+                    Some(&scale),
+                    &out,
+                )
+                .await
+                {
+                    Ok(res) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: i18n.tf(
+                            "studio.status.measured",
+                            "Added measurement: {value}",
+                            &[("value", &res.formatted)],
+                        ),
+                    }),
+                    Err(err) => on_status.run((StatusKind::Err, err)),
+                },
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.try_set(false);
+        });
+    };
+
+    let handle_flatten_forms = move |_| {
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::create_temp_output("flattened").await {
+                Ok(out) => match tauri_api::flatten_pdf(&path, &out).await {
+                    Ok(count) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: i18n.tf(
+                            "studio.status.flattened_pdf",
+                            "Flattened {count} form/markup item(s)",
+                            &[("count", &count.to_string())],
+                        ),
+                    }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -4874,7 +5824,7 @@ pub fn DocumentStudio(
         set_selected_text_block.set(None);
         set_edit_block_pos_override.set(None);
         set_popover_offset.set((0.0, 0.0));
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let page = current_source_page.get_untracked();
         let new_text = if delete_block {
             String::new()
@@ -4967,7 +5917,12 @@ pub fn DocumentStudio(
                 )
                 .await
                 {
-                    Ok(()) => on_apply_edit.run((out, label.clone())),
+                    Ok(()) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: label.clone(),
+                    }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -4982,20 +5937,22 @@ pub fn DocumentStudio(
             return;
         }
         let replace = replace_text_val.get_untracked();
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         set_busy.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_api::create_temp_output("fnr").await {
                 Ok(out) => {
                     match tauri_api::find_replace_text(&path, &find, &replace, None, &out).await {
-                        Ok(count) => on_apply_edit.run((
-                            out,
-                            i18n.tf(
+                        Ok(count) => on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out,
+                            label: i18n.tf(
                                 "studio.status.replaced",
                                 "Replaced {count} occurrence(s) in place",
                                 &[("count", &count.to_string())],
                             ),
-                        )),
+                        }),
                         Err(err) => on_status.run((StatusKind::Err, err)),
                     }
                 }
@@ -5009,13 +5966,14 @@ pub fn DocumentStudio(
         let Some(target) = selected_image_block.get_untracked() else {
             return;
         };
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let page = current_source_page.get_untracked();
         wasm_bindgen_futures::spawn_local(async move {
             let Some(img_path) = tauri_api::pick_single_image().await else {
                 return;
             };
             set_selected_image_block.try_set(None);
+            set_selected_object.try_set(None);
             set_busy.try_set(true);
             match tauri_api::create_temp_output("replace-img").await {
                 Ok(out) => match tauri_api::replace_pdf_image(
@@ -5027,14 +5985,16 @@ pub fn DocumentStudio(
                 )
                 .await
                 {
-                    Ok(()) => on_apply_edit.run((
-                        out,
-                        i18n.tf(
+                    Ok(()) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: i18n.tf(
                             "studio.status.replaced_image",
                             "Replaced embedded image ({name})",
                             &[("name", &target.xobject_name)],
                         ),
-                    )),
+                    }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -5048,7 +6008,7 @@ pub fn DocumentStudio(
             return;
         };
         set_selected_image_block.set(None);
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let page = current_source_page.get_untracked();
         set_busy.set(true);
         wasm_bindgen_futures::spawn_local(async move {
@@ -5057,14 +6017,16 @@ pub fn DocumentStudio(
                     match tauri_api::rotate_pdf_image(&path, page, target.op_index, degrees, &out)
                         .await
                     {
-                        Ok(()) => on_apply_edit.run((
-                            out,
-                            i18n.tf(
+                        Ok(()) => on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out,
+                            label: i18n.tf(
                                 "studio.status.rotated_image",
                                 "Rotated embedded image ({name})",
                                 &[("name", &target.xobject_name)],
                             ),
-                        )),
+                        }),
                         Err(err) => on_status.run((StatusKind::Err, err)),
                     }
                 }
@@ -5079,21 +6041,25 @@ pub fn DocumentStudio(
             return;
         };
         set_selected_image_block.set(None);
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        set_selected_object.set(None);
+        set_object_drag.set(None);
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let page = current_source_page.get_untracked();
         set_busy.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_api::create_temp_output("delete-img").await {
                 Ok(out) => {
                     match tauri_api::delete_pdf_image(&path, page, target.op_index, &out).await {
-                        Ok(()) => on_apply_edit.run((
-                            out,
-                            i18n.tf(
+                        Ok(()) => on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out,
+                            label: i18n.tf(
                                 "studio.status.deleted_image",
                                 "Deleted embedded image ({name})",
                                 &[("name", &target.xobject_name)],
                             ),
-                        )),
+                        }),
                         Err(err) => on_status.run((StatusKind::Err, err)),
                     }
                 }
@@ -5105,7 +6071,12 @@ pub fn DocumentStudio(
 
     let handle_apply_interactive = move |_| {
         let mode = quick_mode.get_untracked();
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        if mode == QuickMode::Draw {
+            // Drawing goes on; the strokes are written meanwhile.
+            on_commit_ink.run(());
+            return;
+        }
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let page = current_source_page.get_untracked();
         let rect = overlay_rect.get_untracked();
         let sig = pending_sig.get_untracked();
@@ -5127,8 +6098,6 @@ pub fn DocumentStudio(
         let total_pages = tab.with_untracked(|t| t.meta.page_count);
         let comment = note_comment.get_untracked();
         let npos = note_pos.get_untracked();
-        let strokes = ink_strokes.get_untracked();
-        let icolor = ink_color.get_untracked().rgb;
         let preset = STAMP_PRESETS[stamp_index.get_untracked().min(STAMP_PRESETS.len() - 1)];
         let region_hl = hex_to_rgb(&region_highlight_hex.get_untracked()).unwrap_or(RgbColor {
             r: 1.0,
@@ -5193,20 +6162,16 @@ pub fn DocumentStudio(
                             .await
                         }
                         QuickMode::Comment => {
+                            let author_pref = home_prefs.get_untracked().annotation_author;
+                            let author = if author_pref.trim().is_empty() {
+                                "Paperbat User"
+                            } else {
+                                author_pref.trim()
+                            };
                             tauri_api::add_sticky_note(
-                                &path,
-                                page,
-                                "Paperbat User",
-                                &comment,
-                                npos.x,
-                                npos.y,
-                                &out,
+                                &path, page, author, &comment, npos.x, npos.y, &out,
                             )
                             .await
-                        }
-                        QuickMode::Draw => {
-                            tauri_api::add_freehand_ink(&path, page, &strokes, 2.6, icolor, &out)
-                                .await
                         }
                         QuickMode::Highlight => {
                             tauri_api::add_highlight(&path, page, rect, region_hl, &out).await
@@ -5226,24 +6191,26 @@ pub fn DocumentStudio(
                         QuickMode::Select
                         | QuickMode::Hand
                         | QuickMode::EditContent
+                        | QuickMode::Draw
                         | QuickMode::CertSign => Ok(()),
                     };
                     match res {
                         Ok(()) => {
-                            on_apply_edit.run((
-                                out,
-                                i18n.tf(
+                            on_apply_edit.run(AppliedEdit {
+                                tab_id: src_tab_id,
+                                source_path: path,
+                                new_path: out,
+                                label: i18n.tf(
                                     "studio.status.applied",
                                     "Applied {mode}",
                                     &[("mode", mode.label())],
                                 ),
-                            ));
+                            });
                             set_pending_sig.try_set(None);
                             set_pending_sig_aspect.try_set(None);
                             set_pending_insert_image.try_set(None);
                             set_pending_insert_image_preview.try_set(None);
                             set_pending_insert_image_aspect.try_set(None);
-                            set_ink_strokes.try_set(Vec::new());
                             // Pasting while editing stays in the editor.
                             let next = if mode == QuickMode::InsertImage {
                                 image_return_mode
@@ -5264,8 +6231,13 @@ pub fn DocumentStudio(
     };
 
     let handle_cert_sign = move |choice: CertSignChoice| {
-        let (path, original) =
-            tab.with_untracked(|t| (t.meta.file_path.clone(), t.original_path.clone()));
+        let (src_tab_id, path, original) = tab.with_untracked(|t| {
+            (
+                t.id.clone(),
+                t.meta.file_path.clone(),
+                t.original_path.clone(),
+            )
+        });
         let field_name = cert_field.get_untracked();
         let request = tauri_api::CertSignRequest {
             page: current_source_page.get_untracked(),
@@ -5305,7 +6277,12 @@ pub fn DocumentStudio(
                     cert_modal_open.try_set(false);
                     set_quick_mode.try_set(QuickMode::Select);
                     let dest = tauri_api::pick_save_pdf(&signed_copy_path(&original)).await;
-                    on_signed.run((out, dest));
+                    on_signed.run(AppliedSignature {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        dest,
+                    });
                     set_right_tab.try_set(Some(RightDrawerTab::Signatures));
                 }
                 Err(err) => {
@@ -5316,15 +6293,17 @@ pub fn DocumentStudio(
     };
 
     let handle_sanitize = move |_| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         set_busy.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_api::create_temp_output("sanitize").await {
                 Ok(out) => match tauri_api::sanitize_metadata(&path, &out).await {
-                    Ok(_) => on_apply_edit.run((
-                        out,
-                        i18n.t("studio.status.sanitized", "Sanitized hidden metadata"),
-                    )),
+                    Ok(_) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: i18n.t("studio.status.sanitized", "Sanitized hidden metadata"),
+                    }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -5334,7 +6313,7 @@ pub fn DocumentStudio(
     };
 
     let handle_crop = move |_| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let pct = crop_margin_pct.get_untracked();
         let frac = pct as f32 / 100.0;
         set_busy.set(true);
@@ -5352,14 +6331,16 @@ pub fn DocumentStudio(
                 )
                 .await
                 {
-                    Ok(_) => on_apply_edit.run((
-                        out,
-                        i18n.tf(
+                    Ok(_) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: i18n.tf(
                             "studio.status.cropped",
                             "Cropped margins by {pct}%",
                             &[("pct", &pct.to_string())],
                         ),
-                    )),
+                    }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -5369,7 +6350,7 @@ pub fn DocumentStudio(
     };
 
     let handle_bates = move |_| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let hdr = header_text.get_untracked();
         let ftr = footer_text.get_untracked();
         let bates = bates_prefix.get_untracked();
@@ -5385,13 +6366,15 @@ pub fn DocumentStudio(
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_api::create_temp_output("bates").await {
                 Ok(out) => match tauri_api::add_header_footer_bates(&path, &cfg, &out).await {
-                    Ok(_) => on_apply_edit.run((
-                        out,
-                        i18n.t(
+                    Ok(_) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: i18n.t(
                             "studio.status.bates",
                             "Applied headers, footers & Bates numbering",
                         ),
-                    )),
+                    }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -5401,7 +6384,7 @@ pub fn DocumentStudio(
     };
 
     let handle_watermark = move |_| {
-        let path = tab.with_untracked(|t| t.meta.file_path.clone());
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
         let text = watermark_text.get_untracked();
         let opacity = watermark_opacity.get_untracked();
         set_busy.set(true);
@@ -5409,10 +6392,13 @@ pub fn DocumentStudio(
             match tauri_api::create_temp_output("watermark").await {
                 Ok(out) => {
                     match tauri_api::add_watermark(&path, &text, opacity, 56.0, &out).await {
-                        Ok(_) => on_apply_edit.run((
-                            out,
-                            i18n.t("studio.status.watermarked", "Added watermark to all pages"),
-                        )),
+                        Ok(_) => on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out,
+                            label: i18n
+                                .t("studio.status.watermarked", "Added watermark to all pages"),
+                        }),
                         Err(err) => on_status.run((StatusKind::Err, err)),
                     }
                 }
@@ -5428,8 +6414,13 @@ pub fn DocumentStudio(
             return;
         }
         let is_protect = active_tool.get_untracked() == Some(StudioToolId::Protect);
-        let (path, file_name) =
-            tab.with_untracked(|t| (t.meta.file_path.clone(), t.meta.file_name.clone()));
+        let (src_tab_id, path, file_name) = tab.with_untracked(|t| {
+            (
+                t.id.clone(),
+                t.meta.file_path.clone(),
+                t.meta.file_name.clone(),
+            )
+        });
         let default_name = if is_protect {
             format!("protected-{file_name}")
         } else {
@@ -5458,14 +6449,16 @@ pub fn DocumentStudio(
             } else {
                 match tauri_api::unlock_pdf(&path, &pw, &out).await {
                     Ok(()) => {
-                        on_apply_edit.run((
-                            out.clone(),
-                            i18n.tf(
+                        on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out.clone(),
+                            label: i18n.tf(
                                 "studio.status.unlocked",
                                 "Removed password -> {out}",
                                 &[("out", &out)],
                             ),
-                        ));
+                        });
                         set_password_input.try_set(String::new());
                     }
                     Err(err) => on_status.run((StatusKind::Err, err)),
@@ -6056,7 +7049,8 @@ pub fn DocumentStudio(
                     <button
                         type="button"
                         class="rail-btn"
-                        disabled=move || tab.with(|t| t.undo_stack.is_empty()) || busy.get()
+                        data-keeps-ink="true"
+                        disabled=move || (tab.with(|t| t.undo_stack.is_empty()) && !ink.can_undo()) || busy.get()
                         title=move || i18n.t("studio.undo_title", "Undo (Ctrl+Z)")
                         on:click=move |_| on_undo.run(())
                     >
@@ -6065,7 +7059,8 @@ pub fn DocumentStudio(
                     <button
                         type="button"
                         class="rail-btn"
-                        disabled=move || tab.with(|t| t.redo_stack.is_empty()) || busy.get()
+                        data-keeps-ink="true"
+                        disabled=move || (tab.with(|t| t.redo_stack.is_empty()) && !ink.can_redo()) || busy.get()
                         title=move || i18n.t("studio.redo_title", "Redo (Ctrl+Y)")
                         on:click=move |_| on_redo.run(())
                     >
@@ -6086,13 +7081,35 @@ pub fn DocumentStudio(
 
                     <button
                         type="button"
-                        class=move || if tab.with(|t| t.dirty) { "btn btn-primary" } else { "btn" }
+                        class=move || {
+                            if dirty_order.get()
+                                || ink.is_unsaved()
+                                || tab.with(|t| {
+                                    t.dirty || t.original_path.contains("paperbat-session-")
+                                })
+                            {
+                                "btn btn-primary"
+                            } else {
+                                "btn"
+                            }
+                        }
                         disabled=move || busy.get()
                         on:click=move |_| on_save.run(())
                         title=move || i18n.t("studio.save_title", "Save to file (Ctrl+S)")
                     >
                         {svg_icon(IC_SAVE, 13, "currentColor")}
-                        " " {move || if tab.with(|t| t.dirty) { i18n.t("studio.save_dirty", "Save*") } else { i18n.t("studio.save", "Save") }}
+                        " " {move || {
+                            if dirty_order.get()
+                                || ink.is_unsaved()
+                                || tab.with(|t| {
+                                    t.dirty || t.original_path.contains("paperbat-session-")
+                                })
+                            {
+                                i18n.t("studio.save_dirty", "Save*")
+                            } else {
+                                i18n.t("studio.save", "Save")
+                            }
+                        }}
                     </button>
                     <button
                         type="button"
@@ -6515,6 +7532,8 @@ pub fn DocumentStudio(
                                             <option value="docx">{move || i18n.t("studio.export.docx", "Microsoft Word (.docx)")}</option>
                                             <option value="md">{move || i18n.t("studio.export.md", "Markdown (.md)")}</option>
                                             <option value="html">{move || i18n.t("studio.export.html", "Standalone Web Page (.html)")}</option>
+                                            <option value="csv">{move || i18n.t("studio.export.csv", "Tables as CSV (.csv)")}</option>
+                                            <option value="xlsx">{move || i18n.t("studio.export.xlsx", "Tables as Excel (.xlsx)")}</option>
                                             <option value="png">{move || i18n.t("studio.export.png", "PNG Images (150 DPI)")}</option>
                                             <option value="jpeg">{move || i18n.t("studio.export.jpeg", "JPEG Images (150 DPI)")}</option>
                                         </select>
@@ -7019,6 +8038,107 @@ pub fn DocumentStudio(
                                         {svg_icon(IC_SEARCH, 13, "currentColor")}
                                         " " {move || i18n.t("studio.ocr.action", "Make Searchable PDF (OCR)")}
                                     </button>
+
+                                    <Show when=move || !ocr_last_pages.get().is_empty()>
+                                        <div style="border-top:1px solid var(--border-subtle);padding-top:10px;margin-top:6px;display:flex;flex-direction:column;gap:8px">
+                                            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                                                <strong style="font-size:11.5px;color:var(--text)">
+                                                    {move || i18n.t("studio.ocr.suspects_title", "Low-Confidence Suspects")}
+                                                </strong>
+                                                <button
+                                                    type="button"
+                                                    class="mini-btn"
+                                                    title=move || i18n.t("studio.ocr.suspects_clear", "Clear")
+                                                    on:click=move |_| set_ocr_last_pages.set(Vec::new())
+                                                >
+                                                    {svg_icon(IC_X, 12, "currentColor")}
+                                                </button>
+                                            </div>
+                                            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11.5px">
+                                                <label style="display:inline-flex;align-items:center;gap:5px;color:var(--text-muted);cursor:pointer">
+                                                    <input
+                                                        type="checkbox"
+                                                        prop:checked=move || show_ocr_suspects.get()
+                                                        on:change=move |ev| set_show_ocr_suspects.set(event_target_checked(&ev))
+                                                    />
+                                                    <span>{move || i18n.t("studio.ocr.suspects_highlight", "Highlight on page")}</span>
+                                                </label>
+                                                <select
+                                                    class="select"
+                                                    style="font-size:11px;padding:2px 6px"
+                                                    prop:value=move || format!("{:.0}", ocr_min_conf.get())
+                                                    on:change=move |ev| {
+                                                        if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                                            set_ocr_min_conf.set(v.clamp(0.0, 100.0));
+                                                        }
+                                                    }
+                                                >
+                                                    <option value="60">"< 60%"</option>
+                                                    <option value="75">"< 75%"</option>
+                                                    <option value="85">"< 85%"</option>
+                                                    <option value="90">"< 90%"</option>
+                                                </select>
+                                            </div>
+                                            {move || {
+                                                let last = ocr_last_pages.get();
+                                                let thr = ocr_min_conf.get();
+                                                let (scored, avg_opt, suspects) = collect_ocr_suspects(&last, thr);
+                                                let avg_s = avg_opt
+                                                    .map(|v| format!("{v:.1}%"))
+                                                    .unwrap_or_else(|| "n/a".to_string());
+                                                let suspect_count = suspects.len();
+                                                view! {
+                                                    <div style="font-size:11px;color:var(--text-muted)">
+                                                        {i18n.tf(
+                                                            "studio.ocr.suspects_summary",
+                                                            "Avg: {avg} · Scored: {scored} · Suspects: {count}",
+                                                            &[
+                                                                ("avg", &avg_s),
+                                                                ("scored", &scored.to_string()),
+                                                                ("count", &suspect_count.to_string()),
+                                                            ],
+                                                        )}
+                                                    </div>
+                                                    {if suspects.is_empty() {
+                                                        view! {
+                                                            <div style="font-size:11px;color:var(--green-text)">
+                                                                {i18n.t("studio.ocr.suspects_none", "No low-confidence words at this threshold.")}
+                                                            </div>
+                                                        }.into_any()
+                                                    } else {
+                                                        view! {
+                                                            <div style="max-height:170px;overflow-y:auto;display:flex;flex-direction:column;gap:4px">
+                                                                {suspects.into_iter().take(40).map(|s| {
+                                                                    let pnum = s.page;
+                                                                    let label = format!("p.{} [{:.0}%] {}", s.page, s.confidence_pct, s.text);
+                                                                    let title_attr = label.clone();
+                                                                    view! {
+                                                                        <button
+                                                                            type="button"
+                                                                            class="btn btn-sm"
+                                                                            style="justify-content:flex-start;text-align:start;font-size:11px;padding:4px 7px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
+                                                                            title=title_attr
+                                                                            on:click=move |_| {
+                                                                                let found = pages.with_untracked(|list| {
+                                                                                    list.iter().position(|it| it.source_page == pnum)
+                                                                                });
+                                                                                if let Some(idx) = found {
+                                                                                    set_active_index.set(idx);
+                                                                                    scroll_to_page_after_layout(idx);
+                                                                                }
+                                                                            }
+                                                                        >
+                                                                            {label}
+                                                                        </button>
+                                                                    }
+                                                                }).collect_view()}
+                                                            </div>
+                                                        }.into_any()
+                                                    }}
+                                                }
+                                            }}
+                                        </div>
+                                    </Show>
                                 </div>
                             }.into_any(),
 
@@ -7580,64 +8700,81 @@ pub fn DocumentStudio(
 
                     // Interactive Tool Action Banner
                     <Show when=move || quick_mode.get() != QuickMode::Select>
-                        <div class="active-mode-banner">
+                        <div class="active-mode-banner" data-keeps-ink="true">
                             {move || match quick_mode.get() {
                                 QuickMode::EditContent => {
-                                    if let Some(img) = selected_image_block.get() {
-                                        let xname = img.xobject_name.clone();
-                                        view! {
-                                            <>
-                                                <span style="color:#c084fc;font-weight:600">
-                                                    {move || i18n.tf("studio.selected_image", "Selected Image ({name}):", &[("name", &xname)])}
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class=move || if arrange_objects.get() { "btn btn-primary" } else { "btn" }
+                                            aria-pressed=move || arrange_objects.get().to_string()
+                                            disabled=move || busy.get() || selected_text_block.with(Option::is_some)
+                                            title=move || i18n.t("studio.arrange_hint", "Save or close a text edit before arranging objects")
+                                            on:click=move |_| {
+                                                set_arrange_objects.update(|v| *v = !*v);
+                                                set_selected_object.set(None);
+                                                set_selected_image_block.set(None);
+                                                set_object_drag.set(None);
+                                            }
+                                        >{move || if arrange_objects.get() {
+                                            i18n.t("studio.arrange_on", "Arrange objects: on")
+                                        } else {
+                                            i18n.t("studio.arrange_off", "Arrange objects")
+                                        }}</button>
+                                        <Show when=move || selected_object.with(Option::is_some)>
+                                            <button type="button" class="btn"
+                                                disabled=move || busy.get() || current_rotate_delta.get() != 0
+                                                on:click=handle_duplicate_object
+                                            >{move || i18n.t("org.duplicate", "Duplicate")}</button>
+                                        </Show>
+                                        {move || if let Some(img) = selected_image_block.get() {
+                                            let xname = img.xobject_name.clone();
+                                            view! {
+                                                <>
+                                                    <span style="color:#c084fc;font-weight:600">
+                                                        {move || i18n.tf("studio.selected_image", "Selected Image ({name}):", &[("name", &xname)])}
+                                                    </span>
+                                                    <button type="button" class="btn btn-primary" disabled=move || busy.get() on:click=handle_replace_image>
+                                                        {move || i18n.t("studio.replace_image", "Replace Image…")}
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="btn"
+                                                        disabled=move || busy.get()
+                                                        title=move || i18n.t("studio.rotate_image_left", "Rotate Left 90°")
+                                                        aria-label=move || i18n.t("studio.rotate_image_left", "Rotate Left 90°")
+                                                        on:click=move |_| handle_rotate_image(-90)
+                                                    >
+                                                        {svg_icon(IC_ROTATE_CCW, 13, "currentColor")}
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        class="btn"
+                                                        disabled=move || busy.get()
+                                                        title=move || i18n.t("studio.rotate_image_right", "Rotate Right 90°")
+                                                        aria-label=move || i18n.t("studio.rotate_image_right", "Rotate Right 90°")
+                                                        on:click=move |_| handle_rotate_image(90)
+                                                    >
+                                                        {svg_icon(IC_ROTATE_CW, 13, "currentColor")}
+                                                    </button>
+                                                    <button type="button" class="btn btn-danger" disabled=move || busy.get() on:click=handle_delete_image>
+                                                        {svg_icon(IC_TRASH, 13, "currentColor")}
+                                                        " " {move || i18n.t("studio.delete_image", "Delete Image")}
+                                                    </button>
+                                                </>
+                                            }.into_any()
+                                        } else if arrange_objects.get() {
+                                            view! { <span>{move || i18n.t("studio.arrange_body", "Drag supported text, image or shape boxes to move; select and drag a corner to resize.")}</span> }.into_any()
+                                        } else {
+                                            view! {
+                                                <span>
+                                                    <strong>{move || i18n.t("studio.inplace_mode_title", "In-Place Edit Mode:")}</strong>
+                                                    " " {move || i18n.t("studio.inplace_mode_body", "Click any blue text box or violet image box on the page to edit live (edits are instant & undoable with")}
+                                                    " " <kbd>{crate::i18n::shortcut("Ctrl+Z")}</kbd> ")."
                                                 </span>
-                                                <button
-                                                    type="button"
-                                                    class="btn btn-primary"
-                                                    disabled=move || busy.get()
-                                                    on:click=handle_replace_image
-                                                >
-                                                    {move || i18n.t("studio.replace_image", "Replace Image…")}
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    class="btn"
-                                                    disabled=move || busy.get()
-                                                    title=move || i18n.t("studio.rotate_image_left", "Rotate Left 90°")
-                                                    aria-label=move || i18n.t("studio.rotate_image_left", "Rotate Left 90°")
-                                                    on:click=move |_| handle_rotate_image(-90)
-                                                >
-                                                    {svg_icon(IC_ROTATE_CCW, 13, "currentColor")}
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    class="btn"
-                                                    disabled=move || busy.get()
-                                                    title=move || i18n.t("studio.rotate_image_right", "Rotate Right 90°")
-                                                    aria-label=move || i18n.t("studio.rotate_image_right", "Rotate Right 90°")
-                                                    on:click=move |_| handle_rotate_image(90)
-                                                >
-                                                    {svg_icon(IC_ROTATE_CW, 13, "currentColor")}
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    class="btn btn-danger"
-                                                    disabled=move || busy.get()
-                                                    on:click=handle_delete_image
-                                                >
-                                                    {svg_icon(IC_TRASH, 13, "currentColor")}
-                                                    " " {move || i18n.t("studio.delete_image", "Delete Image")}
-                                                </button>
-                                            </>
-                                        }.into_any()
-                                    } else {
-                                        view! {
-                                            <span>
-                                                <strong>{move || i18n.t("studio.inplace_mode_title", "In-Place Edit Mode:")}</strong>
-                                                " " {move || i18n.t("studio.inplace_mode_body", "Click any blue text box or violet image box on the page to edit live (edits are instant & undoable with")}
-                                                " " <kbd>{crate::i18n::shortcut("Ctrl+Z")}</kbd> ")."
-                                            </span>
-                                        }.into_any()
-                                    }
+                                            }.into_any()
+                                        }}
+                                    }.into_any()
                                 }
                                 QuickMode::Text => view! {
                                     <>
@@ -7769,24 +8906,43 @@ pub fn DocumentStudio(
                                 }.into_any(),
                                 QuickMode::Draw => view! {
                                     <>
-                                        <span>{move || i18n.tf("studio.draw_hint", "Draw directly on page ({count} strokes):", &[("count", &ink_strokes.with(Vec::len).to_string())])}</span>
+                                        <span>{move || i18n.tf("studio.draw_hint", "Draw directly on page ({count} strokes):", &[("count", &ink.pending_count(&tab.with(|t| t.id.clone())).to_string())])}</span>
                                         {TEXT_COLORS.iter().copied().map(|c| {
                                             view! {
                                                 <button
                                                     type="button"
-                                                    on:click=move |_| set_ink_color.set(c)
-                                                    style=move || format!(
-                                                        "width:20px;height:20px;border-radius:50%;background:{};border:{};cursor:pointer",
-                                                        c.css,
-                                                        if ink_color.get().css == c.css { "2px solid var(--blue)" } else { "2px solid transparent" }
-                                                    )
+                                                    class=move || if !ink.eraser.get() && ink.color.get() == c.rgb { "ink-swatch active" } else { "ink-swatch" }
+                                                    style=format!("background:{}", c.css)
+                                                    on:click=move |_| ink.pick_color(c.rgb)
                                                 />
+                                            }
+                                        }).collect_view()}
+                                        <span class="ink-separator"></span>
+                                        {INK_WIDTHS.iter().copied().map(|w| {
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class=move || if !ink.eraser.get() && ink.width.get() == w { "ink-width active" } else { "ink-width" }
+                                                    title=move || format!("{}: {w} pt", i18n.t("studio.ink_width", "Line width"))
+                                                    on:click=move |_| ink.pick_width(w)
+                                                >
+                                                    <span style=format!("width:{0}px;height:{0}px", (w * 2.4).max(3.0))></span>
+                                                </button>
                                             }
                                         }).collect_view()}
                                         <button
                                             type="button"
+                                            class=move || if ink.eraser.get() { "btn btn-primary" } else { "btn" }
+                                            title=move || i18n.t("studio.eraser_hint", "Erase whole strokes. A pen also erases with its other end or while you hold its side button.")
+                                            on:click=move |_| ink.eraser.update(|on| *on = !*on)
+                                        >
+                                            {svg_icon(IC_ERASER, 13, "currentColor")}
+                                            " " {move || i18n.t("studio.eraser", "Eraser")}
+                                        </button>
+                                        <button
+                                            type="button"
                                             class="btn"
-                                            on:click=move |_| set_ink_strokes.set(Vec::new())
+                                            on:click=move |_| ink.clear_pending(&ink_target().0)
                                         >
                                             {move || i18n.t("studio.clear_ink", "Clear Ink")}
                                         </button>
@@ -7981,7 +9137,7 @@ pub fn DocumentStudio(
                                     && m != QuickMode::Hand
                                     && m != QuickMode::CertSign
                                     && (m != QuickMode::Sign || pending_sig.with(Option::is_some))
-                                    && (m != QuickMode::Draw || !ink_strokes.with(Vec::is_empty))
+                                    && (m != QuickMode::Draw || ink.pending_count(&tab.with(|t| t.id.clone())) > 0)
                             }>
                                 <button
                                     type="button"
@@ -8001,12 +9157,13 @@ pub fn DocumentStudio(
                                     set_quick_mode.set(QuickMode::Select);
                                     set_selected_text_block.set(None);
                                     set_selected_image_block.set(None);
+                                    set_selected_object.set(None);
+                                    set_object_drag.set(None);
                                     set_pending_sig.set(None);
                                     set_pending_sig_aspect.set(None);
                                     set_pending_insert_image.set(None);
                                     set_pending_insert_image_preview.set(None);
                                     set_pending_insert_image_aspect.set(None);
-                                    set_ink_strokes.set(Vec::new());
                                 }
                             >
                                 {move || i18n.t("common.done", "Done")}
@@ -8019,8 +9176,10 @@ pub fn DocumentStudio(
                         node_ref=viewer_ref
                         class=move || {
                             let mut c = String::from("viewer-scroll");
-                            if quick_mode.get() == QuickMode::Hand {
-                                c.push_str(" hand-mode");
+                            match quick_mode.get() {
+                                QuickMode::Hand => c.push_str(" hand-mode"),
+                                QuickMode::Draw => c.push_str(" draw-mode"),
+                                _ => {}
                             }
                             if hand_panning.get() {
                                 c.push_str(" hand-panning");
@@ -8156,14 +9315,7 @@ pub fn DocumentStudio(
                                     {render_list.into_iter().map(|(idx, pitem)| {
                                         let src_page = pitem.source_page;
                                         let rot_delta = pitem.rotate_delta;
-                                        let (raw_w, raw_h) = meta_pages
-                                            .iter()
-                                            .find(|mp| mp.page_number == src_page)
-                                            .map(|mp| (mp.width_pt.max(120.0), mp.height_pt.max(120.0)))
-                                            .unwrap_or((595.28, 841.89));
-                                        // inspect_pdf already returns displayed (rotated) dimensions; only swap for unsaved UI rotation.
-                                        let swap = (rot_delta % 180).abs() == 90;
-                                        let (base_w, base_h) = if swap { (raw_h, raw_w) } else { (raw_w, raw_h) };
+                                        let (base_w, base_h) = page_display_size(&meta_pages, &pitem);
                                         let is_active_page = move || active_index.get() == idx;
                                         let stage_id = format!("pdf-page-stage-{idx}");
 
@@ -8186,6 +9338,7 @@ pub fn DocumentStudio(
                                                         rendered_px,
                                                     );
                                                     let cursor = match quick_mode.get() {
+                                                        QuickMode::Draw if ink.eraser.get() => ERASER_CURSOR,
                                                         QuickMode::Hand => "grab",
                                                         QuickMode::Text | QuickMode::Comment | QuickMode::Draw => "crosshair",
                                                         _ => "default",
@@ -8196,10 +9349,17 @@ pub fn DocumentStudio(
                                                     if !is_active_page() {
                                                         set_active_index.set(idx);
                                                     }
-                                                    on_stage_pointer_down(ev);
+                                                    on_stage_pointer_down(ev, (idx, src_page, (base_w, base_h)));
                                                 }
                                                 on:pointermove=on_stage_pointer_move
                                                 on:pointerup=on_stage_pointer_up
+                                                on:pointercancel=on_stage_pointer_up
+                                                on:contextmenu=move |ev: leptos::ev::MouseEvent| {
+                                                    // The side button of a pen erases and must not open a menu.
+                                                    if quick_mode.get_untracked() == QuickMode::Draw {
+                                                        ev.prevent_default();
+                                                    }
+                                                }
                                             >
                                                 {move || {
                                                     if let Some(pimg) = rendered_pages.with(|m| m.get(&src_page).cloned()) {
@@ -8230,6 +9390,18 @@ pub fn DocumentStudio(
                                                         }.into_any()
                                                     }
                                                 }}
+
+                                                // Ink that is not part of the page image yet, see `InkSession::repaint`.
+                                                <canvas
+                                                    class="pdf-ink-canvas"
+                                                    width="1"
+                                                    height="1"
+                                                    style=move || if invert_page_dark.get() {
+                                                        "filter:invert(0.92) hue-rotate(180deg);"
+                                                    } else {
+                                                        ""
+                                                    }
+                                                ></canvas>
 
                                                 // Active-page interactive overlays (text selection, edit boxes, draw, sign, etc.)
                                                 <Show when=is_active_page>
@@ -8303,34 +9475,81 @@ pub fn DocumentStudio(
                                                             if content.page_number != src_page {
                                                                 return ().into_any();
                                                             }
+                                                            let shape_boxes = content.shape_blocks.into_iter().map(|shape| {
+                                                                let selection = ObjectSelection {
+                                                                    kind: EditableObjectKind::Shape,
+                                                                    op_index: shape.op_index,
+                                                                    rect: NormalizedRect { x: shape.x, y: shape.y, width: shape.width, height: shape.height },
+                                                                };
+                                                                let selected = move || selected_object.with(|s| s.is_some_and(|s| s.kind == selection.kind && s.op_index == selection.op_index));
+                                                                view! {
+                                                                    <div
+                                                                        class=move || if selected() { "edit-bbox edit-bbox-shape selected" } else { "edit-bbox edit-bbox-shape" }
+                                                                        style=move || {
+                                                                            let r = object_drag.with(|d| d.filter(|d| d.kind == selection.kind && d.op_index == selection.op_index && d.page == src_page).map(|d| d.rect)).unwrap_or(selection.rect);
+                                                                            format!("left:{}%;top:{}%;width:{}%;height:{}%;display:{}", r.x*100.0,r.y*100.0,r.width*100.0,r.height*100.0, if arrange_objects.get() { "block" } else { "none" })
+                                                                        }
+                                                                        title=move || i18n.t("studio.bbox_shape_arrange", "Drag shape to move; select then drag corner to resize")
+                                                                        on:pointerdown=move |ev| start_existing_object_drag(ev, selection, None, false)
+                                                                        on:pointermove=move_existing_object_drag
+                                                                        on:pointerup=finish_existing_object_drag
+                                                                        on:pointercancel=cancel_existing_object_drag
+                                                                        on:lostpointercapture=cancel_existing_object_drag
+                                                                        on:click=move |ev: leptos::ev::MouseEvent| ev.stop_propagation()
+                                                                    >
+                                                                        <div class="existing-object-resize-handle"
+                                                                            style:display=move || if selected() && !busy.get() { "block" } else { "none" }
+                                                                            on:pointerdown=move |ev| start_existing_object_drag(ev, selection, None, true)
+                                                                        />
+                                                                    </div>
+                                                                }
+                                                            }).collect_view();
                                                             let img_boxes = content.image_blocks.into_iter().map(|img| {
                                                                 let op_idx = img.op_index;
-                                                                let img_for_click = img.clone();
-                                                                let style_str = format!(
-                                                                    "left:{}%;top:{}%;width:{}%;height:{}%",
-                                                                    img.x * 100.0,
-                                                                    img.y * 100.0,
-                                                                    img.width * 100.0,
-                                                                    img.height * 100.0
-                                                                );
+                                                                let can_transform = img.can_transform;
+                                                                let img_for_drag = img.clone();
+                                                                let img_for_resize = img.clone();
+                                                                let original = NormalizedRect { x: img.x, y: img.y, width: img.width, height: img.height };
+                                                                let selection = ObjectSelection { kind: EditableObjectKind::Image, op_index: op_idx, rect: original };
+                                                                let selected = move || selected_image_block.with(|s| s.as_ref().map(|b| b.op_index) == Some(op_idx));
                                                                 let xobj_name = img.xobject_name.clone();
                                                                 view! {
                                                                     <div
-                                                                        class=move || {
-                                                                            if selected_image_block.with(|s| s.as_ref().map(|b| b.op_index) == Some(op_idx)) {
-                                                                                "edit-bbox edit-bbox-image selected"
+                                                                        class=move || if !can_transform { "edit-bbox edit-bbox-image object-unsupported" } else if selected() { "edit-bbox edit-bbox-image selected" } else { "edit-bbox edit-bbox-image" }
+                                                                        style=move || {
+                                                                            let r = object_drag.with(|d| d.filter(|d| d.kind == EditableObjectKind::Image && d.op_index == op_idx && d.page == src_page).map(|d| d.rect)).unwrap_or(original);
+                                                                            format!("left:{}%;top:{}%;width:{}%;height:{}%", r.x*100.0,r.y*100.0,r.width*100.0,r.height*100.0)
+                                                                        }
+                                                                        title=move || if can_transform {
+                                                                            i18n.tf("studio.bbox_img_move_title", "Drag to move, use the corner to resize ({name})", &[("name", &xobj_name)])
+                                                                        } else {
+                                                                            i18n.t("studio.bbox_img_unsupported", "Clipped or unsupported image placement; click to select for replacement or deletion")
+                                                                        }
+                                                                        on:pointerdown=move |ev: leptos::ev::PointerEvent| {
+                                                                            if can_transform {
+                                                                                start_existing_object_drag(ev, selection, Some(img_for_drag.clone()), false);
                                                                             } else {
-                                                                                "edit-bbox edit-bbox-image"
+                                                                                ev.stop_propagation();
+                                                                                if ev.button() == 0 && !busy.get_untracked() {
+                                                                                    set_selected_text_block.set(None);
+                                                                                    set_selected_image_block.set(Some(img_for_drag.clone()));
+                                                                                    set_selected_object.set(None);
+                                                                                    set_object_drag.set(None);
+                                                                                }
                                                                             }
                                                                         }
-                                                                        style=style_str
-                                                                        title=move || i18n.tf("studio.bbox_img_title", "Click to replace or delete image ({name})", &[("name", &xobj_name)])
-                                                                        on:click=move |ev: leptos::ev::MouseEvent| {
-                                                                            ev.stop_propagation();
-                                                                            set_selected_text_block.set(None);
-                                                                            set_selected_image_block.set(Some(img_for_click.clone()));
-                                                                        }
-                                                                    />
+                                                                        on:pointermove=move_existing_object_drag
+                                                                        on:pointerup=finish_existing_object_drag
+                                                                        on:pointercancel=cancel_existing_object_drag
+                                                                        on:lostpointercapture=cancel_existing_object_drag
+                                                                        on:click=move |ev: leptos::ev::MouseEvent| ev.stop_propagation()
+                                                                    >
+                                                                        <div
+                                                                            class="existing-object-resize-handle"
+                                                                            style:display=move || if selected() && can_transform && !busy.get() { "block" } else { "none" }
+                                                                            on:pointerdown=move |ev| start_existing_object_drag(ev, selection, Some(img_for_resize.clone()), true)
+                                                                        />
+                                                                    </div>
                                                                 }
                                                             }).collect_view();
 
@@ -8363,10 +9582,20 @@ pub fn DocumentStudio(
                                                                 let tb_w = tb.width;
                                                                 let tb_h = tb.height;
                                                                 let tb_font_name = tb.font_name.clone();
+                                                                let can_transform = tb.can_transform;
+                                                                let selection = ObjectSelection {
+                                                                    kind: EditableObjectKind::Text, op_index: op_idx,
+                                                                    rect: NormalizedRect { x: tb_orig_x, y: tb_orig_y, width: tb_w, height: tb_h },
+                                                                };
+                                                                let arranged = move || selected_object.with(|s| s.is_some_and(|s| s.kind == EditableObjectKind::Text && s.op_index == op_idx));
                                                                 let is_sel = move || {
                                                                     selected_text_block.with(|s| s.as_ref().map(|b| b.op_index) == Some(op_idx))
                                                                 };
                                                                 let box_style = move || {
+                                                                    if arrange_objects.get() {
+                                                                        let r = object_drag.with(|d| d.filter(|d| d.kind == EditableObjectKind::Text && d.op_index == op_idx && d.page == src_page).map(|d| d.rect)).unwrap_or(selection.rect);
+                                                                        return format!("left:{}%;top:{}%;width:{}%;height:{}%", r.x*100.0,r.y*100.0,r.width*100.0,r.height*100.0);
+                                                                    }
                                                                     if is_sel() {
                                                                         let pos_ov = edit_block_pos_override.get();
                                                                         let (bx, by) = pos_ov.unwrap_or((tb_orig_x, tb_orig_y));
@@ -8416,18 +9645,37 @@ pub fn DocumentStudio(
                                                                 view! {
                                                                     <div
                                                                         class=move || {
-                                                                            if is_sel() {
+                                                                            if arrange_objects.get() {
+                                                                                if arranged() { "edit-bbox edit-bbox-text object-arrange selected" }
+                                                                                else if can_transform { "edit-bbox edit-bbox-text object-arrange" }
+                                                                                else { "edit-bbox edit-bbox-text object-unsupported" }
+                                                                            } else if is_sel() {
                                                                                 "edit-bbox edit-bbox-text selected"
                                                                             } else {
                                                                                 "edit-bbox edit-bbox-text"
                                                                             }
                                                                         }
                                                                         style=box_style
-                                                                        title=move || i18n.tf("studio.bbox_txt_title", "Click to edit in-place: \"{text}\"", &[("text", &orig_text_for_title)])
+                                                                        title=move || if arrange_objects.get() {
+                                                                            if can_transform { i18n.t("studio.bbox_text_arrange", "Drag text to move; select then drag corner to resize") }
+                                                                            else { i18n.t("studio.bbox_text_unsupported", "This text block cannot be moved without altering other content") }
+                                                                        } else { i18n.tf("studio.bbox_txt_title", "Click to edit in-place: \"{text}\"", &[("text", &orig_text_for_title)]) }
+                                                                        on:pointerdown=move |ev| {
+                                                                            if arrange_objects.get_untracked() && can_transform {
+                                                                                start_existing_object_drag(ev, selection, None, false);
+                                                                            }
+                                                                        }
+                                                                        on:pointermove=move_existing_object_drag
+                                                                        on:pointerup=finish_existing_object_drag
+                                                                        on:pointercancel=cancel_existing_object_drag
+                                                                        on:lostpointercapture=cancel_existing_object_drag
                                                                         on:click=move |ev: leptos::ev::MouseEvent| {
                                                                             ev.stop_propagation();
+                                                                            if arrange_objects.get_untracked() { return; }
                                                                             if !is_sel() {
                                                                                 set_selected_image_block.set(None);
+                                                                                set_selected_object.set(None);
+                                                                                set_object_drag.set(None);
                                                                                 set_edit_block_value.set(tb_for_click.text.clone());
                                                                                 set_edit_block_font_size.set(tb_for_click.font_size);
                                                                                 set_edit_block_font_family.set("original".to_string());
@@ -8464,6 +9712,10 @@ pub fn DocumentStudio(
                                                                             }
                                                                         }
                                                                     >
+                                                                        <div class="existing-object-resize-handle"
+                                                                            style:display=move || if arrange_objects.get() && arranged() && !busy.get() { "block" } else { "none" }
+                                                                            on:pointerdown=move |ev| start_existing_object_drag(ev, selection, None, true)
+                                                                        />
                                                                         <Show when=is_sel>
                                                                             <div
                                                                                 class="inline-bbox-drag-handle"
@@ -8533,7 +9785,7 @@ pub fn DocumentStudio(
 
                                                             view! {
                                                                 <div class="pdf-edit-layer">
-                                                                    {img_boxes}
+                                                                    {shape_boxes}{img_boxes}
                                                                     {txt_boxes}
                                                                 </div>
                                                             }.into_any()
@@ -8546,39 +9798,6 @@ pub fn DocumentStudio(
                                                                 ().into_any()
                                                             }
                                                         }}
-                                                    </Show>
-
-                                                    // Freehand vector ink live preview (point-scaled to match PDF stroke width 2.6pt)
-                                                    <Show when=move || quick_mode.get() == QuickMode::Draw && !ink_strokes.with(Vec::is_empty)>
-                                                        <svg
-                                                            viewBox=format!("0 0 {base_w:.2} {base_h:.2}")
-                                                            style="position:absolute;inset:0;width:100%;height:100%;pointer-events:none"
-                                                        >
-                                                            {move || {
-                                                                let stroke_col = ink_color.get().css;
-                                                                ink_strokes
-                                                                    .get()
-                                                                    .into_iter()
-                                                                    .map(|stroke| {
-                                                                        let pts = stroke
-                                                                            .into_iter()
-                                                                            .map(|p| format!("{:.2},{:.2}", p.x * base_w, p.y * base_h))
-                                                                            .collect::<Vec<_>>()
-                                                                            .join(" ");
-                                                                        view! {
-                                                                            <polyline
-                                                                                fill="none"
-                                                                                stroke=stroke_col
-                                                                                stroke-width="2.6"
-                                                                                stroke-linecap="round"
-                                                                                stroke-linejoin="round"
-                                                                                points=pts
-                                                                            />
-                                                                        }
-                                                                    })
-                                                                    .collect_view()
-                                                            }}
-                                                        </svg>
                                                     </Show>
 
                                                     // Live Add Text preview (draggable + 1:1 anchor parity with annotate.rs)
@@ -8868,6 +10087,82 @@ pub fn DocumentStudio(
                                                     }}
                                                 </Show>
 
+                                                // Live 2D measurement preview overlay
+                                                <Show when=move || right_tab.get() == Some(RightDrawerTab::Measure) && src_page == current_source_page.get()>
+                                                    {move || {
+                                                        let pts = meas_points.get();
+                                                        if pts.len() < 2 {
+                                                            return ().into_any();
+                                                        }
+                                                        let kind = meas_kind.get();
+                                                        let color = home_prefs.get().measure_color;
+                                                        let pts_attr = pts
+                                                            .iter()
+                                                            .map(|(x, y)| format!("{x:.2},{y:.2}"))
+                                                            .collect::<Vec<_>>()
+                                                            .join(" ");
+                                                        let close = matches!(kind.as_str(), "perimeter" | "area") && pts.len() >= 3;
+                                                        let (cx, cy) = pts.iter().fold((0.0_f32, 0.0_f32), |(sx, sy), (x, y)| (sx + x, sy + y));
+                                                        let n = pts.len() as f32;
+                                                        let mx = cx / n;
+                                                        let my = cy / n;
+                                                        let page_info = tab.with(|t| {
+                                                            t.meta.pages.iter().find(|p| p.page_number == src_page).map(|p| (p.width_pt, p.height_pt))
+                                                        }).unwrap_or((612.0, 792.0));
+                                                        let label = compute_live_measurement(
+                                                            page_info.0,
+                                                            page_info.1,
+                                                            &kind,
+                                                            &pts,
+                                                            &meas_unit.get(),
+                                                            &meas_scale.get(),
+                                                            home_prefs.get().measure_precision,
+                                                        )
+                                                        .map(|(_, s)| s)
+                                                        .unwrap_or_default();
+                                                        let poly_style = format!("stroke:{color};stroke-width:0.5;fill:{};", if kind == "area" { "rgba(15,118,110,0.14)" } else { "none" });
+                                                        let badge_style = format!("position:absolute;left:{mx:.2}%;top:{my:.2}%;transform:translate(-50%,-120%);background:var(--bg-card-elevated);border:1.5px solid {color};color:{color};font-size:11px;font-weight:700;padding:2px 6px;border-radius:999px;white-space:nowrap;");
+                                                        view! {
+                                                            <div style="position:absolute;inset:0;pointer-events:none;z-index:7">
+                                                                <svg viewBox="0 0 100 100" preserveAspectRatio="none" style="width:100%;height:100%">
+                                                                    {if close {
+                                                                        view! { <polygon points=pts_attr style=poly_style /> }.into_any()
+                                                                    } else {
+                                                                        view! { <polyline points=pts_attr style=poly_style /> }.into_any()
+                                                                    }}
+                                                                </svg>
+                                                                {(!label.is_empty()).then(|| view! {
+                                                                    <span style=badge_style>{label}</span>
+                                                                })}
+                                                            </div>
+                                                        }.into_any()
+                                                    }}
+                                                </Show>
+
+                                                // Passive low-confidence OCR suspect highlights
+                                                <Show when=move || show_ocr_suspects.get() && !ocr_last_pages.get().is_empty()>
+                                                    {move || {
+                                                        let last = ocr_last_pages.get();
+                                                        let thr = ocr_min_conf.get();
+                                                        let (_, _, suspects) = collect_ocr_suspects(&last, thr);
+                                                        suspects
+                                                            .into_iter()
+                                                            .filter(|s| s.page == src_page)
+                                                            .map(|s| {
+                                                                let style_str = format!(
+                                                                    "position:absolute;pointer-events:none;left:{:.3}%;top:{:.3}%;width:{:.3}%;height:{:.3}%;background:rgba(245,158,11,0.28);border:1.5px solid rgba(217,119,6,0.85);border-radius:2px;z-index:6;",
+                                                                    s.x.clamp(0.0, 1.0) * 100.0,
+                                                                    s.y.clamp(0.0, 1.0) * 100.0,
+                                                                    s.width.clamp(0.005, 1.0) * 100.0,
+                                                                    s.height.clamp(0.008, 1.0) * 100.0,
+                                                                );
+                                                                let tip = format!("{} ({:.0}%)", s.text, s.confidence_pct);
+                                                                view! { <div style=style_str title=tip /> }
+                                                            })
+                                                            .collect_view()
+                                                    }}
+                                                </Show>
+
                                                 // Document-wide comment & drawing markers with bidirectional focus
                                                 <div class="pdf-annot-layer">
                                                     {move || {
@@ -8941,11 +10236,12 @@ pub fn DocumentStudio(
                                                                 } else {
                                                                     annot.subtype.clone()
                                                                 };
-                                                                // Highlights/underlines/strikeouts are painted into the page content;
-                                                                // their marker box must not swallow text-selection drags.
+                                                                // Highlights/underlines/strikeouts are painted into the page content, and
+                                                                // handwriting can span the page: their marker box must not swallow
+                                                                // text-selection drags.
                                                                 let passive = matches!(
                                                                     annot.subtype.as_str(),
-                                                                    "Highlight" | "Underline" | "StrikeOut"
+                                                                    "Highlight" | "Underline" | "StrikeOut" | "Ink"
                                                                 );
                                                                 let style_str = format!(
                                                                     "left:{:.3}%;top:{:.3}%;width:{:.3}%;height:{:.3}%;",
@@ -9096,6 +10392,7 @@ pub fn DocumentStudio(
                                     Some(RightDrawerTab::Forms) => i18n.t("studio.drawer.forms", "PDF Form Fields"),
                                     Some(RightDrawerTab::Signatures) => i18n.t("studio.drawer.signatures", "Signatures"),
                                     Some(RightDrawerTab::Preflight) => i18n.t("studio.drawer.preflight", "Preflight Audit"),
+                                    Some(RightDrawerTab::Measure) => i18n.t("studio.drawer.measure", "Measure (2D)"),
                                     Some(RightDrawerTab::Metadata) => i18n.t("studio.drawer.metadata", "Document Info"),
                                     Some(RightDrawerTab::Summary) => i18n.t("studio.drawer.summary", "Summary"),
                                     Some(RightDrawerTab::Text) => i18n.t("studio.drawer.text", "Extracted Text"),
@@ -9501,7 +10798,7 @@ pub fn DocumentStudio(
                             }.into_any(),
 
                             Some(RightDrawerTab::Forms) => view! {
-                                <div style="padding:12px;overflow-y:auto;display:flex;flex-direction:column;gap:10px">
+                                <div style="padding:12px;overflow-y:auto;display:flex;flex-direction:column;gap:12px">
                                     {move || match form_fields.get() {
                                         None => view! {
                                             <p style="color:var(--text-muted);font-size:12px">{move || i18n.t("studio.forms.scanning", "Scanning AcroForm fields…")}</p>
@@ -9557,6 +10854,194 @@ pub fn DocumentStudio(
                                             </>
                                         }.into_any(),
                                     }}
+
+                                    <button
+                                        type="button"
+                                        class="btn btn-sm"
+                                        disabled=move || busy.get()
+                                        on:click=handle_flatten_forms
+                                    >
+                                        {svg_icon(IC_LAYERS, 13, "currentColor")}
+                                        " " {move || i18n.t("studio.forms.flatten_btn", "Flatten Forms & Markups")}
+                                    </button>
+
+                                    <div style="border-top:1px solid var(--border-subtle);padding-top:12px;display:flex;flex-direction:column;gap:8px">
+                                        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                                            <strong style="font-size:12px">{move || i18n.t("studio.forms.designer_title", "Add Form Field")}</strong>
+                                            <span class="all-tools-category-count">
+                                                {move || i18n.tf("common.page_n_colon", "Page {page}:", &[("page", &current_source_page.get().to_string())])}
+                                            </span>
+                                        </div>
+
+                                        <div>
+                                            <label style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:3px">
+                                                {move || i18n.t("studio.forms.field_name", "Field name")}
+                                            </label>
+                                            <input
+                                                type="text"
+                                                class="input"
+                                                placeholder="full_name"
+                                                prop:value=move || new_field_name.get()
+                                                on:input=move |ev| set_new_field_name.set(event_target_value(&ev))
+                                            />
+                                        </div>
+
+                                        <div>
+                                            <label style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:3px">
+                                                {move || i18n.t("studio.forms.field_type", "Field type")}
+                                            </label>
+                                            <select
+                                                class="select"
+                                                style="width:100%"
+                                                prop:value=move || new_field_kind.get()
+                                                on:change=move |ev| {
+                                                    let v = event_target_value(&ev);
+                                                    if v == "checkbox" || v == "radio" {
+                                                        set_new_field_w.set(4.0);
+                                                        set_new_field_h.set(3.0);
+                                                    } else {
+                                                        set_new_field_w.set(36.0);
+                                                        set_new_field_h.set(5.0);
+                                                    }
+                                                    set_new_field_kind.set(v);
+                                                }
+                                            >
+                                                <option value="text">{move || i18n.t("studio.forms.kind_text", "Text box")}</option>
+                                                <option value="checkbox">{move || i18n.t("studio.forms.kind_checkbox", "Checkbox")}</option>
+                                                <option value="radio">{move || i18n.t("studio.forms.kind_radio", "Radio button")}</option>
+                                                <option value="dropdown">{move || i18n.t("studio.forms.kind_dropdown", "Dropdown")}</option>
+                                            </select>
+                                        </div>
+
+                                        <div>
+                                            <label style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:3px">
+                                                {move || i18n.t("studio.forms.default_value", "Default value")}
+                                            </label>
+                                            <input
+                                                type="text"
+                                                class="input"
+                                                prop:value=move || new_field_default.get()
+                                                on:input=move |ev| set_new_field_default.set(event_target_value(&ev))
+                                            />
+                                        </div>
+
+                                        <Show when=move || matches!(new_field_kind.get().as_str(), "dropdown" | "radio")>
+                                            <div>
+                                                <label style="font-size:11px;color:var(--text-muted);display:block;margin-bottom:3px">
+                                                    {move || i18n.t("studio.forms.options_csv", "Options (comma-separated)")}
+                                                </label>
+                                                <input
+                                                    type="text"
+                                                    class="input"
+                                                    placeholder="Option A, Option B, Option C"
+                                                    prop:value=move || new_field_options.get()
+                                                    on:input=move |ev| set_new_field_options.set(event_target_value(&ev))
+                                                />
+                                            </div>
+                                        </Show>
+
+                                        <div style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px">
+                                            <label style="font-size:10.5px;color:var(--text-muted)">
+                                                "X%"
+                                                <input
+                                                    type="number"
+                                                    min="0"
+                                                    max="95"
+                                                    step="1"
+                                                    class="input"
+                                                    style="padding:4px 5px;font-size:11.5px"
+                                                    prop:value=move || format!("{:.0}", new_field_x.get())
+                                                    on:input=move |ev| {
+                                                        if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                                            set_new_field_x.set(v.clamp(0.0, 95.0));
+                                                        }
+                                                    }
+                                                />
+                                            </label>
+                                            <label style="font-size:10.5px;color:var(--text-muted)">
+                                                "Y%"
+                                                <input
+                                                    type="number"
+                                                    min="0"
+                                                    max="95"
+                                                    step="1"
+                                                    class="input"
+                                                    style="padding:4px 5px;font-size:11.5px"
+                                                    prop:value=move || format!("{:.0}", new_field_y.get())
+                                                    on:input=move |ev| {
+                                                        if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                                            set_new_field_y.set(v.clamp(0.0, 95.0));
+                                                        }
+                                                    }
+                                                />
+                                            </label>
+                                            <label style="font-size:10.5px;color:var(--text-muted)">
+                                                "W%"
+                                                <input
+                                                    type="number"
+                                                    min="2"
+                                                    max="100"
+                                                    step="1"
+                                                    class="input"
+                                                    style="padding:4px 5px;font-size:11.5px"
+                                                    prop:value=move || format!("{:.0}", new_field_w.get())
+                                                    on:input=move |ev| {
+                                                        if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                                            set_new_field_w.set(v.clamp(2.0, 100.0));
+                                                        }
+                                                    }
+                                                />
+                                            </label>
+                                            <label style="font-size:10.5px;color:var(--text-muted)">
+                                                "H%"
+                                                <input
+                                                    type="number"
+                                                    min="2"
+                                                    max="100"
+                                                    step="1"
+                                                    class="input"
+                                                    style="padding:4px 5px;font-size:11.5px"
+                                                    prop:value=move || format!("{:.0}", new_field_h.get())
+                                                    on:input=move |ev| {
+                                                        if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                                            set_new_field_h.set(v.clamp(2.0, 100.0));
+                                                        }
+                                                    }
+                                                />
+                                            </label>
+                                        </div>
+
+                                        <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:11.5px;color:var(--text-muted)">
+                                            <Show when=move || new_field_kind.get() == "text">
+                                                <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer">
+                                                    <input
+                                                        type="checkbox"
+                                                        prop:checked=move || new_field_multiline.get()
+                                                        on:change=move |ev| set_new_field_multiline.set(event_target_checked(&ev))
+                                                    />
+                                                    <span>{move || i18n.t("studio.forms.multiline", "Multiline")}</span>
+                                                </label>
+                                            </Show>
+                                            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer">
+                                                <input
+                                                    type="checkbox"
+                                                    prop:checked=move || new_field_readonly.get()
+                                                    on:change=move |ev| set_new_field_readonly.set(event_target_checked(&ev))
+                                                />
+                                                <span>{move || i18n.t("studio.forms.read_only", "Read-only")}</span>
+                                            </label>
+                                        </div>
+
+                                        <button
+                                            type="button"
+                                            class="btn btn-primary"
+                                            disabled=move || busy.get() || new_field_name.get().trim().is_empty()
+                                            on:click=handle_add_form_field
+                                        >
+                                            {svg_icon(IC_PLUS, 13, "currentColor")}
+                                            " " {move || i18n.t("studio.forms.add_field_btn", "Add Field")}
+                                        </button>
+                                    </div>
                                 </div>
                             }.into_any(),
 
@@ -9680,6 +11165,123 @@ pub fn DocumentStudio(
                                 </div>
                             }.into_any(),
 
+                            Some(RightDrawerTab::Measure) => view! {
+                                <div style="padding:12px;overflow-y:auto;display:flex;flex-direction:column;gap:10px;font-size:12px">
+                                    <div style="display:flex;justify-content:space-between;align-items:center">
+                                        <strong>{move || i18n.t("studio.measure.title", "2D Engineering Measure")}</strong>
+                                        <span class="all-tools-category-count">
+                                            {move || i18n.tf("common.page_n_colon", "Page {page}:", &[("page", &current_source_page.get().to_string())])}
+                                        </span>
+                                    </div>
+                                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
+                                        <label style="font-size:11px;color:var(--text-muted)">
+                                            {move || i18n.t("studio.measure.kind", "Type")}
+                                            <select class="select" style="width:100%" prop:value=move || meas_kind.get() on:change=move |ev| set_meas_kind.set(event_target_value(&ev))>
+                                                <option value="distance">{move || i18n.t("studio.measure.distance", "Distance")}</option>
+                                                <option value="perimeter">{move || i18n.t("studio.measure.perimeter", "Perimeter")}</option>
+                                                <option value="area">{move || i18n.t("studio.measure.area", "Area")}</option>
+                                            </select>
+                                        </label>
+                                        <label style="font-size:11px;color:var(--text-muted)">
+                                            {move || i18n.t("settings.measure_unit", "Default display unit")}
+                                            <select class="select" style="width:100%" prop:value=move || meas_unit.get() on:change=move |ev| set_meas_unit.set(event_target_value(&ev))>
+                                                <option value="mm">"mm"</option>
+                                                <option value="cm">"cm"</option>
+                                                <option value="m">"m"</option>
+                                                <option value="in">"in"</option>
+                                                <option value="ft">"ft"</option>
+                                                <option value="pt">"pt"</option>
+                                            </select>
+                                        </label>
+                                    </div>
+                                    <label style="font-size:11px;color:var(--text-muted)">
+                                        {move || i18n.t("settings.measure_scale", "Default drawing scale")}
+                                        <select class="select" style="width:100%" prop:value=move || meas_scale.get() on:change=move |ev| set_meas_scale.set(event_target_value(&ev))>
+                                            <option value="1:1">"1:1"</option>
+                                            <option value="1:10">"1:10"</option>
+                                            <option value="1:25">"1:25"</option>
+                                            <option value="1:50">"1:50"</option>
+                                            <option value="1:100">"1:100"</option>
+                                            <option value="1:200">"1:200"</option>
+                                        </select>
+                                    </label>
+                                    <div style="display:flex;flex-direction:column;gap:5px">
+                                        {move || {
+                                            let pts = meas_points.get();
+                                            pts.into_iter().enumerate().map(|(idx, (px, py))| {
+                                                view! {
+                                                    <div style="display:grid;grid-template-columns:28px 1fr 1fr auto;gap:5px;align-items:center">
+                                                        <span style="font-size:11px;color:var(--text-muted)">{format!("P{}", idx + 1)}</span>
+                                                        <input type="number" min="0" max="100" step="1" class="input" style="padding:3px 5px;font-size:11px"
+                                                            prop:value=format!("{px:.0}")
+                                                            on:input=move |ev| {
+                                                                if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                                                    set_meas_points.update(|list| {
+                                                                        if let Some(p) = list.get_mut(idx) { p.0 = v.clamp(0.0, 100.0); }
+                                                                    });
+                                                                }
+                                                            }
+                                                        />
+                                                        <input type="number" min="0" max="100" step="1" class="input" style="padding:3px 5px;font-size:11px"
+                                                            prop:value=format!("{py:.0}")
+                                                            on:input=move |ev| {
+                                                                if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                                                    set_meas_points.update(|list| {
+                                                                        if let Some(p) = list.get_mut(idx) { p.1 = v.clamp(0.0, 100.0); }
+                                                                    });
+                                                                }
+                                                            }
+                                                        />
+                                                        <button type="button" class="mini-btn danger" on:click=move |_| {
+                                                            set_meas_points.update(|list| {
+                                                                if list.len() > 2 { list.remove(idx); }
+                                                            });
+                                                        }>
+                                                            {svg_icon(IC_X, 12, "currentColor")}
+                                                        </button>
+                                                    </div>
+                                                }
+                                            }).collect_view()
+                                        }}
+                                        <div style="display:flex;gap:6px">
+                                            <button type="button" class="btn btn-sm" on:click=move |_| {
+                                                set_meas_points.update(|list| {
+                                                    if list.len() < 12 { list.push((60.0, 60.0)); }
+                                                });
+                                            }>
+                                                {svg_icon(IC_PLUS, 12, "currentColor")}
+                                                " " {move || i18n.t("studio.measure.add_point", "Add Point")}
+                                            </button>
+                                            <button type="button" class="btn btn-sm" on:click=move |_| {
+                                                set_meas_points.set(vec![(20.0, 30.0), (60.0, 30.0)]);
+                                            }>
+                                                {move || i18n.t("settings.reset_btn", "Reset")}
+                                            </button>
+                                        </div>
+                                    </div>
+                                    <div style="padding:10px;border:1px solid var(--border-subtle);border-radius:8px;background:var(--bg-card);text-align:center">
+                                        <div style="font-size:11px;color:var(--text-muted)">{move || i18n.t("studio.measure.result", "Live Measurement")}</div>
+                                        <div style=move || format!("font-size:18px;font-weight:750;margin-top:2px;color:{}", home_prefs.get().measure_color)>
+                                            {move || {
+                                                let pg = current_source_page.get();
+                                                let (pw, ph) = tab.with(|t| {
+                                                    t.meta.pages.iter().find(|p| p.page_number == pg).map(|p| (p.width_pt, p.height_pt))
+                                                }).unwrap_or((612.0, 792.0));
+                                                compute_live_measurement(
+                                                    pw, ph, &meas_kind.get(), &meas_points.get(), &meas_unit.get(), &meas_scale.get(), home_prefs.get().measure_precision,
+                                                )
+                                                .map(|(_, s)| s)
+                                                .unwrap_or_else(|| "-".to_string())
+                                            }}
+                                        </div>
+                                    </div>
+                                    <button type="button" class="btn btn-primary" disabled=move || busy.get() on:click=handle_bake_measurement>
+                                        {svg_icon(IC_CHECK, 13, "currentColor")}
+                                        " " {move || i18n.t("studio.measure.bake", "Bake Measurement onto PDF")}
+                                    </button>
+                                </div>
+                            }.into_any(),
+
                             Some(RightDrawerTab::Summary) => view! {
                                 <div style="padding:12px;display:flex;flex-direction:column;gap:10px;overflow-y:auto">
                                     {move || match summary.get() {
@@ -9763,7 +11365,9 @@ pub fn DocumentStudio(
                                         class="btn btn-primary"
                                         disabled=move || busy.get()
                                         on:click=move |_| {
-                                            let path = tab.with_untracked(|t| t.meta.file_path.clone());
+                                            let (src_tab_id, path) = tab.with_untracked(|t| {
+                                                (t.id.clone(), t.meta.file_path.clone())
+                                            });
                                             let t_val = meta_title.get_untracked();
                                             let a_val = meta_author.get_untracked();
                                             let s_val = meta_subject.get_untracked();
@@ -9782,10 +11386,12 @@ pub fn DocumentStudio(
                                                         )
                                                         .await
                                                         {
-                                                            Ok(()) => on_apply_edit.run((
-                                                                out,
-                                                                i18n.t("studio.status.props_updated", "Updated Document Properties"),
-                                                            )),
+                                                            Ok(()) => on_apply_edit.run(AppliedEdit {
+                                                                tab_id: src_tab_id,
+                                                                source_path: path,
+                                                                new_path: out,
+                                                                label: i18n.t("studio.status.props_updated", "Updated Document Properties"),
+                                                            }),
                                                             Err(err) => on_status.run((StatusKind::Err, err)),
                                                         }
                                                     }
@@ -9933,6 +11539,14 @@ pub fn DocumentStudio(
                         </button>
                         <button
                             type="button"
+                            class=move || if right_tab.get() == Some(RightDrawerTab::Measure) { "rail-btn active" } else { "rail-btn" }
+                            title=move || i18n.t("studio.drawer.measure", "Measure (2D)")
+                            on:click=move |_| set_right_tab.update(|t| *t = if *t == Some(RightDrawerTab::Measure) { None } else { Some(RightDrawerTab::Measure) })
+                        >
+                            {svg_icon(IC_CROP, 16, "currentColor")}
+                        </button>
+                        <button
+                            type="button"
                             class=move || if right_tab.get() == Some(RightDrawerTab::Metadata) { "rail-btn active" } else { "rail-btn" }
                             title=move || i18n.t("studio.rail.properties", "Document Properties")
                             on:click=move |_| set_right_tab.update(|t| *t = if *t == Some(RightDrawerTab::Metadata) { None } else { Some(RightDrawerTab::Metadata) })
@@ -10025,8 +11639,11 @@ pub fn DocumentStudio(
                             type="button"
                             class="rail-btn"
                             on:click=move |_| {
-                                let snapped = (visual_zoom.get_untracked() * 10.0).round() / 10.0;
-                                apply_anchored_zoom(snapped + 0.10, None, false);
+                                let step = (home_prefs.get_untracked().zoom_step_pct.clamp(5, 25)
+                                    as f32)
+                                    / 100.0;
+                                let snapped = (visual_zoom.get_untracked() / step).round() * step;
+                                apply_anchored_zoom(snapped + step, None, false);
                             }
                             title=move || i18n.t("studio.rail.zoom_in", "Zoom in +10% (Ctrl+= or Ctrl+Scroll Up)")
                         >
@@ -10045,8 +11662,11 @@ pub fn DocumentStudio(
                             type="button"
                             class="rail-btn"
                             on:click=move |_| {
-                                let snapped = (visual_zoom.get_untracked() * 10.0).round() / 10.0;
-                                apply_anchored_zoom(snapped - 0.10, None, false);
+                                let step = (home_prefs.get_untracked().zoom_step_pct.clamp(5, 25)
+                                    as f32)
+                                    / 100.0;
+                                let snapped = (visual_zoom.get_untracked() / step).round() * step;
+                                apply_anchored_zoom(snapped - step, None, false);
                             }
                             title=move || i18n.t("studio.rail.zoom_out", "Zoom out -10% (Ctrl+- or Ctrl+Scroll Down)")
                         >
@@ -10099,21 +11719,26 @@ pub fn DocumentStudio(
             // Insert Pages from Files dialog (above the organize grid)
             <Show when=move || insert_dialog_open.get()>
                 <InsertPagesDialog
+                    base_tab_id=Signal::derive(move || tab.with(|t| t.id.clone()))
                     base_path=Signal::derive(move || tab.with(|t| t.meta.file_path.clone()))
                     total_pages=Signal::derive(move || tab.with(|t| t.meta.page_count))
                     initial_after_page=insert_initial_after.get_untracked()
                     busy_mirror=insert_dialog_busy
-                    on_done=Callback::new(move |(out, count): (String, u32)| {
-                        set_insert_dialog_open.set(false);
-                        on_apply_edit.run((
-                            out,
-                            i18n.tf(
-                                "org.insert_status_done",
-                                "Inserted {count} page(s)",
-                                &[("count", &count.to_string())],
-                            ),
-                        ));
-                    })
+                    on_done=Callback::new(
+                        move |(src_tab_id, src_path, out, count): (String, String, String, u32)| {
+                            set_insert_dialog_open.set(false);
+                            on_apply_edit.run(AppliedEdit {
+                                tab_id: src_tab_id,
+                                source_path: src_path,
+                                new_path: out,
+                                label: i18n.tf(
+                                    "org.insert_status_done",
+                                    "Inserted {count} page(s)",
+                                    &[("count", &count.to_string())],
+                                ),
+                            });
+                        },
+                    )
                     on_close=Callback::new(move |_| set_insert_dialog_open.set(false))
                 />
             </Show>
@@ -11322,5 +12947,413 @@ mod bookmark_and_redact_ui_tests {
         assert_eq!(super::normalize_comment_icon_style("PIN"), "pin");
         assert_eq!(super::normalize_comment_icon_style("star"), "star");
         assert_eq!(super::normalize_comment_icon_style("unknown"), "badge");
+    }
+}
+
+#[cfg(test)]
+mod freehand_draw_tests {
+    use super::*;
+
+    #[test]
+    fn pen_draws_and_fingers_scroll_once_a_pen_was_used() {
+        let classify = |kind, used, active| classify_draw_pointer(kind, 0, 1, false, used, active);
+        assert_eq!(classify("pen", false, false), DrawPointer::Draw);
+        assert_eq!(classify("pen", true, true), DrawPointer::Draw);
+        assert_eq!(classify("touch", false, false), DrawPointer::Draw);
+        assert_eq!(classify("touch", true, false), DrawPointer::Pan);
+        assert_eq!(classify("touch", true, true), DrawPointer::Ignore);
+    }
+
+    #[test]
+    fn only_the_left_mouse_button_draws() {
+        let classify =
+            |button, buttons| classify_draw_pointer("mouse", button, buttons, false, true, true);
+        assert_eq!(classify(0, 1), DrawPointer::Draw);
+        assert_eq!(classify(2, 2), DrawPointer::Ignore);
+    }
+
+    #[test]
+    fn a_pen_erases_with_its_other_end_and_its_side_button() {
+        let classify =
+            |button, buttons| classify_draw_pointer("pen", button, buttons, false, true, true);
+        assert_eq!(classify(5, 32), DrawPointer::Erase);
+        assert_eq!(classify(2, 2), DrawPointer::Erase);
+        // Side button pressed first, tip down afterwards.
+        assert_eq!(classify(0, 3), DrawPointer::Erase);
+    }
+
+    #[test]
+    fn the_selected_eraser_applies_to_every_drawing_device() {
+        let classify = |kind, used| classify_draw_pointer(kind, 0, 1, true, used, false);
+        assert_eq!(classify("pen", true), DrawPointer::Erase);
+        assert_eq!(classify("mouse", true), DrawPointer::Erase);
+        assert_eq!(classify("touch", false), DrawPointer::Erase);
+        assert_eq!(classify("touch", true), DrawPointer::Pan);
+    }
+
+    #[test]
+    fn a_finger_scrolls_by_its_way_and_keeps_its_speed() {
+        let mut pan = FingerPan {
+            pointer_id: 1,
+            x: 100.0,
+            y: 500.0,
+            time: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+        };
+        for i in 1..=20 {
+            let (dx, dy) = pan.move_to(100.0, 500.0 - 8.0 * f64::from(i), 8.0 * f64::from(i));
+            assert!(dx.abs() < 1e-9 && (dy - 8.0).abs() < 1e-9);
+        }
+        assert!((pan.vy - 1.0).abs() < 0.01);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_designer_form_field(
+    page_number: u32,
+    name: &str,
+    kind_str: &str,
+    default_val: &str,
+    options_csv: &str,
+    x_pct: f32,
+    y_pct: f32,
+    w_pct: f32,
+    h_pct: f32,
+    multiline: bool,
+    read_only: bool,
+) -> Result<tauri_api::NewFormField, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Form field name cannot be empty.".to_string());
+    }
+    let kind = match kind_str.trim().to_ascii_lowercase().as_str() {
+        "checkbox" => tauri_api::FormFieldKind::Checkbox,
+        "radio" => tauri_api::FormFieldKind::Radio,
+        "dropdown" => tauri_api::FormFieldKind::Dropdown,
+        _ => tauri_api::FormFieldKind::Text,
+    };
+    let x = (x_pct / 100.0).clamp(0.0, 0.95);
+    let y = (y_pct / 100.0).clamp(0.0, 0.95);
+    let width = (w_pct / 100.0).clamp(0.02, 1.0 - x);
+    let height = (h_pct / 100.0).clamp(0.02, 1.0 - y);
+    let mut options = Vec::new();
+    if matches!(
+        kind,
+        tauri_api::FormFieldKind::Dropdown | tauri_api::FormFieldKind::Radio
+    ) {
+        for raw in options_csv.split(',') {
+            let opt = raw.trim();
+            if !opt.is_empty() && !options.iter().any(|e| e == opt) {
+                options.push(opt.to_string());
+            }
+        }
+    }
+    let default_trimmed = default_val.trim();
+    Ok(tauri_api::NewFormField {
+        page_number: page_number.max(1),
+        name: trimmed.to_string(),
+        kind,
+        rect: NormalizedRect {
+            x,
+            y,
+            width,
+            height,
+        },
+        default_value: (!default_trimmed.is_empty()).then(|| default_trimmed.to_string()),
+        options,
+        multiline: kind == tauri_api::FormFieldKind::Text && multiline,
+        read_only,
+        font_size: None,
+    })
+}
+
+#[cfg(test)]
+mod form_designer_tests {
+    use super::build_designer_form_field;
+    use crate::tauri_api::FormFieldKind;
+
+    #[test]
+    fn builds_text_and_dropdown_fields_with_clamping_and_dedupe() {
+        let txt = build_designer_form_field(
+            2,
+            " full_name ",
+            "text",
+            "Alice",
+            "",
+            90.0,
+            92.0,
+            40.0,
+            20.0,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(txt.page_number, 2);
+        assert_eq!(txt.name, "full_name");
+        assert_eq!(txt.kind, FormFieldKind::Text);
+        assert!(txt.multiline);
+        assert_eq!(txt.default_value.as_deref(), Some("Alice"));
+        assert!((txt.rect.x + txt.rect.width - 1.0).abs() < 1e-5);
+        assert!((txt.rect.y + txt.rect.height - 1.0).abs() < 1e-5);
+
+        let dd = build_designer_form_field(
+            1,
+            "role",
+            "dropdown",
+            "Admin",
+            "Admin, User, Admin, , Guest",
+            10.0,
+            20.0,
+            30.0,
+            5.0,
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(dd.kind, FormFieldKind::Dropdown);
+        assert!(!dd.multiline);
+        assert!(dd.read_only);
+        assert_eq!(dd.options, vec!["Admin", "User", "Guest"]);
+
+        assert!(
+            build_designer_form_field(
+                1, "   ", "text", "", "", 10.0, 10.0, 20.0, 5.0, false, false
+            )
+            .is_err()
+        );
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct OcrSuspectBox {
+    page: u32,
+    text: String,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    confidence_pct: f32,
+}
+
+fn normalize_ocr_conf_pct(raw: f32) -> f32 {
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    let scaled = if raw <= 1.0 { raw * 100.0 } else { raw };
+    scaled.clamp(0.0, 100.0)
+}
+
+fn collect_ocr_suspects(
+    pages: &[tauri_api::OcrPageResult],
+    min_conf_pct: f32,
+) -> (usize, Option<f32>, Vec<OcrSuspectBox>) {
+    let threshold = if min_conf_pct.is_finite() {
+        min_conf_pct.clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let mut scored = 0usize;
+    let mut sum = 0.0_f64;
+    let mut suspects = Vec::new();
+    for page in pages {
+        for word in &page.words {
+            let Some(raw) = word.confidence else {
+                continue;
+            };
+            let pct = normalize_ocr_conf_pct(raw);
+            scored += 1;
+            sum += f64::from(pct);
+            if pct < threshold {
+                suspects.push(OcrSuspectBox {
+                    page: page.page,
+                    text: word.text.clone(),
+                    x: word.x,
+                    y: word.y,
+                    width: word.width,
+                    height: word.height,
+                    confidence_pct: pct,
+                });
+            }
+        }
+    }
+    suspects.sort_by(|a, b| {
+        a.confidence_pct
+            .total_cmp(&b.confidence_pct)
+            .then_with(|| a.page.cmp(&b.page))
+    });
+    let avg = (scored > 0).then(|| (sum / scored as f64) as f32);
+    (scored, avg, suspects)
+}
+
+#[cfg(test)]
+mod ocr_suspect_ui_tests {
+    use super::collect_ocr_suspects;
+    use crate::tauri_api::{OcrPageResult, OcrWord};
+
+    #[test]
+    fn normalizes_ppocr_and_tesseract_confidence_and_sorts_lowest_first() {
+        let pages = vec![OcrPageResult {
+            page: 2,
+            word_count: 3,
+            text: "alpha beta gamma".to_string(),
+            words: vec![
+                OcrWord {
+                    text: "alpha".to_string(),
+                    x: 0.1,
+                    y: 0.1,
+                    width: 0.1,
+                    height: 0.03,
+                    confidence: Some(0.95),
+                },
+                OcrWord {
+                    text: "beta".to_string(),
+                    x: 0.2,
+                    y: 0.1,
+                    width: 0.1,
+                    height: 0.03,
+                    confidence: Some(62.0),
+                },
+                OcrWord {
+                    text: "gamma".to_string(),
+                    x: 0.3,
+                    y: 0.1,
+                    width: 0.1,
+                    height: 0.03,
+                    confidence: Some(0.45),
+                },
+                OcrWord {
+                    text: "unscored".to_string(),
+                    x: 0.4,
+                    y: 0.1,
+                    width: 0.1,
+                    height: 0.03,
+                    confidence: None,
+                },
+            ],
+        }];
+        let (scored, avg, suspects) = collect_ocr_suspects(&pages, 75.0);
+        assert_eq!(scored, 3);
+        assert!((avg.unwrap() - ((95.0 + 62.0 + 45.0) / 3.0)).abs() < 0.1);
+        assert_eq!(suspects.len(), 2);
+        assert_eq!(suspects[0].text, "gamma");
+        assert_eq!(suspects[1].text, "beta");
+    }
+}
+
+fn measure_units_per_pt(unit: &str) -> f64 {
+    match unit {
+        "pt" => 1.0,
+        "in" => 1.0 / 72.0,
+        "cm" => 2.54 / 72.0,
+        "m" => 0.0254 / 72.0,
+        "ft" => 1.0 / (72.0 * 12.0),
+        _ => 25.4 / 72.0,
+    }
+}
+
+fn parse_scale_factor(ratio: &str) -> f64 {
+    ratio
+        .split_once(':')
+        .and_then(|(a, b)| {
+            let num: f64 = a.trim().parse().ok()?;
+            let den: f64 = b.trim().parse().ok()?;
+            (num > 0.0 && den > 0.0).then_some(den / num)
+        })
+        .unwrap_or(1.0)
+}
+
+fn compute_live_measurement(
+    page_w_pt: f32,
+    page_h_pt: f32,
+    kind: &str,
+    points_pct: &[(f32, f32)],
+    unit: &str,
+    scale_ratio: &str,
+    precision: u32,
+) -> Option<(f64, String)> {
+    let min_pts = if kind == "distance" { 2 } else { 3 };
+    if points_pct.len() < min_pts {
+        return None;
+    }
+    let pts: Vec<(f64, f64)> = points_pct
+        .iter()
+        .map(|(x, y)| {
+            (
+                f64::from(*x / 100.0) * f64::from(page_w_pt),
+                f64::from(*y / 100.0) * f64::from(page_h_pt),
+            )
+        })
+        .collect();
+    let scale = measure_units_per_pt(unit) * parse_scale_factor(scale_ratio);
+    let prec = precision.min(4) as usize;
+    let seg = |a: (f64, f64), b: (f64, f64)| (b.0 - a.0).hypot(b.1 - a.1);
+    match kind {
+        "perimeter" => {
+            let mut sum: f64 = pts.windows(2).map(|w| seg(w[0], w[1])).sum();
+            sum += seg(pts[pts.len() - 1], pts[0]);
+            let val = sum * scale;
+            Some((val, format!("{val:.prec$} {unit}")))
+        }
+        "area" => {
+            let mut twice = 0.0;
+            for i in 0..pts.len() {
+                let a = pts[i];
+                let b = pts[(i + 1) % pts.len()];
+                twice += a.0 * b.1 - b.0 * a.1;
+            }
+            let val = twice.abs() * 0.5 * scale * scale;
+            Some((val, format!("{val:.prec$} {unit}^2")))
+        }
+        _ => {
+            let val = seg(pts[0], pts[1]) * scale;
+            Some((val, format!("{val:.prec$} {unit}")))
+        }
+    }
+}
+
+#[cfg(test)]
+mod measure_ui_tests {
+    use super::compute_live_measurement;
+
+    #[test]
+    fn computes_distance_perimeter_area_and_scale() {
+        let (_, d) = compute_live_measurement(
+            72.0,
+            72.0,
+            "distance",
+            &[(0.0, 0.0), (100.0, 0.0)],
+            "in",
+            "1:1",
+            2,
+        )
+        .unwrap();
+        assert_eq!(d, "1.00 in");
+
+        let (v, s) = compute_live_measurement(
+            72.0,
+            72.0,
+            "distance",
+            &[(0.0, 0.0), (100.0, 0.0)],
+            "in",
+            "1:50",
+            1,
+        )
+        .unwrap();
+        assert!((v - 50.0).abs() < 1e-6);
+        assert_eq!(s, "50.0 in");
+
+        let (area, a_s) = compute_live_measurement(
+            72.0,
+            72.0,
+            "area",
+            &[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)],
+            "in",
+            "1:1",
+            2,
+        )
+        .unwrap();
+        assert!((area - 1.0).abs() < 1e-6);
+        assert_eq!(a_s, "1.00 in^2");
     }
 }

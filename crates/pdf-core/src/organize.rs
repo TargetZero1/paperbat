@@ -1216,12 +1216,54 @@ pub fn reorder_and_transform(
     }
 
     // Clone page dictionaries into fresh IDs so duplicates and different rotations work cleanly
+    let catalog_id = doc.trailer.get(b"Root")?.as_reference()?;
+    let old_pages_root = doc
+        .get_dictionary(catalog_id)
+        .ok()
+        .and_then(|d| d.get(b"Pages").ok())
+        .and_then(|o| o.as_reference().ok());
+    let old_page_ids: HashSet<ObjectId> = source_pages.values().copied().collect();
+    let mut page_remap: HashMap<ObjectId, ObjectId> = HashMap::new();
+
     let pages_root_id = doc.new_object_id();
     let mut new_kids = Vec::with_capacity(transforms.len());
+    let mut used_content_ids: HashSet<ObjectId> = HashSet::new();
 
     for t in transforms {
         let orig_id = source_pages[&t.source_page];
         let mut dict = standalone_page(&doc, orig_id)?;
+
+        // Give duplicated pages their own /Contents stream object(s) so editing
+        // one copy in place never mutates the original page.
+        match dict.get(b"Contents").ok().cloned() {
+            Some(Object::Reference(cid)) => {
+                if !used_content_ids.insert(cid)
+                    && let Ok(cloned) = doc.get_object(cid).cloned()
+                {
+                    let new_cid = doc.add_object(cloned);
+                    dict.set("Contents", Object::Reference(new_cid));
+                }
+            }
+            Some(Object::Array(items)) => {
+                let mut changed = false;
+                let mut new_items = Vec::with_capacity(items.len());
+                for item in items {
+                    if let Object::Reference(cid) = item
+                        && !used_content_ids.insert(cid)
+                        && let Ok(cloned) = doc.get_object(cid).cloned()
+                    {
+                        new_items.push(Object::Reference(doc.add_object(cloned)));
+                        changed = true;
+                    } else {
+                        new_items.push(item);
+                    }
+                }
+                if changed {
+                    dict.set("Contents", Object::Array(new_items));
+                }
+            }
+            _ => {}
+        }
 
         let current_rot = dict
             .get(b"Rotate")
@@ -1237,6 +1279,7 @@ pub fn reorder_and_transform(
 
         dict.set("Parent", pages_root_id);
         let new_page_id = doc.add_object(Object::Dictionary(dict));
+        page_remap.entry(orig_id).or_insert(new_page_id);
         new_kids.push(Object::Reference(new_page_id));
     }
 
@@ -1249,11 +1292,17 @@ pub fn reorder_and_transform(
     doc.objects
         .insert(pages_root_id, Object::Dictionary(new_pages_dict));
 
-    let catalog_id = doc.trailer.get(b"Root")?.as_reference()?;
     if let Ok(catalog_dict) = doc.get_object_mut(catalog_id).and_then(|o| o.as_dict_mut()) {
         catalog_dict.set("Pages", pages_root_id);
     }
 
+    crate::page::remap_and_drop_old_pages(
+        &mut doc,
+        old_pages_root,
+        pages_root_id,
+        &old_page_ids,
+        &page_remap,
+    );
     doc.prune_objects();
     doc.renumber_objects();
     doc.compress();
@@ -1739,6 +1788,9 @@ pub fn resize_pages(
                             ],
                         );
                     }
+                }
+                if let Ok(ad) = doc.get_object_mut(aid).and_then(Object::as_dict_mut) {
+                    crate::ink::scale_ink(ad, s, tx, ty);
                 }
             }
         }

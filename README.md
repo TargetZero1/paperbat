@@ -160,11 +160,13 @@ To confirm a download is genuine:
 
 | Group | Included tools |
 | :--- | :--- |
-| Editing and markup | Edit PDF text and images in place, Find &amp; Replace, Add Text, Sticky Notes, Highlights, Freehand Draw, Stamps, Diagonal Watermarks, Insert Image (plus `Ctrl+V` paste) |
+| Editing and markup | Edit PDF text and images in place, Move/Resize/Duplicate existing objects, Find &amp; Replace, Add Text, Sticky Notes, Highlights, Freehand Draw, Stamps, Diagonal Watermarks, Insert Image (plus `Ctrl+V` paste) |
 | Create and convert | Export to Word (`.docx`), Markdown (`.md`), HTML (`.html`), PNG/JPEG, Plain Text, Images to PDF, Scan to PDF (Windows WIA / Linux SANE), Offline OCR (with in-app Arabic-script PP-OCRv5 download), 8 localized built-in templates |
 | Organize pages | Organize Pages Grid (pointer drag reorder, 15-item right-click menu, Reverse All/Selected, Move Selected to Page, range selection, rotate, duplicate, delete, extract), Combine/Merge (preserving outlines, forms, named destinations, and metadata), Split, Split by Bookmarks, Burst, Compress (`light`, `balanced`, `extreme`), Crop margins, Insert blank page, Multi-file Insert pages from PDF/Word/image, Headers/Footers/Bates numbering |
 | Sign and protect | Draw/Type Signature Studio (`/SMask`), Photo signature cutout, PKCS#12 `.p12`/`.pfx` certificate signing and verification, AcroForm filler, AES-256 protect (with configurable permissions), Unlock, true content-stream Redaction, Sanitize metadata |
 | Review and inspect | Visual Compare (pixel diff + text diff), Print Preflight (`0` to `100` score), Print Studio (Current View vector crop, 400/600 DPI), Bookmarks viewer, Comments review panel, PDF Spaces cross-file search, Quick extractive summary |
+
+**Arrange existing objects:** In Edit PDF mode, select **Arrange objects** to move text blocks and direct, simple shapes by dragging their outlines. Select an object and drag the corner to resize it, or use **Duplicate** to create an offset copy. Embedded images can also be dragged and resized directly. These edits are applied to the PDF and are undoable. Shapes are limited to directly painted rectangles and single straight-line paths with nonzero width and height; clipping, compound paths, and content nested inside Form XObjects are not editable as independent shapes. Unsupported text blocks are not draggable in Arrange mode.
 
 <details>
 <summary><b>Keyboard shortcuts and languages</b></summary>

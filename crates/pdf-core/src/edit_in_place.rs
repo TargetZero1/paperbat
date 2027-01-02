@@ -46,6 +46,9 @@ pub struct EditableTextBlock {
     pub angle_deg: f32,
     #[serde(default)]
     pub detected_align: String,
+    /// Whether this direct text block supports non-destructive object transforms.
+    #[serde(default)]
+    pub can_transform: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +60,26 @@ pub struct EditableImageBlock {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    #[serde(default)]
+    pub can_transform: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EditableShapeBlock {
+    /// Index of the path's painting operator (not the first path segment).
+    pub op_index: usize,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditableObjectKind {
+    Image,
+    Text,
+    Shape,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +89,8 @@ pub struct PageEditableContent {
     pub page_height_pt: f32,
     pub text_blocks: Vec<EditableTextBlock>,
     pub image_blocks: Vec<EditableImageBlock>,
+    #[serde(default)]
+    pub shape_blocks: Vec<EditableShapeBlock>,
 }
 
 pub(crate) fn num_from_obj(o: &Object) -> Option<f32> {
@@ -139,6 +164,14 @@ pub(crate) fn page_rotation(doc: &Document, page_id: ObjectId) -> i32 {
     0
 }
 
+fn clamp01(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 fn pdf_rect_to_norm(
     min_x: f32,
     min_y: f32,
@@ -149,10 +182,10 @@ fn pdf_rect_to_norm(
 ) -> (f32, f32, f32, f32) {
     let w = (vb[2] - vb[0]).abs().max(1.0);
     let h = (vb[3] - vb[1]).abs().max(1.0);
-    let u0 = ((min_x - vb[0]) / w).clamp(0.0, 1.0);
-    let u1 = ((max_x - vb[0]) / w).clamp(0.0, 1.0);
-    let v0 = ((min_y - vb[1]) / h).clamp(0.0, 1.0);
-    let v1 = ((max_y - vb[1]) / h).clamp(0.0, 1.0);
+    let u0 = clamp01((min_x - vb[0]) / w);
+    let u1 = clamp01((max_x - vb[0]) / w);
+    let v0 = clamp01((min_y - vb[1]) / h);
+    let v1 = clamp01((max_y - vb[1]) / h);
 
     let (nx0, ny0, nx1, ny1) = match rotation {
         90 => (v0, u0, v1, u1),
@@ -161,10 +194,10 @@ fn pdf_rect_to_norm(
         _ => (u0, 1.0 - v1, u1, 1.0 - v0),
     };
 
-    let nx = nx0.min(nx1).clamp(0.0, 0.995);
-    let ny = ny0.min(ny1).clamp(0.0, 0.995);
-    let nw = (nx1 - nx0).abs().clamp(0.002, 1.0 - nx);
-    let nh = (ny1 - ny0).abs().clamp(0.004, 1.0 - ny);
+    let nx = clamp01(nx0.min(nx1)).clamp(0.0, 0.995);
+    let ny = clamp01(ny0.min(ny1)).clamp(0.0, 0.995);
+    let nw = clamp01((nx1 - nx0).abs()).clamp(0.002, 1.0 - nx);
+    let nh = clamp01((ny1 - ny0).abs()).clamp(0.004, 1.0 - ny);
     (nx, ny, nw, nh)
 }
 
@@ -210,6 +243,25 @@ pub(crate) fn page_resources(doc: &Document, page_id: ObjectId) -> lopdf::Dictio
     lopdf::Dictionary::new()
 }
 
+/// Resolve an actual direct image invocation in the effective page resources.
+fn direct_image_name<'a>(
+    doc: &Document,
+    resources: &lopdf::Dictionary,
+    op: &'a Operation,
+) -> Option<&'a [u8]> {
+    if op.operator != "Do" || op.operands.len() != 1 {
+        return None;
+    }
+    let name = op.operands[0].as_name().ok()?;
+    let xobjects = resolve_obj(doc, resources.get(b"XObject").ok()?)?
+        .as_dict()
+        .ok()?;
+    let image = resolve_obj(doc, xobjects.get(name).ok()?)?
+        .as_stream()
+        .ok()?;
+    (image.dict.get(b"Subtype").ok()?.as_name().ok()? == b"Image").then_some(name)
+}
+
 /// 2D affine matrix `[a, b, c, d, e, f]` matching PDF CTM / Text Matrix conventions.
 pub(crate) fn mat_mul(m1: [f32; 6], m2: [f32; 6]) -> [f32; 6] {
     [
@@ -239,6 +291,24 @@ fn mat_inv(m: [f32; 6]) -> Option<[f32; 6]> {
     let e = -(a * m[4] + c * m[5]);
     let f = -(b * m[4] + d * m[5]);
     Some([a, b, c, d, e, f])
+}
+
+fn image_bounds(matrix: [f32; 6]) -> [f32; 4] {
+    let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)];
+    let mut bounds = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for (x, y) in corners {
+        let (x, y) = mat_point(matrix, x, y);
+        bounds[0] = bounds[0].min(x);
+        bounds[1] = bounds[1].min(y);
+        bounds[2] = bounds[2].max(x);
+        bounds[3] = bounds[3].max(y);
+    }
+    bounds
 }
 
 /// Strip a 6-uppercase-letter PDF font subset prefix like `ABCDEE+TimesNewRomanPSMT`.
@@ -390,6 +460,109 @@ fn fallback_char_width_em(ch: char, family: &str, is_bold: bool) -> f32 {
     if is_bold { base * 1.04 } else { base }
 }
 
+/// Reuse the renderer's exact Standard-14 glyph metrics, including its PDF encoding
+/// and Differences mapping. The font has no program or explicit widths to resolve.
+/// Unknown or malformed encoding entries stay unsupported rather than being guessed.
+fn standard_font_widths(
+    doc: &Document,
+    font_dict: &lopdf::Dictionary,
+    base_name: &str,
+) -> Option<Vec<f32>> {
+    use hayro::hayro_interpret::InterpreterSettings;
+    use hayro::hayro_syntax::object::{Dict, FromBytes};
+    use hayro_font::{CharCode, FontCache};
+
+    if !matches!(
+        base_name,
+        "Helvetica"
+            | "Helvetica-Bold"
+            | "Helvetica-Oblique"
+            | "Helvetica-BoldOblique"
+            | "Courier"
+            | "Courier-Bold"
+            | "Courier-Oblique"
+            | "Courier-BoldOblique"
+            | "Times-Roman"
+            | "Times-Bold"
+            | "Times-Italic"
+            | "Times-BoldItalic"
+            | "Symbol"
+            | "ZapfDingbats"
+    ) {
+        return None;
+    }
+    // A Standard-14 name with a custom embedded program is not the standard font.
+    if let Some(Object::Dictionary(descriptor)) = font_dict
+        .get(b"FontDescriptor")
+        .ok()
+        .and_then(|o| resolve_obj(doc, o))
+        && [b"FontFile".as_slice(), b"FontFile2", b"FontFile3"]
+            .iter()
+            .any(|key| descriptor.has(key))
+    {
+        return None;
+    }
+    let mut font = dictionary! {
+        "Subtype" => "Type1",
+        "BaseFont" => Object::Name(base_name.as_bytes().to_vec()),
+    };
+    let supported_encoding = |name: &[u8]| {
+        matches!(
+            name,
+            b"StandardEncoding" | b"WinAnsiEncoding" | b"MacRomanEncoding" | b"MacExpertEncoding"
+        )
+    };
+    if let Ok(entry) = font_dict.get(b"Encoding") {
+        let encoding = match resolve_obj(doc, entry)? {
+            Object::Name(name) if supported_encoding(name) => Object::Name(name.clone()),
+            Object::Dictionary(dict) => {
+                let mut encoding = lopdf::Dictionary::new();
+                if let Ok(base) = dict.get(b"BaseEncoding") {
+                    let base = resolve_obj(doc, base)?;
+                    if !supported_encoding(base.as_name().ok()?) {
+                        return None;
+                    }
+                    encoding.set("BaseEncoding", base.clone());
+                }
+                if let Ok(differences) = dict.get(b"Differences") {
+                    let entries = resolve_obj(doc, differences)?.as_array().ok()?;
+                    encoding.set(
+                        "Differences",
+                        Object::Array(
+                            entries
+                                .iter()
+                                .map(|o| resolve_obj(doc, o).cloned())
+                                .collect::<Option<Vec<_>>>()?,
+                        ),
+                    );
+                }
+                Object::Dictionary(encoding)
+            }
+            _ => return None,
+        };
+        font.set("Encoding", encoding);
+    }
+    let mut bytes = Vec::new();
+    lopdf::Writer::write_object(&mut bytes, &Object::Dictionary(font)).ok()?;
+    let dict = Dict::from_bytes(&bytes)?;
+    let settings = InterpreterSettings::default();
+    let cache = FontCache::new();
+    let font = cache.font(&dict, &settings.font_resolver, &settings.cmap_resolver)?;
+    Some(
+        (0..256)
+            .map(|value| {
+                let width = font.code_advance(CharCode { value, len: 1 }).x as f32;
+                // A missing/unmapped code has no proven advance.
+                if width.is_finite() && width > 0.0 {
+                    width
+                } else {
+                    f32::NAN
+                }
+            })
+            .collect(),
+    )
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct FontMetrics {
     base_name: String,
@@ -397,6 +570,8 @@ pub(crate) struct FontMetrics {
     is_bold: bool,
     is_italic: bool,
     is_composite_2byte: bool,
+    identity_horizontal: bool,
+    simple_widths_reliable: bool,
     first_char: u16,
     simple_widths: Vec<f32>,
     cid_widths: HashMap<u16, f32>,
@@ -419,6 +594,8 @@ impl Default for FontMetrics {
             is_bold: false,
             is_italic: false,
             is_composite_2byte: false,
+            identity_horizontal: false,
+            simple_widths_reliable: false,
             first_char: 0,
             simple_widths: Vec::new(),
             cid_widths: HashMap::new(),
@@ -470,6 +647,7 @@ impl FontMetrics {
                 .and_then(|o| resolve_obj(doc, o))
                 .and_then(|o| o.as_name().ok());
             metrics.is_vertical = enc_name.is_some_and(|n| n.ends_with(b"-V"));
+            metrics.identity_horizontal = enc_name == Some(b"Identity-H");
             // Most Type0 fonts (Word, LibreOffice, Google Docs, Chrome) use 2-byte Identity-H CIDs
             metrics.is_composite_2byte =
                 !matches!(enc_name, Some(b"WinAnsiEncoding" | b"MacRomanEncoding"));
@@ -494,6 +672,10 @@ impl FontMetrics {
                     && dw > 0.0
                 {
                     metrics.default_width = Some(dw);
+                }
+
+                if metrics.identity_horizontal && metrics.default_width.is_none() {
+                    metrics.default_width = Some(1000.0);
                 }
 
                 if let Ok(w_entry) = cid_dict.get(b"W")
@@ -579,8 +761,37 @@ impl FontMetrics {
             {
                 metrics.simple_widths = w_arr
                     .iter()
-                    .map(|o| resolve_obj(doc, o).and_then(num_from_obj).unwrap_or(500.0))
+                    .map(|o| {
+                        resolve_obj(doc, o)
+                            .and_then(num_from_obj)
+                            .unwrap_or(f32::NAN)
+                    })
                     .collect();
+                metrics.simple_widths_reliable = matches!(subtype, b"Type1" | b"TrueType")
+                    && font_dict
+                        .get(b"FirstChar")
+                        .ok()
+                        .and_then(|o| resolve_obj(doc, o))
+                        .and_then(num_from_obj)
+                        .is_some()
+                    && font_dict
+                        .get(b"LastChar")
+                        .ok()
+                        .and_then(|o| resolve_obj(doc, o))
+                        .and_then(num_from_obj)
+                        .is_some_and(|last| {
+                            last == f32::from(metrics.first_char)
+                                + metrics.simple_widths.len() as f32
+                                - 1.0
+                        })
+                    && metrics.simple_widths.iter().all(|w| w.is_finite());
+            } else if subtype == b"Type1"
+                && let Some(widths) = standard_font_widths(doc, font_dict, &raw_base_name)
+            {
+                metrics.first_char = 0;
+                metrics.simple_widths = widths;
+                metrics.simple_widths_reliable = true;
+                metrics.default_width = None;
             }
         }
 
@@ -638,21 +849,76 @@ impl FontMetrics {
         }
         // Only fall back to /DW if it is realistic for this character (avoid applying CJK 1000-em /DW to ASCII)
         self.default_width
-            .filter(|&dw| !decoded_ch.is_ascii() || dw < 950.0)
+            .filter(|&dw| self.identity_horizontal || !decoded_ch.is_ascii() || dw < 950.0)
     }
 
     fn lookup_simple_width(&self, byte: u8) -> Option<f32> {
         let code = byte as u16;
         if code >= self.first_char {
             let idx = (code - self.first_char) as usize;
-            if let Some(&w) = self.simple_widths.get(idx) {
+            if let Some(&w) = self.simple_widths.get(idx)
+                && w.is_finite()
+            {
                 return Some(w);
             }
         }
         self.default_width
     }
 
-    /// Measure the exact text-space horizontal advance of a PDF string operand.
+    /// Exact width in em units for simple fonts, also used by positional extraction
+    /// so numeric-only TJ adjustments preserve following text positions.
+    pub(crate) fn exact_simple_width_em(&self, bytes: &[u8]) -> Option<f32> {
+        if self.is_composite_2byte || !self.simple_widths_reliable {
+            return None;
+        }
+        bytes.iter().try_fold(0.0, |sum, &b| {
+            let width = self.lookup_simple_width(b)?;
+            width
+                .is_finite()
+                .then_some(sum + width * self.width_scale / 1000.0)
+        })
+    }
+
+    /// Whether a string's full advance is known, without any heuristic glyph widths.
+    fn exact_string_advance(&self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        if self.is_composite_2byte {
+            self.identity_horizontal
+                && bytes.len().is_multiple_of(2)
+                && (!self.cid_widths.is_empty() || !self.cid_ranges.is_empty())
+                && bytes.as_chunks::<2>().0.iter().all(|pair| {
+                    let cid = u16::from_be_bytes(*pair);
+                    self.lookup_cid_width(cid, 'a')
+                        .is_some_and(|w| w.is_finite())
+                })
+        } else {
+            self.exact_simple_width_em(bytes).is_some()
+        }
+    }
+
+    fn exact_show_advance(&self, op: &Operation) -> bool {
+        match op.operator.as_str() {
+            "Tj" | "'" => matches!(op.operands.first(), Some(Object::String(bytes, _))
+                if self.exact_string_advance(bytes)),
+            "\"" => matches!(op.operands.get(2), Some(Object::String(bytes, _))
+                if self.exact_string_advance(bytes)),
+            "TJ" => op
+                .operands
+                .first()
+                .and_then(|o| o.as_array().ok())
+                .is_some_and(|arr| {
+                    arr.iter().all(|o| match o {
+                        Object::String(bytes, _) => self.exact_string_advance(bytes),
+                        _ => num_from_obj(o).is_some_and(|n| n.is_finite()),
+                    })
+                }),
+            _ => false,
+        }
+    }
+
+    /// Measure the text-space horizontal advance of a PDF string operand.
     fn measure_bytes_advance(
         &self,
         bytes: &[u8],
@@ -875,6 +1141,8 @@ struct GraphicsState {
     leading: f32,
     font_key: Vec<u8>,
     font_size: f32,
+    font_size_exact: bool,
+    tz_exact: bool,
     fill_color: RgbColor,
 }
 
@@ -890,6 +1158,8 @@ impl Default for GraphicsState {
             leading: 14.0,
             font_key: Vec::new(),
             font_size: 12.0,
+            font_size_exact: false,
+            tz_exact: true,
             fill_color: RgbColor {
                 r: 0.08,
                 g: 0.08,
@@ -958,6 +1228,30 @@ fn inspect_page_internal(
     page_id: ObjectId,
     page_1based: u32,
 ) -> Result<(PageEditableContent, Vec<MergedLineBlock>)> {
+    let (page, lines, _) = inspect_page_for_transforms(doc, page_id, page_1based, false)?;
+    Ok((page, lines))
+}
+
+struct TextAdvance {
+    adjustment: f32,
+    horizontal: bool,
+    /// True only when both the selected draw's advance and its starting text matrix
+    /// are based on exact widths since the last text-line positioning operation.
+    precise: bool,
+}
+
+type TransformInspection = (
+    PageEditableContent,
+    Vec<MergedLineBlock>,
+    HashMap<usize, TextAdvance>,
+);
+
+fn inspect_page_for_transforms(
+    doc: &Document,
+    page_id: ObjectId,
+    page_1based: u32,
+    include_invisible: bool,
+) -> Result<TransformInspection> {
     let vb = page_visible_box(doc, page_id);
     let rotation = page_rotation(doc, page_id);
     let raw_w = (vb[2] - vb[0]).abs().max(1.0);
@@ -983,55 +1277,23 @@ fn inspect_page_internal(
         );
     }
 
-    // Collect image XObject names on this page so we distinguish images from Form XObjects
-    let mut image_xobjects = std::collections::HashSet::<String>::new();
-    if let Ok((res_opt, res_ids)) = doc.get_page_resources(page_id) {
-        let mut res_dicts: Vec<&lopdf::Dictionary> = Vec::new();
-        if let Some(d) = res_opt {
-            res_dicts.push(d);
-        }
-        for rid in res_ids {
-            if let Ok(d) = doc.get_object(rid).and_then(Object::as_dict) {
-                res_dicts.push(d);
-            }
-        }
-        for res_dict in res_dicts {
-            if let Ok(xobj_entry) = res_dict.get(b"XObject") {
-                let resolved_xobj = match xobj_entry {
-                    Object::Reference(r) => doc.get_object(*r).ok().and_then(|o| o.as_dict().ok()),
-                    Object::Dictionary(d) => Some(d),
-                    _ => None,
-                };
-                if let Some(xdict) = resolved_xobj {
-                    for (k, v) in xdict.iter() {
-                        let is_img = v
-                            .as_reference()
-                            .ok()
-                            .and_then(|id| doc.get_object(id).ok())
-                            .and_then(|o| o.as_stream().ok())
-                            .and_then(|s| s.dict.get(b"Subtype").ok())
-                            .and_then(|o| o.as_name().ok())
-                            .is_some_and(|n| n == b"Image");
-                        if is_img {
-                            image_xobjects.insert(String::from_utf8_lossy(k).to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
+    // Use the nearest effective Resources dictionary, exactly as the edit command does.
+    // Inherited resources are not merged when a page overrides them.
+    let resources = page_resources(doc, page_id);
 
-    let content_bytes = doc.get_page_content(page_id);
+    let content_bytes = crate::load::page_content(doc, page_id)?;
     let content = Content::decode(&content_bytes)?;
 
     let mut gs = GraphicsState::default();
     let mut gs_stack: Vec<GraphicsState> = Vec::new();
     let mut tm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut tlm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut text_position_exact = true;
     let default_metrics = FontMetrics::default();
 
     let mut raw_runs: Vec<RawTextRun> = Vec::new();
     let mut image_blocks: Vec<EditableImageBlock> = Vec::new();
+    let mut text_advances = HashMap::new();
 
     for (idx, op) in content.operations.iter().enumerate() {
         match op.operator.as_str() {
@@ -1123,11 +1385,17 @@ fn inspect_page_internal(
             "BT" => {
                 tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
                 tlm = tm;
+                text_position_exact = true;
             }
             "Tf" => {
                 if let Some(Ok(name)) = op.operands.first().map(Object::as_name) {
                     gs.font_key = name.to_vec();
                 }
+                gs.font_size_exact = op
+                    .operands
+                    .get(1)
+                    .and_then(num_from_obj)
+                    .is_some_and(|sz| sz.is_finite() && sz > 1e-6);
                 if let Some(sz) = op.operands.get(1).and_then(num_from_obj)
                     && sz.abs() > 1e-6
                 {
@@ -1145,6 +1413,11 @@ fn inspect_page_internal(
                 }
             }
             "Tz" => {
+                gs.tz_exact = op
+                    .operands
+                    .first()
+                    .and_then(num_from_obj)
+                    .is_some_and(|v| (10.0..=500.0).contains(&v));
                 if let Some(v) = op.operands.first().and_then(num_from_obj) {
                     gs.tz = v.clamp(10.0, 500.0);
                 }
@@ -1172,6 +1445,7 @@ fn inspect_page_internal(
                     if vals.len() == 6 {
                         tm = [vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]];
                         tlm = tm;
+                        text_position_exact = tm.iter().all(|v| v.is_finite());
                     }
                 }
             }
@@ -1188,12 +1462,14 @@ fn inspect_page_internal(
                     let trans = [1.0, 0.0, 0.0, 1.0, tx, ty];
                     tlm = mat_mul(tlm, trans);
                     tm = tlm;
+                    text_position_exact = tm.iter().all(|v| v.is_finite());
                 }
             }
             "T*" => {
                 let trans = [1.0, 0.0, 0.0, 1.0, 0.0, -gs.leading];
                 tlm = mat_mul(tlm, trans);
                 tm = tlm;
+                text_position_exact = tm.iter().all(|v| v.is_finite());
             }
             "Tj" | "TJ" | "'" | "\"" => {
                 if op.operator == "\"" {
@@ -1208,6 +1484,7 @@ fn inspect_page_internal(
                     let trans = [1.0, 0.0, 0.0, 1.0, 0.0, -gs.leading];
                     tlm = mat_mul(tlm, trans);
                     tm = tlm;
+                    text_position_exact = tm.iter().all(|v| v.is_finite());
                 }
 
                 let metrics = font_metrics_map
@@ -1224,13 +1501,30 @@ fn inspect_page_internal(
                     tz_factor,
                 );
 
+                let exact_advance = gs.font_size_exact
+                    && gs.tz_exact
+                    && gs.tc.is_finite()
+                    && gs.tw.is_finite()
+                    && metrics.exact_show_advance(op)
+                    && measured.total_adv.is_finite();
                 let combined = mat_mul(gs.ctm, tm);
-                if !measured.text.is_empty() && gs.tr != 3 {
+                let scale_y = combined[1].hypot(combined[3]).max(1e-4);
+                let actual_eff_size = gs.font_size * scale_y * metrics.font_matrix_y_scale;
+                text_advances.insert(
+                    idx,
+                    TextAdvance {
+                        adjustment: -1000.0 * measured.total_adv / (gs.font_size * tz_factor),
+                        horizontal: !metrics.is_vertical && gs.font_size > 0.0 && gs.tz > 0.0,
+                        precise: text_position_exact
+                            && exact_advance
+                            && (3.0..=144.0).contains(&actual_eff_size),
+                    },
+                );
+                text_position_exact &= exact_advance;
+                if !measured.text.is_empty() && (include_invisible || gs.tr != 3) {
                     let (px0, py0) = mat_point(combined, measured.vis_start_adv, gs.ts);
                     let (px1, py1) = mat_point(combined, measured.vis_end_adv, gs.ts);
-                    let scale_y = combined[1].hypot(combined[3]).max(1e-4);
-                    let eff_size =
-                        (gs.font_size * scale_y * metrics.font_matrix_y_scale).clamp(3.0, 144.0);
+                    let eff_size = actual_eff_size.clamp(3.0, 144.0);
                     let angle_deg = combined[1].atan2(combined[0]).to_degrees();
 
                     let run_w = (px1 - px0).hypot(py1 - py0);
@@ -1267,28 +1561,18 @@ fn inspect_page_internal(
                 }
             }
             "Do" => {
-                if let Some(Ok(name_bytes)) = op.operands.first().map(Object::as_name) {
-                    let xname = String::from_utf8_lossy(name_bytes).to_string();
-                    if image_xobjects.contains(&xname) {
-                        let (x0, y0) = mat_point(gs.ctm, 0.0, 0.0);
-                        let (x1, y1) = mat_point(gs.ctm, 1.0, 1.0);
-                        let (nx, ny, nw, nh) = pdf_rect_to_norm(
-                            x0.min(x1),
-                            y0.min(y1),
-                            x0.max(x1),
-                            y0.max(y1),
-                            vb,
-                            rotation,
-                        );
-                        image_blocks.push(EditableImageBlock {
-                            op_index: idx,
-                            xobject_name: xname,
-                            x: nx,
-                            y: ny,
-                            width: nw,
-                            height: nh,
-                        });
-                    }
+                if let Some(name) = direct_image_name(doc, &resources, op) {
+                    let [x0, y0, x1, y1] = image_bounds(gs.ctm);
+                    let (nx, ny, nw, nh) = pdf_rect_to_norm(x0, y0, x1, y1, vb, rotation);
+                    image_blocks.push(EditableImageBlock {
+                        op_index: idx,
+                        xobject_name: String::from_utf8_lossy(name).into_owned(),
+                        x: nx,
+                        y: ny,
+                        width: nw,
+                        height: nh,
+                        can_transform: false,
+                    });
                 }
             }
             _ => {}
@@ -1583,6 +1867,25 @@ fn inspect_page_internal(
     }
 
     let (col_x0, col_x1) = compute_page_content_x_bounds(&merged_lines, None, vb);
+    let contexts = object_contexts(&content.operations);
+    for image in &mut image_blocks {
+        let context = contexts[image.op_index];
+        image.can_transform = valid_image_context(context, vb, rotation);
+    }
+    let shape_blocks = simple_shapes(&content.operations, &contexts)
+        .into_iter()
+        .filter_map(|shape| {
+            let rect = visible_object_rect(shape.bounds, vb, rotation)?;
+            Some(EditableShapeBlock {
+                op_index: shape.end,
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+            })
+        })
+        .collect();
+    let mut text_scope_support = HashMap::new();
     let text_blocks: Vec<EditableTextBlock> = merged_lines
         .iter()
         .map(|lb| {
@@ -1619,6 +1922,22 @@ fn inspect_page_internal(
                 can_reuse_font: lb.can_reuse_font,
                 angle_deg: lb.angle_deg,
                 detected_align,
+                can_transform: lb.angle_deg.abs() < 0.5
+                    && visible_object_rect([lb.x0, min_y, lb.x1, max_y], vb, rotation).is_some()
+                    && lb.op_indices.iter().all(|&idx| {
+                        text_advances.get(&idx).is_some_and(|a| a.precise)
+                            && contexts[idx].text_start.is_some_and(|start| {
+                                *text_scope_support.entry(start).or_insert_with(|| {
+                                    text_transform_groups(
+                                        &content.operations,
+                                        &contexts,
+                                        &[idx],
+                                        &text_advances,
+                                    )
+                                    .is_ok()
+                                })
+                            })
+                    }),
             }
         })
         .collect();
@@ -1630,8 +1949,10 @@ fn inspect_page_internal(
             page_height_pt: page_h,
             text_blocks,
             image_blocks,
+            shape_blocks,
         },
         merged_lines,
+        text_advances,
     ))
 }
 
@@ -1736,6 +2057,23 @@ pub(crate) fn inspect_page_elements_in_doc(
     };
 
     let (content, _) = inspect_page_internal(doc, page_id, page_1based)?;
+    Ok(content)
+}
+
+pub(crate) fn inspect_page_elements_for_redaction(
+    doc: &Document,
+    page_1based: u32,
+) -> Result<PageEditableContent> {
+    let pages = doc.get_pages();
+    let total = pages.len() as u32;
+    let Some(&page_id) = pages.get(&page_1based) else {
+        return Err(PdfError::PageOutOfRange {
+            page: page_1based,
+            total,
+        });
+    };
+
+    let (content, _, _) = inspect_page_for_transforms(doc, page_id, page_1based, true)?;
     Ok(content)
 }
 
@@ -1875,8 +2213,11 @@ fn encode_pdf_font_lines(
     font_key: &str,
     text: &str,
 ) -> Option<(Vec<Vec<u8>>, bool)> {
-    if font_key.is_empty() || crate::rtl::has_rtl_chars(text) {
-        // A single Tj through the original font cannot shape or reorder RTL text;
+    if font_key.is_empty()
+        || crate::rtl::has_rtl_chars(text)
+        || crate::fonts::contains_bengali(text)
+    {
+        // A single Tj through the original font cannot shape Indic conjuncts or reorder RTL text;
         // let callers use the Unicode shaping fallback instead.
         return None;
     }
@@ -2399,9 +2740,42 @@ pub(crate) fn append_unicode_fallback_ops(
         ],
     ));
 
+    if fallback.bengali_lines.iter().any(|&v| v) {
+        for (op, value) in [("Tc", 0.0), ("Tw", 0.0), ("Tz", 100.0), ("Ts", 0.0)] {
+            ops.push(Operation::new(op, vec![Object::Real(value)]));
+        }
+    }
     for (idx, glyphs) in fallback.lines.iter().enumerate() {
         let (lx, ly, _) = line_layouts[idx];
         let dy_line = -(idx as f32) * line_leading + script_dy;
+        if fallback.bengali_lines[idx] && !glyphs.is_empty() {
+            // Every CID represents a whole logical Bengali shaping cluster, with
+            // its true advance already in the embedded font. Emit one line-level
+            // text op so the editor and text extractors preserve spaces and can
+            // replace the entire line without leaving old component glyphs.
+            let matrix = if rotated {
+                [
+                    cos_a,
+                    sin_a,
+                    -sin_a,
+                    cos_a,
+                    params.px - sin_a * dy_line,
+                    params.py + cos_a * dy_line,
+                ]
+            } else {
+                [1.0, 0.0, 0.0, 1.0, lx, ly]
+            };
+            ops.push(Operation::new(
+                "Tm",
+                matrix.into_iter().map(Object::from).collect(),
+            ));
+            let bytes = glyphs.iter().flat_map(|sg| sg.cid.to_be_bytes()).collect();
+            ops.push(Operation::new(
+                "Tj",
+                vec![Object::String(bytes, lopdf::StringFormat::Hexadecimal)],
+            ));
+            continue;
+        }
         for sg in glyphs {
             let local_x = sg.x_offset_1000 / 1000.0 * eff_size;
             if rotated {
@@ -3109,6 +3483,597 @@ pub fn replace_pdf_image(
 
     crate::save_doc_atomic(&mut doc, output)?;
     Ok(())
+}
+
+const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+#[derive(Clone, Copy)]
+struct ObjectGraphics {
+    ctm: [f32; 6],
+    clipped: bool,
+    complex: bool,
+    text_render_mode: i64,
+}
+
+#[derive(Clone, Copy)]
+struct ObjectContext {
+    graphics: ObjectGraphics,
+    text_start: Option<usize>,
+    path_active: bool,
+}
+
+fn path_segment(operator: &str) -> bool {
+    matches!(operator, "m" | "l" | "c" | "v" | "y" | "h" | "re")
+}
+
+fn path_paint(operator: &str) -> bool {
+    matches!(
+        operator,
+        "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*"
+    )
+}
+
+/// State before each operation, without descending into Form XObjects or inline images.
+fn object_contexts(ops: &[Operation]) -> Vec<ObjectContext> {
+    let mut contexts = Vec::with_capacity(ops.len());
+    let mut graphics = ObjectGraphics {
+        ctm: IDENTITY,
+        clipped: false,
+        complex: false,
+        text_render_mode: 0,
+    };
+    let mut text_start = None;
+    let mut path_active = false;
+    let mut stack = Vec::new();
+    for (idx, op) in ops.iter().enumerate() {
+        contexts.push(ObjectContext {
+            graphics,
+            text_start,
+            path_active,
+        });
+        match op.operator.as_str() {
+            "q" => stack.push(graphics),
+            "Q" => {
+                if let Some(previous) = stack.pop() {
+                    graphics = previous;
+                } else {
+                    graphics.complex = true;
+                }
+            }
+            "cm" => {
+                let nums: Vec<f32> = op.operands.iter().filter_map(num_from_obj).collect();
+                if let Ok(matrix) = <[f32; 6]>::try_from(nums) {
+                    graphics.ctm = mat_mul(graphics.ctm, matrix);
+                } else {
+                    graphics.complex = true;
+                }
+            }
+            "W" | "W*" => graphics.clipped = true,
+            // Soft masks, patterns and arbitrary ExtGStates may make a relocated drawing
+            // dependent on objects in its old location. Do not expose them as movable.
+            "gs" => graphics.complex = true,
+            "scn" | "SCN" if op.operands.iter().any(|o| o.as_name().is_ok()) => {
+                graphics.complex = true;
+            }
+            "BT" => {
+                if text_start.is_some() {
+                    graphics.complex = true;
+                }
+                text_start = Some(idx);
+            }
+            "ET" => {
+                text_start = None;
+                if graphics.text_render_mode >= 4 {
+                    graphics.clipped = true;
+                }
+            }
+            "Tj" | "TJ" | "'" | "\"" if graphics.text_render_mode >= 4 => graphics.clipped = true,
+            "Tr" => {
+                graphics.text_render_mode = op
+                    .operands
+                    .first()
+                    .and_then(|o| o.as_i64().ok())
+                    .unwrap_or(4);
+            }
+            path if path_segment(path) => path_active = true,
+            paint if path_paint(paint) || paint == "n" => path_active = false,
+            _ => {}
+        }
+    }
+    contexts
+}
+
+fn valid_context(context: ObjectContext) -> bool {
+    !context.graphics.clipped
+        && !context.graphics.complex
+        && inverse_matrix(context.graphics.ctm).is_some()
+}
+
+fn valid_image_context(context: ObjectContext, vb: [f32; 4], rotation: i32) -> bool {
+    // Match the source rectangle exposed by the overlay. A cropped or otherwise
+    // clamped rectangle may be useful for selecting an image for replace/delete,
+    // but dragging it would silently scale the full image to its visible fragment.
+    valid_context(context)
+        && context.text_start.is_none()
+        && !context.path_active
+        && visible_object_rect(image_bounds(context.graphics.ctm), vb, rotation).is_some()
+}
+
+fn inverse_matrix(m: [f32; 6]) -> Option<[f32; 6]> {
+    let [a, b, c, d, e, f] = m;
+    let det = a * d - b * c;
+    if !det.is_finite() || det.abs() < 1e-8 {
+        return None;
+    }
+    let inverse = [
+        d / det,
+        -b / det,
+        -c / det,
+        a / det,
+        (c * f - d * e) / det,
+        (b * e - a * f) / det,
+    ];
+    inverse.iter().all(|v| v.is_finite()).then_some(inverse)
+}
+
+fn visible_object_rect(
+    bounds: [f32; 4],
+    vb: [f32; 4],
+    rotation: i32,
+) -> Option<crate::NormalizedRect> {
+    let [x0, y0, x1, y1] = bounds;
+    if !bounds.iter().all(|v| v.is_finite())
+        || x1 <= x0
+        || y1 <= y0
+        || x0 < vb[0] - 0.01
+        || y0 < vb[1] - 0.01
+        || x1 > vb[2] + 0.01
+        || y1 > vb[3] + 0.01
+    {
+        return None;
+    }
+    let (x, y, width, height) = pdf_rect_to_norm(x0, y0, x1, y1, vb, rotation);
+    let source = norm_rect_to_pdf(x, y, width, height, vb, rotation);
+    if source
+        .iter()
+        .zip(bounds)
+        .any(|(actual, expected)| (actual - expected).abs() > 0.02)
+    {
+        return None;
+    }
+    Some(crate::NormalizedRect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+struct SimpleShape {
+    start: usize,
+    end: usize,
+    bounds: [f32; 4],
+}
+
+/// Recognize direct, contiguous, individually painted rectangles and single straight-line
+/// paths. A compound path, curve, clipping path, or interrupted path is not a shape.
+fn simple_shapes(ops: &[Operation], contexts: &[ObjectContext]) -> Vec<SimpleShape> {
+    let mut shapes = Vec::new();
+    let mut start = None;
+    for (idx, op) in ops.iter().enumerate() {
+        if path_segment(&op.operator) {
+            if !contexts[idx].path_active {
+                start = Some(idx);
+            }
+        } else if path_paint(&op.operator) {
+            if let Some(from) = start.take() {
+                let context = contexts[from];
+                let path = &ops[from..idx];
+                if !valid_context(context) || context.text_start.is_some() || path.is_empty() {
+                    continue;
+                }
+                let mut points = Vec::new();
+                let mut valid = true;
+                for (i, segment) in path.iter().enumerate() {
+                    let nums: Vec<f32> = segment.operands.iter().filter_map(num_from_obj).collect();
+                    if nums.len() != segment.operands.len() || !nums.iter().all(|v| v.is_finite()) {
+                        valid = false;
+                        break;
+                    }
+                    match (segment.operator.as_str(), nums.as_slice()) {
+                        ("re", [x, y, w, h]) if path.len() == 1 => {
+                            points.extend([
+                                (*x, *y),
+                                (*x + *w, *y),
+                                (*x + *w, *y + *h),
+                                (*x, *y + *h),
+                            ]);
+                        }
+                        ("m", [x, y]) if i == 0 => points.push((*x, *y)),
+                        ("l", [x, y]) if i > 0 && path[0].operator == "m" => points.push((*x, *y)),
+                        ("h", []) if i + 1 == path.len() && path[0].operator == "m" => {}
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if !valid || points.len() < 2 {
+                    continue;
+                }
+                let mut bounds = [
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                ];
+                for (x, y) in points {
+                    let (x, y) = mat_point(context.graphics.ctm, x, y);
+                    bounds[0] = bounds[0].min(x);
+                    bounds[1] = bounds[1].min(y);
+                    bounds[2] = bounds[2].max(x);
+                    bounds[3] = bounds[3].max(y);
+                }
+                if bounds[2] > bounds[0] && bounds[3] > bounds[1] {
+                    shapes.push(SimpleShape {
+                        start: from,
+                        end: idx,
+                        bounds,
+                    });
+                }
+            }
+        } else {
+            // Path operators must follow each other immediately; clip or a state
+            // change halfway through a path is deliberately not supported.
+            start = None;
+        }
+    }
+    shapes
+}
+
+fn is_text_show(op: &Operation) -> bool {
+    matches!(op.operator.as_str(), "Tj" | "TJ" | "'" | "\"")
+}
+
+fn text_transform_groups(
+    ops: &[Operation],
+    contexts: &[ObjectContext],
+    selected: &[usize],
+    advances: &HashMap<usize, TextAdvance>,
+) -> Result<BTreeMap<usize, usize>> {
+    let invalid = || {
+        PdfError::InvalidInput(
+        "This text block uses an unsupported text object, clipping, vertical text or graphics state".into()
+    )
+    };
+    let mut groups = BTreeMap::new();
+    for &idx in selected {
+        let context = contexts.get(idx).ok_or_else(invalid)?;
+        let start = context.text_start.ok_or_else(invalid)?;
+        if !valid_context(*context)
+            || context.path_active
+            || context.graphics.text_render_mode >= 4
+            || !is_text_show(&ops[idx])
+            || advances.get(&idx).is_none_or(|a| !a.precise)
+        {
+            return Err(invalid());
+        }
+        if groups.contains_key(&start) {
+            continue;
+        }
+        let end = (start + 1..ops.len())
+            .find(|&i| ops[i].operator == "ET")
+            .ok_or_else(invalid)?;
+        // Text-state and simple graphics operators are allowed. Nested q/Q inside BT
+        // can restore text matrices differently between renderers, so exclude them,
+        // along with clipped text, marked content, or non-text painting.
+        for i in start + 1..end {
+            let op = &ops[i];
+            if !valid_context(contexts[i]) || contexts[i].graphics.text_render_mode >= 4 {
+                return Err(invalid());
+            }
+            if is_text_show(op) {
+                if advances
+                    .get(&i)
+                    .is_none_or(|a| !a.horizontal || !a.adjustment.is_finite())
+                {
+                    return Err(invalid());
+                }
+            } else {
+                match op.operator.as_str() {
+                    "cm" | "Tf" | "Tc" | "Tw" | "Tz" | "Ts" | "TL" | "Tr" | "Tm" | "Td" | "TD"
+                    | "T*" | "g" | "rg" | "k" | "G" | "RG" | "K" | "w" | "J" | "j" | "M" | "d" => {}
+                    _ => return Err(invalid()),
+                }
+            }
+        }
+        if !valid_context(contexts[start]) || contexts[start].path_active {
+            return Err(invalid());
+        }
+        groups.insert(start, end);
+    }
+    if groups.is_empty() {
+        return Err(invalid());
+    }
+    Ok(groups)
+}
+
+fn cm_operation(matrix: [f32; 6]) -> Operation {
+    Operation::new(
+        "cm",
+        matrix
+            .into_iter()
+            .map(|n| Object::Real(f64::from(n)))
+            .collect(),
+    )
+}
+
+fn inverse_cm_operation(matrix: [f32; 6]) -> Option<Operation> {
+    let [a, b, c, d, e, f] = matrix.map(f64::from);
+    let det = a * d - b * c;
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return None;
+    }
+    let inverse = [
+        d / det,
+        -b / det,
+        -c / det,
+        a / det,
+        (c * f - d * e) / det,
+        (b * e - a * f) / det,
+    ];
+    inverse
+        .iter()
+        .all(|v| v.is_finite())
+        .then(|| Operation::new("cm", inverse.into_iter().map(Object::Real).collect()))
+}
+
+fn wrap_transformed(
+    matrix: [f32; 6],
+    draws: impl IntoIterator<Item = Operation>,
+) -> Vec<Operation> {
+    let mut ops = vec![Operation::new("q", vec![]), cm_operation(matrix)];
+    ops.extend(draws);
+    ops.push(Operation::new("Q", vec![]));
+    ops
+}
+
+/// A transformation expressed in the current local CTM, preserving each existing
+/// affine orientation (including reflected and rotated image placements).
+fn local_transform(ctm: [f32; 6], page_transform: [f32; 6]) -> Result<[f32; 6]> {
+    let inverse = inverse_matrix(ctm)
+        .ok_or_else(|| PdfError::InvalidInput("Object transform is singular".into()))?;
+    let result = if page_transform[..4] == IDENTITY[..4] {
+        // A conjugated translation is still exactly a translation. Avoid introducing
+        // small scale/shear errors by multiplying the CTM by its rounded inverse.
+        let (dx, dy) = (page_transform[4], page_transform[5]);
+        [
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            inverse[0] * dx + inverse[2] * dy,
+            inverse[1] * dx + inverse[3] * dy,
+        ]
+    } else {
+        mat_mul(inverse, mat_mul(page_transform, ctm))
+    };
+    if result.iter().all(|v| v.is_finite()) {
+        Ok(result)
+    } else {
+        Err(PdfError::InvalidInput(
+            "Object transform is not finite".into(),
+        ))
+    }
+}
+
+fn object_transform(bounds: [f32; 4], target: [f32; 4]) -> Result<[f32; 6]> {
+    let [x0, y0, x1, y1] = bounds;
+    // A same-size rectangle round-trips through normalized f32 coordinates, so
+    // reconstruction may yield a scale just a few ulps from one. Preserve an
+    // exact unit scale in that case, rather than a microscopic resize.
+    let snap_scale = |scale: f32| {
+        if (scale - 1.0).abs() <= 1e-5 {
+            1.0
+        } else {
+            scale
+        }
+    };
+    let sx = snap_scale((target[2] - target[0]) / (x1 - x0));
+    let sy = snap_scale((target[3] - target[1]) / (y1 - y0));
+    let matrix = [sx, 0.0, 0.0, sy, target[0] - sx * x0, target[1] - sy * y0];
+    if sx > 0.0 && sy > 0.0 && matrix.iter().all(|v| v.is_finite()) {
+        Ok(matrix)
+    } else {
+        Err(PdfError::InvalidInput(
+            "Object bounds are empty or invalid".into(),
+        ))
+    }
+}
+
+/// Expand quote operators to keep their text spacing and line-position effects outside the
+/// scoped graphics transform. The string remains in its exact original encoding.
+fn split_text_show(op: &Operation) -> Result<(Vec<Operation>, Operation)> {
+    match op.operator.as_str() {
+        "'" if op.operands.len() == 1 => Ok((
+            vec![Operation::new("T*", vec![])],
+            Operation::new("Tj", op.operands.clone()),
+        )),
+        "\"" if op.operands.len() == 3 => Ok((
+            vec![
+                Operation::new("Tw", vec![op.operands[0].clone()]),
+                Operation::new("Tc", vec![op.operands[1].clone()]),
+                Operation::new("T*", vec![]),
+            ],
+            Operation::new("Tj", vec![op.operands[2].clone()]),
+        )),
+        "Tj" | "TJ" => Ok((vec![], op.clone())),
+        _ => Err(PdfError::InvalidInput(
+            "Invalid text showing operator".into(),
+        )),
+    }
+}
+
+/// Move or resize a direct editable image, text line or simple path, or create a copy
+/// at the requested rectangle. Coordinates are normalized to the displayed page.
+pub fn transform_pdf_object(
+    input: &Path,
+    page_1based: u32,
+    kind: EditableObjectKind,
+    op_index: usize,
+    rect: crate::NormalizedRect,
+    duplicate: bool,
+    output: &Path,
+) -> Result<()> {
+    if ![rect.x, rect.y, rect.width, rect.height]
+        .iter()
+        .all(|v| v.is_finite())
+        || rect.x < 0.0
+        || rect.y < 0.0
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+        || rect.x + rect.width > 1.000001
+        || rect.y + rect.height > 1.000001
+    {
+        return Err(PdfError::InvalidInput(
+            "Object rectangle must be inside the displayed page".into(),
+        ));
+    }
+    let mut doc = crate::load::document(input)?;
+    let pages = doc.get_pages();
+    let page_id = *pages.get(&page_1based).ok_or(PdfError::PageOutOfRange {
+        page: page_1based,
+        total: pages.len() as u32,
+    })?;
+    let mut content = doc.get_and_decode_page_content(page_id)?;
+    let contexts = object_contexts(&content.operations);
+    let vb = page_visible_box(&doc, page_id);
+    let rotation = page_rotation(&doc, page_id);
+    let target = norm_rect_to_pdf(rect.x, rect.y, rect.width, rect.height, vb, rotation);
+    let invalid = || {
+        PdfError::InvalidInput(format!(
+            "Operation {op_index} is not a supported direct {kind:?} drawing"
+        ))
+    };
+    match kind {
+        EditableObjectKind::Image | EditableObjectKind::Shape => {
+            let (start, end, bounds) = if kind == EditableObjectKind::Shape {
+                let shape = simple_shapes(&content.operations, &contexts)
+                    .into_iter()
+                    .find(|s| {
+                        s.end == op_index && visible_object_rect(s.bounds, vb, rotation).is_some()
+                    })
+                    .ok_or_else(invalid)?;
+                (shape.start, shape.end, shape.bounds)
+            } else {
+                let resources = page_resources(&doc, page_id);
+                if content
+                    .operations
+                    .get(op_index)
+                    .and_then(|op| direct_image_name(&doc, &resources, op))
+                    .is_none()
+                {
+                    return Err(invalid());
+                }
+                (
+                    op_index,
+                    op_index,
+                    image_bounds(contexts[op_index].graphics.ctm),
+                )
+            };
+            let context = contexts[start];
+            if (kind == EditableObjectKind::Image && !valid_image_context(context, vb, rotation))
+                || (kind == EditableObjectKind::Shape && !valid_context(context))
+            {
+                return Err(invalid());
+            }
+            let matrix = local_transform(context.graphics.ctm, object_transform(bounds, target)?)?;
+            let transformed =
+                wrap_transformed(matrix, content.operations[start..=end].iter().cloned());
+            // Copy at the original stack position without modifying the original resource.
+            let start = if duplicate { end + 1 } else { start };
+            content.operations.splice(start..end + 1, transformed);
+        }
+        EditableObjectKind::Text => {
+            let (page, lines, advances) =
+                inspect_page_for_transforms(&doc, page_id, page_1based, false)?;
+            let block = page
+                .text_blocks
+                .iter()
+                .find(|b| b.op_index == op_index && b.can_transform)
+                .ok_or_else(invalid)?;
+            let line = lines
+                .iter()
+                .find(|line| line.op_indices[0] == op_index)
+                .ok_or_else(invalid)?;
+            let bounds = [
+                line.x0,
+                line.y_baseline - line.descent,
+                line.x1,
+                line.y_baseline + line.ascent,
+            ];
+            let matrix = object_transform(bounds, target)?;
+            let groups = text_transform_groups(
+                &content.operations,
+                &contexts,
+                &block.op_indices,
+                &advances,
+            )?;
+            let selected: std::collections::HashSet<_> = block.op_indices.iter().copied().collect();
+            // Work backwards: indices of earlier operations remain stable.
+            for (&start, &end) in groups.iter().rev() {
+                for i in (start + 1..end).rev().filter(|i| selected.contains(i)) {
+                    // Expand quote operators once: their line movement and spacing effects
+                    // precede the show and must not be repeated for a duplicate.
+                    let (mut prefix, show) = split_text_show(&content.operations[i])?;
+                    let local = local_transform(contexts[i].graphics.ctm, matrix)?;
+                    let inverse = inverse_cm_operation(local).ok_or_else(invalid)?;
+                    prefix.extend([cm_operation(local), show.clone(), inverse]);
+                    if duplicate {
+                        // Draw the copy at the actual current text matrix, then rewind only
+                        // this selected show using its exact advance and draw the original.
+                        // No unrelated text is replayed, hidden or approximated; following
+                        // shows retain exactly the same net text advance.
+                        prefix.push(Operation::new(
+                            "TJ",
+                            vec![Object::Array(vec![Object::Real(f64::from(
+                                -advances[&i].adjustment,
+                            ))])],
+                        ));
+                        prefix.push(show);
+                    }
+                    content.operations.splice(i..i + 1, prefix);
+                }
+            }
+        }
+    }
+    // Never edit a possibly shared content-stream object: other pages might reference it.
+    let mut stream = Stream::new(lopdf::Dictionary::new(), content.encode()?);
+    let _ = stream.compress();
+    let id = doc.add_object(stream);
+    doc.get_object_mut(page_id)?
+        .as_dict_mut()?
+        .set("Contents", Object::Reference(id));
+    crate::save_doc_atomic(&mut doc, output)
+}
+
+/// Move/resize one existing direct image drawing without modifying its XObject data or z-order.
+pub fn reposition_pdf_image(
+    input: &Path,
+    page_1based: u32,
+    op_index: usize,
+    rect: crate::NormalizedRect,
+    output: &Path,
+) -> Result<()> {
+    transform_pdf_object(
+        input,
+        page_1based,
+        EditableObjectKind::Image,
+        op_index,
+        rect,
+        false,
+        output,
+    )
 }
 
 /// Delete an existing image drawing operation (`Do`) directly from a PDF page.

@@ -4,23 +4,26 @@ mod mcp;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use pdf_core::{
-    CertSignOptions, CompressOptions, CompressPreset, CropMargins, FormFieldKind,
-    HeaderFooterConfig, ImageExportFormat, NewFormField, NewIdentity, NormalizedRect,
-    PageSizePreset, PageTransform, PdfALevel, PreflightProfile, ProtectPermissions, RedactPreset,
-    RgbColor, SignatureExtractOptions, SigningIdentity, SigningTime, TemplateKind, TextEditStyle,
+    CertSignOptions, CitationStyle, CompressOptions, CompressPreset, CropMargins, FormFieldKind,
+    HeaderFooterConfig, ImageExportFormat, InkStroke, InkStrokeRef, MeasurementKind,
+    MeasurementUnit, NewFormField, NewIdentity, NormPoint, NormalizedRect, PageSizePreset,
+    PageTransform, PdfALevel, PreflightProfile, ProtectPermissions, RedactPreset, RgbColor,
+    SignatureExtractOptions, SigningIdentity, SigningTime, TemplateKind, TextEditStyle,
     add_bookmark, add_form_field, add_header_footer_bates, add_highlight_rect, add_redact_rect,
-    add_stamp, add_sticky_note, add_text_annotation, add_watermark, build_or_update_search_index,
-    burst_pdf, compare_pdfs, compare_pdfs_all_pages, compress_pdf, create_identity_pkcs12,
-    create_sample_pdf, create_template_pdf_localized, crop_pages, delete_bookmark, docx_to_pdf,
-    edit_text_block_styled, export_pages_to_images, export_tables_to_csv, export_tables_to_xlsx,
-    export_to_docx, export_to_html, export_to_markdown, extract_signature_image, extract_tables,
-    extract_text, fill_form_fields, find_and_replace_text, flatten_pdf, images_to_pdf,
-    insert_blank_page, insert_file_pages_after, insert_image_on_page, inspect_page_elements,
-    inspect_pdf, inspect_signatures, list_bookmarks, list_form_fields, merge_pdfs,
-    ocr_pdf_with_options, ocr_status_with_models_dir, parse_page_ranges,
-    preflight_audit_with_profile, protect_pdf_with_permissions, redact_text_patterns,
-    reorder_and_transform, resize_pages, rotate_pages, sanitize_pdf_deep, search_local_index,
-    search_text, sign_pdf_with_certificate, split_pdf, split_pdf_by_bookmarks,
+    add_stamp, add_sticky_note, add_text_annotation, add_watermark, annotate_measurement,
+    build_or_update_search_index, burst_pdf, calibrate_scale, compare_pdfs, compare_pdfs_all_pages,
+    compress_pdf, convert_to_pdfa_with_fonts, create_identity_pkcs12, create_sample_pdf,
+    create_template_pdf_localized, crop_pages, delete_bookmark, docx_to_pdf, edit_ink,
+    edit_text_block_styled, export_bibtex_library, export_pages_to_images, export_tables_to_csv,
+    export_tables_to_xlsx, export_to_docx, export_to_html, export_to_markdown, extract_citation,
+    extract_ocr_suspects, extract_signature_image, extract_tables, extract_text, fill_form_fields,
+    find_and_replace_text, find_supporting_quotes, flatten_pdf, images_to_pdf, insert_blank_page,
+    insert_file_pages_after, insert_image_on_page, inspect_page_elements, inspect_pdf,
+    inspect_signatures, list_bookmarks, list_form_fields, list_ink_strokes, measure_on_page,
+    merge_pdfs, ocr_confidence_summary, ocr_pdf_with_options, ocr_status_with_models_dir,
+    parse_page_ranges, preflight_audit_with_profile, protect_pdf_with_permissions,
+    redact_text_patterns, reorder_and_transform, resize_pages, rotate_pages, sanitize_pdf_deep,
+    search_local_index, search_text, sign_pdf_with_certificate, split_pdf, split_pdf_by_bookmarks,
     stamp_signature_png_pages, summarize_pdf, unlock_pdf, validate_pdfa, write_identity_file,
 };
 use pdf_core::{DETECTION_MODEL_FILE, OCRS_MODELS_URL, OcrRunOptions, RECOGNITION_MODEL_FILE};
@@ -468,6 +471,12 @@ enum Commands {
         /// Correct upside-down lines with the PP-OCR orientation model (ppocr engine)
         #[arg(long)]
         detect_orientation: bool,
+        /// Flag OCR words below this confidence percentage (0..100) as suspects
+        #[arg(long, default_value_t = 75.0)]
+        min_confidence: f32,
+        /// Print a confidence summary and suspect word list after OCR
+        #[arg(long)]
+        show_suspects: bool,
         #[arg(long)]
         json: bool,
         /// List installed OCR engines and their languages, then exit
@@ -518,6 +527,40 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Prepare/convert a PDF toward PDF/A-1b/2b/3b compliance and report any remaining blockers
+    ConvertPdfa {
+        input: PathBuf,
+        /// Target PDF/A level: 1b, 2b, or 3b
+        #[arg(long, default_value = "1b")]
+        level: String,
+        /// Optional path to a real ICC profile to attach as GTS_PDFA1 OutputIntent
+        #[arg(long)]
+        icc: Option<PathBuf>,
+        /// Optional OutputConditionIdentifier label for the ICC profile
+        #[arg(long)]
+        condition: Option<String>,
+        /// Replace unembedded Latin Standard-14 fonts with installed system TrueType equivalents
+        #[arg(long)]
+        embed_fonts: bool,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List stored /Ink annotation strokes with their references and pressure values
+    ListInk { input: PathBuf },
+    /// Add and/or erase /Ink annotation strokes in one save pass
+    EditInk {
+        input: PathBuf,
+        /// JSON array of InkStrokeRef objects to erase
+        #[arg(long)]
+        erase_json: Option<String>,
+        /// JSON array of InkStroke objects to add
+        #[arg(long)]
+        add_json: Option<String>,
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// List document bookmarks / outlines
     Bookmarks {
         input: PathBuf,
@@ -540,6 +583,37 @@ enum Commands {
     },
     /// Search for text across all pages of a PDF
     Search { input: PathBuf, query: String },
+    /// Extract offline bibliographic metadata and formatted citation (BibTeX, APA, IEEE, Markdown)
+    Cite {
+        input: PathBuf,
+        /// Output citation style: bibtex, apa, ieee, or markdown
+        #[arg(long, default_value = "bibtex")]
+        style: String,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find ranked supporting quotes across local PDFs for a claim
+    FindQuotes {
+        claim: String,
+        /// One or more PDF files to search (repeatable)
+        #[arg(long = "file")]
+        files: Vec<PathBuf>,
+        /// Optional folder of PDFs to scan (non-symlink .pdf files)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 10)]
+        max_results: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export a deduplicated BibTeX library (.bib) from one or more PDFs
+    ExportBibtex {
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// Optional output .bib file (prints to stdout when omitted)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
     /// Build or incrementally update a persistent JSON full-text search index for a PDF folder
     IndexBuild {
         dir: PathBuf,
@@ -555,6 +629,38 @@ enum Commands {
         query: String,
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Measure distance, perimeter, or area on a page (optionally calibrated and drawn onto output PDF)
+    Measure {
+        input: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        page: u32,
+        /// Measurement kind: distance, perimeter, or area
+        #[arg(long, default_value = "distance")]
+        kind: String,
+        /// Semicolon-separated normalized points "x1,y1;x2,y2;..."
+        #[arg(long)]
+        points: String,
+        /// Unit: pt, in, mm, cm, m, or ft
+        #[arg(long, default_value = "mm")]
+        unit: String,
+        /// Optional calibration reference start point "x,y"
+        #[arg(long)]
+        cal_p1: Option<String>,
+        /// Optional calibration reference end point "x,y"
+        #[arg(long)]
+        cal_p2: Option<String>,
+        /// Known real-world length of the calibration segment
+        #[arg(long)]
+        cal_value: Option<f64>,
+        /// Unit for cal_value (defaults to --unit)
+        #[arg(long)]
+        cal_unit: Option<String>,
+        /// Optional output PDF to draw the measurement line and label onto
+        #[arg(short, long)]
+        output: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -1668,6 +1774,133 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        Commands::ListInk { input } => {
+            let strokes = list_ink_strokes(&input)?;
+            println!("{}", serde_json::to_string_pretty(&strokes)?);
+        }
+        Commands::Cite { input, style, json } => {
+            let parsed = CitationStyle::from_name(&style).ok_or_else(|| {
+                format!(
+                    "Unknown citation style '{style}'. Expected: bibtex, apa, ieee, or markdown"
+                )
+            })?;
+            let cit = extract_citation(&input)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&cit)?);
+            } else {
+                println!("{}", cit.format_style(parsed));
+            }
+        }
+        Commands::FindQuotes {
+            claim,
+            files,
+            dir,
+            max_results,
+            json,
+        } => {
+            let mut paths = files;
+            if let Some(folder) = dir {
+                collect_pdf_paths(&folder, true, 0, 200, &mut paths);
+            }
+            if paths.is_empty() {
+                return Err("Provide at least one --file <pdf> or --dir <folder>".into());
+            }
+            let quotes = find_supporting_quotes(&paths, &claim, max_results)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&quotes)?);
+            } else if quotes.is_empty() {
+                println!("No supporting quotes found for: {claim}");
+            } else {
+                for q in quotes {
+                    println!(
+                        "[{:.2}] {} p.{} {}\n  \"{}\"\n",
+                        q.score, q.file_name, q.page_number, q.inline_citation, q.quote
+                    );
+                }
+            }
+        }
+        Commands::ExportBibtex { inputs, output } => {
+            let bib = export_bibtex_library(&inputs)?;
+            if let Some(out) = output {
+                std::fs::write(&out, format!("{bib}\n"))?;
+                println!(
+                    "Exported BibTeX library ({} source(s)) -> {}",
+                    inputs.len(),
+                    out.display()
+                );
+            } else {
+                println!("{bib}");
+            }
+        }
+        Commands::EditInk {
+            input,
+            erase_json,
+            add_json,
+            output,
+        } => {
+            let erase: Vec<InkStrokeRef> = match erase_json {
+                Some(raw) => {
+                    serde_json::from_str(&raw).map_err(|e| format!("Invalid --erase-json: {e}"))?
+                }
+                None => Vec::new(),
+            };
+            let add: Vec<InkStroke> = match add_json {
+                Some(raw) => {
+                    serde_json::from_str(&raw).map_err(|e| format!("Invalid --add-json: {e}"))?
+                }
+                None => Vec::new(),
+            };
+            if erase.is_empty() && add.is_empty() {
+                return Err("Provide at least one of --erase-json or --add-json".into());
+            }
+            edit_ink(&input, &erase, &add, &output)?;
+            println!(
+                "Updated /Ink annotations (erased {}, added {}) -> {}",
+                erase.len(),
+                add.len(),
+                output.display()
+            );
+        }
+        Commands::ConvertPdfa {
+            input,
+            level,
+            icc,
+            condition,
+            embed_fonts,
+            output,
+            json,
+        } => {
+            let parsed = PdfALevel::from_name(&level)
+                .ok_or_else(|| format!("Unknown PDF/A level '{level}'. Expected: 1b, 2b, or 3b"))?;
+            let icc_bytes = match icc {
+                Some(p) => Some(std::fs::read(p)?),
+                None => None,
+            };
+            let report = convert_to_pdfa_with_fonts(
+                &input,
+                parsed,
+                icc_bytes.as_deref(),
+                condition.as_deref(),
+                embed_fonts,
+                &output,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "PDF/A-{level} prep complete -> {} (compliant: {}, PDF {})",
+                    output.display(),
+                    report.compliant,
+                    report.pdf_version
+                );
+                for act in &report.actions_taken {
+                    println!("  + {act}");
+                }
+                for err in &report.remaining_errors {
+                    println!("  ! [{}] {} ({})", err.code, err.message, err.clause);
+                }
+            }
+        }
         Commands::Bookmarks { input, json } => {
             let items = list_bookmarks(&input)?;
             if json {
@@ -1762,6 +1995,83 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         h.path, h.page_number, h.score, h.snippet
                     );
                 }
+            }
+        }
+        Commands::Measure {
+            input,
+            page,
+            kind,
+            points,
+            unit,
+            cal_p1,
+            cal_p2,
+            cal_value,
+            cal_unit,
+            output,
+            json,
+        } => {
+            let parse_pt = |s: &str| -> Result<NormPoint, Box<dyn std::error::Error>> {
+                let (xs, ys) = s
+                    .trim()
+                    .split_once(',')
+                    .ok_or_else(|| format!("Invalid point '{s}', expected x,y"))?;
+                Ok(NormPoint {
+                    x: xs.trim().parse()?,
+                    y: ys.trim().parse()?,
+                })
+            };
+            let parsed_pts: Vec<NormPoint> = points
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(parse_pt)
+                .collect::<Result<_, _>>()?;
+            let mkind = MeasurementKind::from_name(&kind).ok_or_else(|| {
+                format!("Unknown measurement kind '{kind}'. Expected: distance, perimeter, or area")
+            })?;
+            let munit = MeasurementUnit::from_name(&unit).ok_or_else(|| {
+                format!("Unknown unit '{unit}'. Expected: pt, in, mm, cm, m, or ft")
+            })?;
+            let cal = match (cal_p1, cal_p2, cal_value) {
+                (Some(p1s), Some(p2s), Some(val)) => {
+                    let meta = inspect_pdf(&input)?;
+                    let info = meta
+                        .pages
+                        .iter()
+                        .find(|p| p.page_number == page)
+                        .ok_or_else(|| format!("Page {page} out of range"))?;
+                    let cunit = match cal_unit.as_deref() {
+                        Some(u) => MeasurementUnit::from_name(u)
+                            .ok_or_else(|| format!("Unknown calibration unit '{u}'"))?,
+                        None => munit,
+                    };
+                    Some(calibrate_scale(
+                        info.width_pt,
+                        info.height_pt,
+                        parse_pt(&p1s)?,
+                        parse_pt(&p2s)?,
+                        val,
+                        cunit,
+                    )?)
+                }
+                _ => None,
+            };
+            let res = match output {
+                Some(out_path) => annotate_measurement(
+                    &input,
+                    page,
+                    mkind,
+                    &parsed_pts,
+                    munit,
+                    cal.as_ref(),
+                    &out_path,
+                )?,
+                None => measure_on_page(&input, page, mkind, &parsed_pts, munit, cal.as_ref())?,
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            } else {
+                println!("{} (page {page})", res.formatted);
             }
         }
 
@@ -2036,6 +2346,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             force,
             models,
             detect_orientation,
+            min_confidence,
+            show_suspects,
             json,
             status,
         } => {
@@ -2114,6 +2426,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .map(|o| format!(" -> {}", o.display()))
                         .unwrap_or_default()
                 );
+                if show_suspects {
+                    let summary = ocr_confidence_summary(&res, min_confidence);
+                    let avg = summary
+                        .average_confidence_pct
+                        .map(|v| format!("{v:.1}%"))
+                        .unwrap_or_else(|| "n/a".to_string());
+                    println!(
+                        "Confidence: avg {avg} | scored {} | unscored {} | suspects (<{:.0}%): {}",
+                        summary.scored_words,
+                        summary.unscored_words,
+                        summary.threshold_pct,
+                        summary.suspect_count
+                    );
+                    for s in extract_ocr_suspects(&res, min_confidence) {
+                        println!(
+                            "  p.{} [{:.1}%] '{}' @ ({:.3},{:.3},{:.3}x{:.3})",
+                            s.page, s.confidence_pct, s.text, s.x, s.y, s.width, s.height
+                        );
+                    }
+                }
                 if output.is_none() {
                     println!("\n{}", res.text);
                 }
@@ -2131,6 +2463,44 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+fn collect_pdf_paths(
+    dir: &std::path::Path,
+    recursive: bool,
+    depth: usize,
+    max_files: usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > 16 || out.len() >= max_files {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    items.sort();
+    for path in items {
+        if out.len() >= max_files {
+            break;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() && recursive {
+            collect_pdf_paths(&path, true, depth + 1, max_files, out);
+        } else if meta.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+        {
+            out.push(path);
+        }
+    }
 }
 
 fn main() -> ExitCode {

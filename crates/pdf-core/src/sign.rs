@@ -213,7 +213,16 @@ pub(crate) struct DerNode<'a> {
     indefinite: bool,
 }
 
+const MAX_DER_DEPTH: usize = 64;
+
 pub(crate) fn parse_der_one(bytes: &[u8], offset: usize) -> Option<(DerNode<'_>, usize)> {
+    parse_der_one_depth(bytes, offset, 0)
+}
+
+fn parse_der_one_depth(bytes: &[u8], offset: usize, depth: usize) -> Option<(DerNode<'_>, usize)> {
+    if depth > MAX_DER_DEPTH {
+        return None;
+    }
     let &tag = bytes.get(offset)?;
     let &first_len = bytes.get(offset + 1)?;
     let (content_start, content_end, next_offset, indefinite) = if first_len < 0x80 {
@@ -234,7 +243,7 @@ pub(crate) fn parse_der_one(bytes: &[u8], offset: usize) -> Option<(DerNode<'_>,
             if bytes[cur] == 0x00 && bytes[cur + 1] == 0x00 {
                 break (start, cur, cur + 2, true);
             }
-            let (_, nxt) = parse_der_one(bytes, cur)?;
+            let (_, nxt) = parse_der_one_depth(bytes, cur, depth + 1)?;
             if nxt <= cur {
                 return None;
             }
@@ -674,11 +683,13 @@ fn parse_cms_signed_data(raw: &[u8]) -> Option<ParsedCms> {
         signature = si_kids.get(cursor + 1).filter(|n| n.tag == 0x04).copied();
     }
 
-    // The certificate set is unordered: put the one named by the signer (issuer + serial) first.
-    if let Some(id) = signer_id
+    // The certificate set is unordered: select a single certificate matching the signer
+    // (issuer + serial) and use that same certificate for both verification and display.
+    let selected_cert_node = if let Some(id) = signer_id
         && id.tag == 0x30
         && let [issuer, serial] = der_children(id)[..]
-        && let Some(pos) = cert_nodes.iter().position(|c| {
+    {
+        cert_nodes.iter().copied().find(|c| {
             let Some(tbs) = der_children(*c).first().map(|n| der_children(*n)) else {
                 return false;
             };
@@ -686,31 +697,33 @@ fn parse_cms_signed_data(raw: &[u8]) -> Option<ParsedCms> {
             tbs.get(off).is_some_and(|n| n.raw == serial.raw)
                 && tbs.get(off + 2).is_some_and(|n| n.raw == issuer.raw)
         })
-    {
-        cert_nodes.swap(0, pos);
-    }
+    } else {
+        cert_nodes.first().copied()
+    };
 
-    let signature_verified = (|| {
-        let attrs = signed_attrs.filter(|a| !a.indefinite)?;
-        // Signed attributes are hashed as an explicit SET, not under their stored [0] tag.
-        let mut message = attrs.raw.to_vec();
-        message[0] = 0x31;
-        verify_with_spki(
-            &certificate_public_key(cert_nodes.first()?.raw)?,
-            digest_oid.as_deref()?,
-            sig_alg_oid.as_deref()?,
-            &message,
-            signature?.content,
-        )
-    })();
-
-    let cert = cert_nodes.into_iter().find_map(|c| {
+    let cert = selected_cert_node.and_then(|c| {
         parse_x509_cert(
             c,
             digest_oid.as_deref().unwrap_or(""),
             sig_alg_oid.as_deref().unwrap_or(""),
         )
     });
+
+    let signature_verified = (|| {
+        let _ = cert.as_ref()?;
+        let cert_node = selected_cert_node?;
+        let attrs = signed_attrs.filter(|a| !a.indefinite)?;
+        // Signed attributes are hashed as an explicit SET, not under their stored [0] tag.
+        let mut message = attrs.raw.to_vec();
+        message[0] = 0x31;
+        verify_with_spki(
+            &certificate_public_key(cert_node.raw)?,
+            digest_oid.as_deref()?,
+            sig_alg_oid.as_deref()?,
+            &message,
+            signature?.content,
+        )
+    })();
 
     Some(ParsedCms {
         signature_verified,
@@ -1085,6 +1098,12 @@ pub(crate) fn inspect_signatures_bytes(raw_pdf: &[u8]) -> Result<Vec<SignatureIn
                         "corrupt".to_string(),
                         "Signature /ByteRange extends past end of file.".to_string(),
                     )
+                } else if !byte_range_gap_matches_contents(raw_pdf, br, &contents_bytes) {
+                    (
+                        "modified_after_signing".to_string(),
+                        "Bytes excluded by /ByteRange do not match the /Contents signature string."
+                            .to_string(),
+                    )
                 } else if let (Some(d_oid), Some(md)) =
                     (cms.digest_oid.as_deref(), cms.message_digest.as_deref())
                 {
@@ -1093,13 +1112,13 @@ pub(crate) fn inspect_signatures_bytes(raw_pdf: &[u8]) -> Result<Vec<SignatureIn
                             "signature_invalid".to_string(),
                             "The signature does not match the signer's certificate.".to_string(),
                         ),
-                        Some(true) if covers_whole => (
+                        Some(true) if signature_verified == Some(true) && covers_whole => (
                             "valid_digest".to_string(),
-                            if signature_verified == Some(true) {
-                                "Document unchanged since signing and signature matches the certificate. Trust in the issuing CA and revocation are not checked offline.".to_string()
-                            } else {
-                                "Signed byte-range digest matches. This signature algorithm cannot be checked offline.".to_string()
-                            },
+                            "Document unchanged since signing and signature matches the certificate. Trust in the issuing CA and revocation are not checked offline.".to_string(),
+                        ),
+                        Some(true) if covers_whole => (
+                            "unverifiable".to_string(),
+                            "Signed byte-range digest matches, but this signature algorithm cannot be verified offline.".to_string(),
                         ),
                         Some(true) => (
                             "modified_after_signing".to_string(),
@@ -1165,4 +1184,47 @@ pub(crate) fn inspect_signatures_bytes(raw_pdf: &[u8]) -> Result<Vec<SignatureIn
     }
 
     Ok(results)
+}
+
+fn decode_pdf_hex_string(bytes: &[u8]) -> Option<Vec<u8>> {
+    let trimmed = bytes.trim_ascii();
+    let inner = trimmed.strip_prefix(b"<")?.strip_suffix(b">")?;
+    let mut out = Vec::with_capacity(inner.len() / 2 + 1);
+    let mut high: Option<u8> = None;
+    for &b in inner {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        let nibble = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        if let Some(h) = high.take() {
+            out.push((h << 4) | nibble);
+        } else {
+            high = Some(nibble);
+        }
+    }
+    if let Some(h) = high {
+        out.push(h << 4);
+    }
+    Some(out)
+}
+
+fn byte_range_gap_matches_contents(raw_pdf: &[u8], br: [u64; 4], contents_bytes: &[u8]) -> bool {
+    let Some(gap_start) = br[0]
+        .checked_add(br[1])
+        .and_then(|v| usize::try_from(v).ok())
+    else {
+        return false;
+    };
+    let Ok(gap_end) = usize::try_from(br[2]) else {
+        return false;
+    };
+    let Some(gap) = raw_pdf.get(gap_start..gap_end) else {
+        return false;
+    };
+    decode_pdf_hex_string(gap).is_some_and(|decoded| decoded == contents_bytes)
 }

@@ -108,6 +108,8 @@ fn file_name_of(path: &str) -> String {
 
 #[component]
 pub fn InsertPagesDialog(
+    /// Tab id of the open document the pages are inserted into.
+    base_tab_id: Signal<String>,
     /// Path of the open document the pages are inserted into.
     base_path: Signal<String>,
     /// Page count of the open document, for destination validation.
@@ -117,8 +119,8 @@ pub fn InsertPagesDialog(
     /// Mirrors whether an insertion is running, so the parent does not
     /// close the dialog out from under it (Escape).
     busy_mirror: RwSignal<bool>,
-    /// `(output_path, inserted_count)` once the insertion succeeded.
-    on_done: Callback<(String, u32)>,
+    /// `(tab_id, source_path, output_path, inserted_count)` once the insertion succeeded.
+    on_done: Callback<(String, String, String, u32)>,
     on_close: Callback<()>,
 ) -> impl IntoView {
     let i18n = use_i18n();
@@ -309,6 +311,7 @@ pub fn InsertPagesDialog(
                 })
                 .collect()
         });
+        let src_tab_id = base_tab_id.get_untracked();
         let input = base_path.get_untracked();
         busy.set(true);
         wasm_bindgen_futures::spawn_local(async move {
@@ -316,7 +319,7 @@ pub fn InsertPagesDialog(
                 let out = tauri_api::create_temp_output("insert_pages").await?;
                 let count =
                     tauri_api::insert_pages_from_files(&input, &sources, destination, &out).await?;
-                Ok::<(String, u32), String>((out, count))
+                Ok::<(String, String, String, u32), String>((src_tab_id, input, out, count))
             }
             .await;
             busy.set(false);

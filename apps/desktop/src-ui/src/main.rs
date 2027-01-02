@@ -4,6 +4,7 @@ mod app;
 mod components;
 mod i18n;
 mod icons;
+mod ink;
 mod tauri_api;
 mod tool_registry;
 mod types;
