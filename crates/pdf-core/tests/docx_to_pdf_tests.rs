@@ -329,3 +329,74 @@ fn docx_headers_footers_page_fields_and_footnotes() {
     assert!(!page2.contains("Source note"), "{page2:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn docx_links_colors_fonts_and_breaks() {
+    let dir = temp_dir("stage2");
+    let docx = dir.join("links.docx");
+    let pdf = dir.join("links.pdf");
+    let document = r#"<?xml version="1.0"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>
+<w:p><w:r><w:t>Visit</w:t></w:r>
+  <w:hyperlink r:id="rId20"><w:r><w:t>our site</w:t></w:r></w:hyperlink>
+  <w:r><w:t>or jump</w:t></w:r>
+  <w:hyperlink w:anchor="target"><w:r><w:t>to the target</w:t></w:r></w:hyperlink>
+  <w:hyperlink r:id="rId21"><w:r><w:t>unsafe link</w:t></w:r></w:hyperlink></w:p>
+<w:p><w:pPr><w:pStyle w:val="Accent"/></w:pPr><w:r><w:t>Styled accent paragraph</w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:color w:themeColor="accent1" w:themeTint="80"/><w:highlight w:val="yellow"/><w:u w:val="single"/></w:rPr><w:t>Theme highlighted underlined</w:t></w:r></w:p>
+<w:p><w:r><w:rPr><w:rFonts w:ascii="Georgia"/><w:sz w:val="28"/></w:rPr><w:t>Serif sample text</w:t></w:r>
+  <w:r><w:rPr><w:rFonts w:ascii="Consolas"/></w:rPr><w:t>mono_sample()</w:t></w:r></w:p>
+<w:p><w:pPr><w:bidi/></w:pPr><w:r><w:rPr><w:sz w:val="20"/><w:szCs w:val="36"/><w:bCs/></w:rPr><w:t>نص عربي بحجم معقد</w:t></w:r></w:p>
+<w:p><w:r><w:t>Before line break</w:t><w:br/><w:t>after line break</w:t><w:br w:type="page"/><w:t>On page two</w:t></w:r></w:p>
+<w:p><w:bookmarkStart w:id="1" w:name="target"/><w:r><w:t>Bookmark target here</w:t></w:r><w:bookmarkEnd w:id="1"/></w:p>
+</w:body></w:document>"#;
+    let rels = r#"<?xml version="1.0"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId20" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com/paperbat" TargetMode="External"/>
+  <Relationship Id="rId21" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="javascript:alert(1)" TargetMode="External"/>
+</Relationships>"#;
+    let styles = r#"<?xml version="1.0"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri"/><w:sz w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults>
+  <w:style w:type="paragraph" w:styleId="Accent"><w:name w:val="Accent"/>
+    <w:rPr><w:color w:val="C00000"/><w:b/></w:rPr></w:style>
+</w:styles>"#;
+    let theme = r#"<?xml version="1.0"?>
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements>
+<a:clrScheme name="Office">
+  <a:dk1><a:sysClr val="windowText" lastClr="000000"/></a:dk1>
+  <a:lt1><a:sysClr val="window" lastClr="FFFFFF"/></a:lt1>
+  <a:accent1><a:srgbClr val="4472C4"/></a:accent1>
+  <a:hlink><a:srgbClr val="0563C1"/></a:hlink>
+</a:clrScheme></a:themeElements></a:theme>"#;
+    write_docx(
+        &docx,
+        &[
+            ("word/document.xml", document.as_bytes().to_vec()),
+            ("word/_rels/document.xml.rels", rels.as_bytes().to_vec()),
+            ("word/styles.xml", styles.as_bytes().to_vec()),
+            ("word/theme/theme1.xml", theme.as_bytes().to_vec()),
+        ],
+    );
+    let pages = docx_to_pdf(&docx, &pdf).expect("convert stage2 docx");
+    assert_eq!(pages, 2, "explicit page break makes two pages");
+    let page1 = extract_text(&pdf, Some(&[1])).unwrap();
+    let page2 = extract_text(&pdf, Some(&[2])).unwrap();
+    assert!(page1.contains("our site"), "{page1:?}");
+    assert!(page1.contains("Styled accent paragraph"), "{page1:?}");
+    assert!(page1.contains("Serif sample text"), "{page1:?}");
+    assert!(page2.contains("On page two"), "{page2:?}");
+    assert!(page2.contains("Bookmark target here"), "{page2:?}");
+    // Link annotations: external URI + internal GoTo; unsafe scheme dropped.
+    let bytes = std::fs::read(&pdf).unwrap();
+    let raw = String::from_utf8_lossy(&bytes);
+    assert!(raw.contains("/Link"), "link annotation missing");
+    assert!(
+        raw.contains("https://example.com/paperbat"),
+        "external URI missing"
+    );
+    assert!(raw.contains("/GoTo"), "internal destination missing");
+    assert!(!raw.contains("javascript:"), "unsafe scheme leaked");
+    let _ = std::fs::remove_dir_all(&dir);
+}
