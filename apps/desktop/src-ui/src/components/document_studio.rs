@@ -5038,6 +5038,41 @@ pub fn DocumentStudio(
                         Ok(None)
                     }
                 }
+                "csv" => {
+                    if let Some(out) =
+                        tauri_api::pick_save_with_ext(&format!("{stem}.csv"), "CSV Tables", "csv")
+                            .await
+                    {
+                        tauri_api::export_tables_csv(&path, &out).await.map(|n| {
+                            Some(i18n.tf(
+                                "studio.status.exported_csv",
+                                "Exported {count} table(s) to CSV -> {out}",
+                                &[("count", &n.to_string()), ("out", &out)],
+                            ))
+                        })
+                    } else {
+                        Ok(None)
+                    }
+                }
+                "xlsx" => {
+                    if let Some(out) = tauri_api::pick_save_with_ext(
+                        &format!("{stem}.xlsx"),
+                        "Excel Workbook",
+                        "xlsx",
+                    )
+                    .await
+                    {
+                        tauri_api::export_tables_xlsx(&path, &out).await.map(|n| {
+                            Some(i18n.tf(
+                                "studio.status.exported_xlsx",
+                                "Exported {count} table(s) to Excel (.xlsx) -> {out}",
+                                &[("count", &n.to_string()), ("out", &out)],
+                            ))
+                        })
+                    } else {
+                        Ok(None)
+                    }
+                }
                 img_fmt => {
                     if let Some(dir) = tauri_api::pick_output_dir().await {
                         tauri_api::export_images(&path, &dir, img_fmt, 150.0, None)
@@ -7497,6 +7532,8 @@ pub fn DocumentStudio(
                                             <option value="docx">{move || i18n.t("studio.export.docx", "Microsoft Word (.docx)")}</option>
                                             <option value="md">{move || i18n.t("studio.export.md", "Markdown (.md)")}</option>
                                             <option value="html">{move || i18n.t("studio.export.html", "Standalone Web Page (.html)")}</option>
+                                            <option value="csv">{move || i18n.t("studio.export.csv", "Tables as CSV (.csv)")}</option>
+                                            <option value="xlsx">{move || i18n.t("studio.export.xlsx", "Tables as Excel (.xlsx)")}</option>
                                             <option value="png">{move || i18n.t("studio.export.png", "PNG Images (150 DPI)")}</option>
                                             <option value="jpeg">{move || i18n.t("studio.export.jpeg", "JPEG Images (150 DPI)")}</option>
                                         </select>

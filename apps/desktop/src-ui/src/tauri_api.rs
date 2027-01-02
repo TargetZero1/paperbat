@@ -1529,6 +1529,22 @@ pub async fn export_html(input: &str, output: &str) -> Result<u32, String> {
     .await
 }
 
+pub async fn export_tables_csv(input: &str, output: &str) -> Result<usize, String> {
+    tauri_invoke(
+        "cmd_export_tables_csv",
+        &serde_json::json!({ "input": input, "output": output }),
+    )
+    .await
+}
+
+pub async fn export_tables_xlsx(input: &str, output: &str) -> Result<usize, String> {
+    tauri_invoke(
+        "cmd_export_tables_xlsx",
+        &serde_json::json!({ "input": input, "output": output }),
+    )
+    .await
+}
+
 pub async fn list_bookmarks(path: &str) -> Result<Vec<BookmarkItem>, String> {
     tauri_invoke("cmd_list_bookmarks", &serde_json::json!({ "path": path })).await
 }

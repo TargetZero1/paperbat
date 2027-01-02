@@ -30,8 +30,9 @@ use pdf_core::{
     add_text_markup, add_watermark, annotate_measurement, build_or_update_search_index, burst_pdf, compare_pdfs,
     compress_pdf, create_identity_pkcs12, create_sample_pdf, create_template_pdf_localized,
     crop_page_to_rect, crop_pages, delete_annotation, delete_pdf_image, docx_to_pdf, edit_ink,
-    edit_text_block_styled, export_bibtex_library, export_pages_to_images, export_to_docx,
-    export_to_html, export_to_markdown, extract_citation, extract_signature_image, extract_text,
+    edit_text_block_styled, export_bibtex_library, export_pages_to_images, export_tables_to_csv,
+    export_tables_to_xlsx, export_to_docx, export_to_html, export_to_markdown, extract_citation,
+    extract_signature_image, extract_text,
     fill_form_fields, find_and_replace_text, find_supporting_quotes, flatten_pdf, images_to_pdf,
     insert_blank_page, insert_image_on_page, insert_pages_from_files, inspect_page_elements,
     inspect_pdf, inspect_pdf_unlocked, inspect_signatures, list_annotations, list_bookmarks,
@@ -1422,6 +1423,26 @@ async fn cmd_export_html(input: String, output: String) -> Result<usize, String>
 }
 
 #[tauri::command]
+async fn cmd_export_tables_csv(input: String, output: String) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        export_tables_to_csv(&PathBuf::from(input), None, &PathBuf::from(output))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_export_tables_xlsx(input: String, output: String) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        export_tables_to_xlsx(&PathBuf::from(input), None, &PathBuf::from(output))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn cmd_list_bookmarks(path: String) -> Result<Vec<BookmarkItem>, String> {
     tauri::async_runtime::spawn_blocking(move || list_bookmarks(&PathBuf::from(path)))
         .await
@@ -2353,6 +2374,8 @@ pub fn run() {
             cmd_export_docx,
             cmd_export_markdown,
             cmd_export_html,
+            cmd_export_tables_csv,
+            cmd_export_tables_xlsx,
             cmd_list_bookmarks,
             cmd_set_bookmarks,
             cmd_list_form_fields,
