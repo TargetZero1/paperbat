@@ -25,7 +25,7 @@ use pdf_core::{
     NormalizedRect, OcrResult, OcrRunOptions, OcrStatus, PageEditableContent, PageSizePreset,
     PageTransform,
     PdfAConversionReport, PdfALevel, PdfAReport, PdfCitation, PdfError, PdfMetadata, PdfRenderCache,
-    PdfSummary, PreflightProfile, PreflightReport, QuoteCitation,
+    PdfSummary, PreflightProfile, PreflightReport, ProtectPermissions, QuoteCitation,
     RedactPreset, RgbColor, SanitizeReport, SearchHit, SignatureExtractOptions, SignatureInfo,
     SigningIdentity,
     SigningIdentityInfo, SigningTime, StoredInkStroke, SystemFontFamily, TemplateKind,
@@ -43,6 +43,7 @@ use pdf_core::{
     inspect_pdf, inspect_pdf_unlocked, inspect_signatures, list_annotations, list_bookmarks,
     list_form_fields, list_ink_strokes, list_system_fonts, merge_pdfs, ocr_pdf_with_progress,
     ocr_status, parse_page_ranges, preflight_audit_with_profile, probe_insert_file, protect_pdf,
+    protect_pdf_with_permissions,
     read_image_preview_png, redact_text_patterns, reorder_and_transform, replace_pdf_image,
     resize_pages, rotate_pdf_image, sanitize_metadata, sanitize_pdf_deep, search_local_index,
     search_text, set_bookmarks,
@@ -1376,14 +1377,34 @@ async fn cmd_create_template_pdf(
 }
 
 #[tauri::command]
-async fn cmd_protect_pdf(input: String, password: String, output: String) -> Result<(), String> {
+async fn cmd_protect_pdf(
+    input: String,
+    password: String,
+    owner_password: Option<String>,
+    permissions: Option<ProtectPermissions>,
+    output: String,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        protect_pdf(
-            &PathBuf::from(input),
-            &password,
-            None,
-            &PathBuf::from(output),
-        )
+        let owner = owner_password
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(perms) = permissions {
+            protect_pdf_with_permissions(
+                &PathBuf::from(input),
+                &password,
+                owner,
+                &PathBuf::from(output),
+                perms,
+            )
+        } else {
+            protect_pdf(
+                &PathBuf::from(input),
+                &password,
+                owner,
+                &PathBuf::from(output),
+            )
+        }
     })
     .await
     .map_err(|e| e.to_string())?

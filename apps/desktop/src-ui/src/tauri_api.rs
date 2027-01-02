@@ -1217,10 +1217,47 @@ pub async fn add_watermark(
     .await
 }
 
-pub async fn protect_pdf(input: &str, password: &str, output: &str) -> Result<(), String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectPermissions {
+    pub allow_printing: bool,
+    pub allow_high_quality_printing: bool,
+    pub allow_copying: bool,
+    pub allow_modifying: bool,
+    pub allow_annotations: bool,
+    pub allow_form_filling: bool,
+    pub allow_document_assembly: bool,
+}
+
+impl Default for ProtectPermissions {
+    fn default() -> Self {
+        Self {
+            allow_printing: true,
+            allow_high_quality_printing: true,
+            allow_copying: true,
+            allow_modifying: true,
+            allow_annotations: true,
+            allow_form_filling: true,
+            allow_document_assembly: true,
+        }
+    }
+}
+
+pub async fn protect_pdf(
+    input: &str,
+    password: &str,
+    owner_password: Option<&str>,
+    permissions: &ProtectPermissions,
+    output: &str,
+) -> Result<(), String> {
     tauri_invoke_unit(
         "cmd_protect_pdf",
-        &serde_json::json!({ "input": input, "password": password, "output": output }),
+        &serde_json::json!({
+            "input": input,
+            "password": password,
+            "ownerPassword": owner_password,
+            "permissions": permissions,
+            "output": output,
+        }),
     )
     .await
 }
@@ -2366,7 +2403,7 @@ mod insert_wire_tests {
     use super::{
         BookmarkItem, DocumentDiffReport, FormFieldKind, InsertDestination, InsertSource,
         NewFormField, NormalizedRect, PatternRedactReport, PdfAConversionReport, PdfALevel,
-        PdfAReport, PdfASeverity, SanitizeReport,
+        PdfAReport, PdfASeverity, ProtectPermissions, SanitizeReport,
     };
 
     #[test]
@@ -2501,5 +2538,20 @@ mod insert_wire_tests {
         assert_eq!(diff.pages_changed, 1);
         assert_eq!(diff.pages[1].page_number, 2);
         assert_eq!(diff.pages[1].status, "modified");
+    }
+
+    #[test]
+    fn protect_permissions_dto_matches_backend_wire_shape() {
+        let perms = ProtectPermissions {
+            allow_printing: true,
+            allow_high_quality_printing: false,
+            allow_copying: false,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&perms).unwrap();
+        assert!(json.contains(r#""allow_printing":true"#));
+        assert!(json.contains(r#""allow_high_quality_printing":false"#));
+        assert!(json.contains(r#""allow_copying":false"#));
+        assert!(json.contains(r#""allow_document_assembly":true"#));
     }
 }

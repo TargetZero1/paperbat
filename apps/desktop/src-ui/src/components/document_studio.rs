@@ -13,8 +13,8 @@ use crate::tauri_api::{
     EditableImageBlock, EditableObjectKind, EditableTextBlock, FormFieldInfo, HeaderFooterConfig,
     InkPoint, NormPoint, NormalizedRect, PageEditableContent, PageInfo, PageTransform,
     PatternRedactReport, PdfAConversionReport, PdfAReport, PdfSummary, PreflightReport,
-    RenderedPage, RgbColor, SearchHit, SignatureInfo, SystemFontFamily, format_bytes, hex_to_rgb,
-    rgb_to_hex,
+    ProtectPermissions, RenderedPage, RgbColor, SearchHit, SignatureInfo, SystemFontFamily,
+    format_bytes, hex_to_rgb, rgb_to_hex,
 };
 use crate::tool_registry::HomePrefs;
 use crate::types::{AppliedEdit, AppliedSignature, OpenTab, OrganizeGridItem, StatusKind};
@@ -1824,6 +1824,14 @@ pub fn DocumentStudio(
         signal(init_home_prefs.default_compress_preset.clone());
     let (export_format, set_export_format) = signal(init_home_prefs.default_export_format.clone());
     let (password_input, set_password_input) = signal(String::new());
+    let (owner_password_input, set_owner_password_input) = signal(String::new());
+    let (perm_print, set_perm_print) = signal(true);
+    let (perm_hq_print, set_perm_hq_print) = signal(true);
+    let (perm_copy, set_perm_copy) = signal(true);
+    let (perm_modify, set_perm_modify) = signal(true);
+    let (perm_annotate, set_perm_annotate) = signal(true);
+    let (perm_forms, set_perm_forms) = signal(true);
+    let (perm_assemble, set_perm_assemble) = signal(true);
     let (watermark_text, set_watermark_text) =
         signal(init_home_prefs.default_watermark_text.clone());
     let (watermark_opacity, set_watermark_opacity) = signal::<f32>(0.2);
@@ -6491,7 +6499,19 @@ pub fn DocumentStudio(
             };
             set_busy.try_set(true);
             if is_protect {
-                match tauri_api::protect_pdf(&path, &pw, &out).await {
+                let owner_pw = owner_password_input.get_untracked();
+                let owner_opt = (!owner_pw.trim().is_empty()).then_some(owner_pw);
+                let perms = ProtectPermissions {
+                    allow_printing: perm_print.get_untracked(),
+                    allow_high_quality_printing: perm_print.get_untracked()
+                        && perm_hq_print.get_untracked(),
+                    allow_copying: perm_copy.get_untracked(),
+                    allow_modifying: perm_modify.get_untracked(),
+                    allow_annotations: perm_annotate.get_untracked(),
+                    allow_form_filling: perm_forms.get_untracked(),
+                    allow_document_assembly: perm_assemble.get_untracked(),
+                };
+                match tauri_api::protect_pdf(&path, &pw, owner_opt.as_deref(), &perms, &out).await {
                     Ok(()) => {
                         on_status.run((
                             StatusKind::Ok,
@@ -6502,6 +6522,7 @@ pub fn DocumentStudio(
                             ),
                         ));
                         set_password_input.try_set(String::new());
+                        set_owner_password_input.try_set(String::new());
                     }
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 }
@@ -8254,6 +8275,51 @@ pub fn DocumentStudio(
                                             placeholder=move || i18n.t("studio.password_ph", "Enter password…")
                                         />
                                     </div>
+                                    <Show when=move || active_tool.get() == Some(StudioToolId::Protect)>
+                                        <div style="display:flex;flex-direction:column;gap:6px;margin-top:4px">
+                                            <div>
+                                                <label>{move || i18n.t("studio.protect.owner_label", "Owner Password (optional)")}</label>
+                                                <input
+                                                    type="password"
+                                                    class="input"
+                                                    prop:value=move || owner_password_input.get()
+                                                    on:input=move |ev| set_owner_password_input.set(event_target_value(&ev))
+                                                    placeholder=move || i18n.t("studio.protect.owner_ph", "Leave blank to match open password")
+                                                />
+                                            </div>
+                                            <div style="font-size:11px;font-weight:600;color:var(--text-muted);margin-top:2px">
+                                                {move || i18n.t("studio.protect.permissions_title", "Viewer Permissions (PDF 2.0)")}
+                                            </div>
+                                            <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;cursor:pointer">
+                                                <input type="checkbox" prop:checked=move || perm_print.get() on:change=move |ev| set_perm_print.set(event_target_checked(&ev)) />
+                                                <span>{move || i18n.t("studio.protect.perm_print", "Allow printing")}</span>
+                                            </label>
+                                            <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;padding-left:16px;cursor:pointer">
+                                                <input type="checkbox" disabled=move || !perm_print.get() prop:checked=move || perm_print.get() && perm_hq_print.get() on:change=move |ev| set_perm_hq_print.set(event_target_checked(&ev)) />
+                                                <span>{move || i18n.t("studio.protect.perm_hq_print", "Allow high-quality printing")}</span>
+                                            </label>
+                                            <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;cursor:pointer">
+                                                <input type="checkbox" prop:checked=move || perm_copy.get() on:change=move |ev| set_perm_copy.set(event_target_checked(&ev)) />
+                                                <span>{move || i18n.t("studio.protect.perm_copy", "Allow copying text & images")}</span>
+                                            </label>
+                                            <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;cursor:pointer">
+                                                <input type="checkbox" prop:checked=move || perm_modify.get() on:change=move |ev| set_perm_modify.set(event_target_checked(&ev)) />
+                                                <span>{move || i18n.t("studio.protect.perm_modify", "Allow modifying content")}</span>
+                                            </label>
+                                            <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;cursor:pointer">
+                                                <input type="checkbox" prop:checked=move || perm_annotate.get() on:change=move |ev| set_perm_annotate.set(event_target_checked(&ev)) />
+                                                <span>{move || i18n.t("studio.protect.perm_annotate", "Allow adding comments & markups")}</span>
+                                            </label>
+                                            <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;cursor:pointer">
+                                                <input type="checkbox" prop:checked=move || perm_forms.get() on:change=move |ev| set_perm_forms.set(event_target_checked(&ev)) />
+                                                <span>{move || i18n.t("studio.protect.perm_forms", "Allow filling form fields")}</span>
+                                            </label>
+                                            <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;cursor:pointer">
+                                                <input type="checkbox" prop:checked=move || perm_assemble.get() on:change=move |ev| set_perm_assemble.set(event_target_checked(&ev)) />
+                                                <span>{move || i18n.t("studio.protect.perm_assemble", "Allow assembling pages (insert/rotate/delete)")}</span>
+                                            </label>
+                                        </div>
+                                    </Show>
                                     <button
                                         type="button"
                                         class="btn btn-primary"

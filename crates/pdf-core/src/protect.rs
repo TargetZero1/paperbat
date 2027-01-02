@@ -3,6 +3,7 @@ use lopdf::{
     EncryptionState, EncryptionVersion, Permissions,
     encryption::crypt_filters::{Aes256CryptFilter, CryptFilter},
 };
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -11,7 +12,8 @@ use std::sync::Arc;
 ///
 /// PDF permission flags are advisory and depend on viewer enforcement; they are
 /// not a substitute for encryption or a guarantee against determined extraction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProtectPermissions {
     pub allow_printing: bool,
     pub allow_high_quality_printing: bool,
