@@ -11,9 +11,9 @@ use crate::ink::{self, INK_WIDTHS, InkSession, PageSlot};
 use crate::tauri_api::{
     self, BookmarkItem, CompareReport, CropMargins, DocumentAnnotation, EditableImageBlock,
     EditableObjectKind, EditableTextBlock, FormFieldInfo, HeaderFooterConfig, InkPoint, NormPoint,
-    NormalizedRect, PageEditableContent, PageInfo, PageTransform, PatternRedactReport, PdfSummary,
-    PreflightReport, RenderedPage, RgbColor, SearchHit, SignatureInfo, SystemFontFamily,
-    format_bytes, hex_to_rgb, rgb_to_hex,
+    NormalizedRect, PageEditableContent, PageInfo, PageTransform, PatternRedactReport,
+    PdfAConversionReport, PdfAReport, PdfSummary, PreflightReport, RenderedPage, RgbColor,
+    SearchHit, SignatureInfo, SystemFontFamily, format_bytes, hex_to_rgb, rgb_to_hex,
 };
 use crate::tool_registry::HomePrefs;
 use crate::types::{AppliedEdit, AppliedSignature, OpenTab, OrganizeGridItem, StatusKind};
@@ -1977,6 +1977,12 @@ pub fn DocumentStudio(
     let (new_field_readonly, set_new_field_readonly) = signal(false);
     let (signatures_info, set_signatures_info) = signal::<Option<Vec<SignatureInfo>>>(None);
     let (preflight, set_preflight) = signal::<Option<PreflightReport>>(None);
+    let (preflight_profile, set_preflight_profile) = signal("standard".to_string());
+    let (pdfa_level, set_pdfa_level) = signal("pdfa-2b".to_string());
+    let (pdfa_embed_fonts, set_pdfa_embed_fonts) = signal(true);
+    let (pdfa_report, set_pdfa_report) = signal::<Option<PdfAReport>>(None);
+    let (pdfa_conversion, set_pdfa_conversion) = signal::<Option<PdfAConversionReport>>(None);
+    let (pdfa_busy, set_pdfa_busy) = signal(false);
 
     // In-place Edit Mode state
     let (editable_content, set_editable_content) = signal::<Option<PageEditableContent>>(None);
@@ -3019,6 +3025,8 @@ pub fn DocumentStudio(
             set_form_draft.set(HashMap::new());
             set_signatures_info.set(None);
             set_preflight.set(None);
+            set_pdfa_report.set(None);
+            set_pdfa_conversion.set(None);
             ink.path_changed(&current.id, &current.meta.file_path);
             if tab_changed {
                 // Strokes belong to the document they were drawn on.
@@ -3633,8 +3641,9 @@ pub fn DocumentStudio(
                 load_signatures();
             }
             Some(RightDrawerTab::Preflight) if preflight.with_untracked(Option::is_none) => {
+                let profile = preflight_profile.get_untracked();
                 wasm_bindgen_futures::spawn_local(async move {
-                    match tauri_api::preflight_audit(&path).await {
+                    match tauri_api::preflight_audit_with_profile(&path, &profile).await {
                         Ok(rep) => {
                             set_preflight.try_set(Some(rep));
                         }
@@ -11119,6 +11128,35 @@ pub fn DocumentStudio(
 
                             Some(RightDrawerTab::Preflight) => view! {
                                 <div style="padding:12px;overflow-y:auto;display:flex;flex-direction:column;gap:10px;font-size:12px">
+                                    <label style="font-size:11px;color:var(--text-muted);display:flex;flex-direction:column;gap:4px">
+                                        {move || i18n.t("studio.preflight.profile", "Preflight profile")}
+                                        <select
+                                            class="select"
+                                            style="width:100%"
+                                            prop:value=move || preflight_profile.get()
+                                            on:change=move |ev| {
+                                                let next = event_target_value(&ev);
+                                                set_preflight_profile.set(next.clone());
+                                                set_preflight.set(None);
+                                                let path = tab.with_untracked(|t| t.meta.file_path.clone());
+                                                wasm_bindgen_futures::spawn_local(async move {
+                                                    match tauri_api::preflight_audit_with_profile(&path, &next).await {
+                                                        Ok(rep) => {
+                                                            set_preflight.try_set(Some(rep));
+                                                        }
+                                                        Err(err) => on_status.run((StatusKind::Err, err)),
+                                                    }
+                                                });
+                                            }
+                                        >
+                                            <option value="standard">{move || i18n.t("studio.preflight.profile_standard", "Standard")}</option>
+                                            <option value="screen">{move || i18n.t("studio.preflight.profile_screen", "Screen / Web")}</option>
+                                            <option value="print-300dpi">{move || i18n.t("studio.preflight.profile_print", "Print (300 DPI)")}</option>
+                                            <option value="pdfa-1b">"PDF/A-1b"</option>
+                                            <option value="pdfa-2b">"PDF/A-2b"</option>
+                                            <option value="pdfa-3b">"PDF/A-3b"</option>
+                                        </select>
+                                    </label>
                                     {move || match preflight.get() {
                                         None => view! {
                                             <p style="color:var(--text-muted)">{move || i18n.t("studio.preflight.auditing", "Auditing PDF structure…")}</p>
@@ -11162,6 +11200,176 @@ pub fn DocumentStudio(
                                             }.into_any()
                                         }
                                     }}
+                                    <div style="border-top:1px solid var(--border);padding-top:10px;display:flex;flex-direction:column;gap:8px">
+                                        <strong>{move || i18n.t("studio.preflight.pdfa_title", "PDF/A Archival Validation & Conversion")}</strong>
+                                        <label style="font-size:11px;color:var(--text-muted);display:flex;flex-direction:column;gap:4px">
+                                            {move || i18n.t("studio.preflight.pdfa_level", "Target level")}
+                                            <select
+                                                class="select"
+                                                style="width:100%"
+                                                prop:value=move || pdfa_level.get()
+                                                on:change=move |ev| set_pdfa_level.set(event_target_value(&ev))
+                                            >
+                                                <option value="pdfa-1b">"PDF/A-1b"</option>
+                                                <option value="pdfa-2b">"PDF/A-2b"</option>
+                                                <option value="pdfa-3b">"PDF/A-3b"</option>
+                                            </select>
+                                        </label>
+                                        <label style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-muted);cursor:pointer">
+                                            <input
+                                                type="checkbox"
+                                                prop:checked=move || pdfa_embed_fonts.get()
+                                                on:change=move |ev| set_pdfa_embed_fonts.set(event_target_checked(&ev))
+                                            />
+                                            <span>{move || i18n.t("studio.preflight.pdfa_embed_fonts", "Embed Standard-14 replacement fonts")}</span>
+                                        </label>
+                                        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
+                                            <button
+                                                class="btn"
+                                                disabled=move || pdfa_busy.get()
+                                                on:click=move |_| {
+                                                    let path = tab.with_untracked(|t| t.meta.file_path.clone());
+                                                    let level = pdfa_level.get_untracked();
+                                                    set_pdfa_busy.set(true);
+                                                    wasm_bindgen_futures::spawn_local(async move {
+                                                        match tauri_api::validate_pdfa(&path, &level).await {
+                                                            Ok(rep) => {
+                                                                set_pdfa_report.try_set(Some(rep));
+                                                            }
+                                                            Err(err) => on_status.run((StatusKind::Err, err)),
+                                                        }
+                                                        set_pdfa_busy.try_set(false);
+                                                    });
+                                                }
+                                            >
+                                                {move || i18n.t("studio.preflight.pdfa_validate", "Validate PDF/A")}
+                                            </button>
+                                            <button
+                                                class="btn btn-primary"
+                                                disabled=move || pdfa_busy.get()
+                                                on:click=move |_| {
+                                                    let (path, file_name) = tab.with_untracked(|t| {
+                                                        (t.meta.file_path.clone(), t.meta.file_name.clone())
+                                                    });
+                                                    let level = pdfa_level.get_untracked();
+                                                    let embed = pdfa_embed_fonts.get_untracked();
+                                                    let default_name = format!("{}-pdfa.pdf", strip_pdf_ext(&file_name));
+                                                    set_pdfa_busy.set(true);
+                                                    wasm_bindgen_futures::spawn_local(async move {
+                                                        if let Some(out) = tauri_api::pick_save_pdf(&default_name).await {
+                                                            match tauri_api::convert_to_pdfa(&path, &level, embed, &out).await {
+                                                                Ok(conv) => {
+                                                                    let level_label = match level.as_str() {
+                                                                        "pdfa-1b" => "PDF/A-1b",
+                                                                        "pdfa-3b" => "PDF/A-3b",
+                                                                        _ => "PDF/A-2b",
+                                                                    };
+                                                                    let msg = if conv.compliant {
+                                                                        i18n.tf(
+                                                                            "studio.status.pdfa_converted_ok",
+                                                                            "Saved compliant {level} copy -> {out}",
+                                                                            &[("level", level_label), ("out", &out)],
+                                                                        )
+                                                                    } else {
+                                                                        let count = conv.remaining_errors.len().to_string();
+                                                                        i18n.tf(
+                                                                            "studio.status.pdfa_converted_partial",
+                                                                            "Saved {level} copy with {count} remaining issue(s) -> {out}",
+                                                                            &[("level", level_label), ("count", &count), ("out", &out)],
+                                                                        )
+                                                                    };
+                                                                    on_status.run((StatusKind::Ok, msg));
+                                                                    set_pdfa_conversion.try_set(Some(conv));
+                                                                }
+                                                                Err(err) => on_status.run((StatusKind::Err, err)),
+                                                            }
+                                                        }
+                                                        set_pdfa_busy.try_set(false);
+                                                    });
+                                                }
+                                            >
+                                                {move || i18n.t("studio.preflight.pdfa_convert", "Convert to PDF/A…")}
+                                            </button>
+                                        </div>
+                                        {move || pdfa_report.get().map(|rep| {
+                                            let badge_color = if rep.compliant { "#4ade80" } else { "#f59e0b" };
+                                            let is_ok = rep.compliant;
+                                            let has_xmp = rep.has_xmp_metadata;
+                                            let has_oi = rep.has_output_intent;
+                                            let errors = rep.errors;
+                                            let err_count = errors.len().to_string();
+                                            let has_errors = !errors.is_empty();
+                                            let warnings = rep.warnings;
+                                            let warn_count = warnings.len().to_string();
+                                            let has_warnings = !warnings.is_empty();
+                                            view! {
+                                                <div style="padding:8px;border-radius:6px;background:var(--bg-input);border:1px solid var(--border);display:flex;flex-direction:column;gap:5px">
+                                                    <div style=format!("font-weight:700;color:{badge_color}")>
+                                                        {move || if is_ok {
+                                                            i18n.t("studio.preflight.pdfa_compliant", "Compliant")
+                                                        } else {
+                                                            i18n.t("studio.preflight.pdfa_non_compliant", "Not yet compliant")
+                                                        }}
+                                                    </div>
+                                                    <div><strong>{move || i18n.t("studio.preflight.pdfa_xmp", "XMP Metadata: ")}</strong>{move || if has_xmp { i18n.t("common.yes", "Yes") } else { i18n.t("common.no", "No") }}</div>
+                                                    <div><strong>{move || i18n.t("studio.preflight.pdfa_output_intent", "OutputIntent: ")}</strong>{move || if has_oi { i18n.t("common.yes", "Yes") } else { i18n.t("common.no", "No") }}</div>
+                                                    {has_errors.then(|| view! {
+                                                        <div style="color:#f87171">
+                                                            <strong>{move || i18n.tf("studio.preflight.pdfa_errors", "Errors ({count})", &[("count", &err_count)])}</strong>
+                                                            <ul style="padding-left:16px;margin:4px 0 0;display:flex;flex-direction:column;gap:3px">
+                                                                {errors.into_iter().map(|it| view! { <li>{format!("{}: {}", it.clause, it.message)}</li> }).collect_view()}
+                                                            </ul>
+                                                        </div>
+                                                    })}
+                                                    {has_warnings.then(|| view! {
+                                                        <div style="color:#fbbf24">
+                                                            <strong>{move || i18n.tf("studio.preflight.pdfa_warnings", "Warnings ({count})", &[("count", &warn_count)])}</strong>
+                                                            <ul style="padding-left:16px;margin:4px 0 0;display:flex;flex-direction:column;gap:3px">
+                                                                {warnings.into_iter().map(|it| view! { <li>{format!("{}: {}", it.clause, it.message)}</li> }).collect_view()}
+                                                            </ul>
+                                                        </div>
+                                                    })}
+                                                </div>
+                                            }
+                                        })}
+                                        {move || pdfa_conversion.get().map(|conv| {
+                                            let badge_color = if conv.compliant { "#4ade80" } else { "#f59e0b" };
+                                            let is_ok = conv.compliant;
+                                            let actions = conv.actions_taken;
+                                            let act_count = actions.len().to_string();
+                                            let has_actions = !actions.is_empty();
+                                            let remaining = conv.remaining_errors;
+                                            let rem_count = remaining.len().to_string();
+                                            let has_rem = !remaining.is_empty();
+                                            view! {
+                                                <div style="padding:8px;border-radius:6px;background:var(--bg-input);border:1px solid var(--border);display:flex;flex-direction:column;gap:5px">
+                                                    <div style=format!("font-weight:700;color:{badge_color}")>
+                                                        {move || if is_ok {
+                                                            i18n.t("studio.preflight.pdfa_compliant", "Compliant")
+                                                        } else {
+                                                            i18n.t("studio.preflight.pdfa_non_compliant", "Not yet compliant")
+                                                        }}
+                                                    </div>
+                                                    {has_actions.then(|| view! {
+                                                        <div>
+                                                            <strong>{move || i18n.tf("studio.preflight.pdfa_actions", "Actions taken ({count})", &[("count", &act_count)])}</strong>
+                                                            <ul style="padding-left:16px;margin:4px 0 0;display:flex;flex-direction:column;gap:3px">
+                                                                {actions.into_iter().map(|a| view! { <li>{a}</li> }).collect_view()}
+                                                            </ul>
+                                                        </div>
+                                                    })}
+                                                    {has_rem.then(|| view! {
+                                                        <div style="color:#f87171">
+                                                            <strong>{move || i18n.tf("studio.preflight.pdfa_remaining", "Remaining issues ({count})", &[("count", &rem_count)])}</strong>
+                                                            <ul style="padding-left:16px;margin:4px 0 0;display:flex;flex-direction:column;gap:3px">
+                                                                {remaining.into_iter().map(|it| view! { <li>{format!("{}: {}", it.clause, it.message)}</li> }).collect_view()}
+                                                            </ul>
+                                                        </div>
+                                                    })}
+                                                </div>
+                                            }
+                                        })}
+                                    </div>
                                 </div>
                             }.into_any(),
 

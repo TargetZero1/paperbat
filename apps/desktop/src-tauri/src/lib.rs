@@ -22,13 +22,14 @@ use pdf_core::{
     InkStrokeRef, InsertDestination, InsertFileInfo, InsertSource, MeasurementCalibration,
     MeasurementKind, MeasurementResult, MeasurementUnit, NewFormField, NewIdentity, NormPoint,
     NormalizedRect, OcrResult, OcrRunOptions, OcrStatus, PageEditableContent, PageTransform,
-    PdfCitation, PdfError, PdfMetadata, PdfRenderCache, PdfSummary, PreflightReport, QuoteCitation,
+    PdfAConversionReport, PdfALevel, PdfAReport, PdfCitation, PdfError, PdfMetadata, PdfRenderCache,
+    PdfSummary, PreflightProfile, PreflightReport, QuoteCitation,
     RedactPreset, RgbColor, SearchHit, SignatureExtractOptions, SignatureInfo, SigningIdentity,
     SigningIdentityInfo, SigningTime, StoredInkStroke, SystemFontFamily, TemplateKind,
     TextEditStyle, TextMarkupKind, add_form_fields, add_header_footer_bates, add_highlight_rect,
     add_redact_rect, add_stamp, add_sticky_note, add_text_annotation_rich, add_text_highlight,
     add_text_markup, add_watermark, annotate_measurement, build_or_update_search_index, burst_pdf, compare_pdfs,
-    compress_pdf, create_identity_pkcs12, create_sample_pdf, create_template_pdf_localized,
+    compress_pdf, convert_to_pdfa_with_fonts, create_identity_pkcs12, create_sample_pdf, create_template_pdf_localized,
     crop_page_to_rect, crop_pages, delete_annotation, delete_pdf_image, docx_to_pdf, edit_ink,
     edit_text_block_styled, export_bibtex_library, export_pages_to_images, export_tables_to_csv,
     export_tables_to_xlsx, export_to_docx, export_to_html, export_to_markdown, extract_citation,
@@ -37,11 +38,12 @@ use pdf_core::{
     insert_blank_page, insert_image_on_page, insert_pages_from_files, inspect_page_elements,
     inspect_pdf, inspect_pdf_unlocked, inspect_signatures, list_annotations, list_bookmarks,
     list_form_fields, list_ink_strokes, list_system_fonts, merge_pdfs, ocr_pdf_with_progress,
-    ocr_status, parse_page_ranges, preflight_audit, probe_insert_file, protect_pdf,
+    ocr_status, parse_page_ranges, preflight_audit_with_profile, probe_insert_file, protect_pdf,
     read_image_preview_png, redact_text_patterns, reorder_and_transform, replace_pdf_image,
     rotate_pdf_image, sanitize_metadata, search_local_index, search_text, set_bookmarks,
     sign_pdf_with_certificate, split_pdf, split_pdf_by_bookmarks, stamp_signature_png_pages,
-    summarize_pdf, unlock_pdf, update_annotation, update_metadata, write_identity_file,
+    summarize_pdf, unlock_pdf, update_annotation, update_metadata, validate_pdfa,
+    write_identity_file,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1542,11 +1544,58 @@ async fn cmd_flatten_pdf(input: String, output: String) -> Result<usize, String>
 }
 
 #[tauri::command]
-async fn cmd_preflight_audit(path: String) -> Result<PreflightReport, String> {
-    tauri::async_runtime::spawn_blocking(move || preflight_audit(&PathBuf::from(path)))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+async fn cmd_preflight_audit(
+    path: String,
+    profile: Option<String>,
+) -> Result<PreflightReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let prof = match profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => PreflightProfile::from_name(name).ok_or_else(|| {
+                PdfError::InvalidInput(format!("Unknown preflight profile: {name}"))
+            })?,
+            None => PreflightProfile::Standard,
+        };
+        preflight_audit_with_profile(&PathBuf::from(path), prof)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_validate_pdfa(path: String, level: String) -> Result<PdfAReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let lvl = PdfALevel::from_name(&level)
+            .ok_or_else(|| PdfError::InvalidInput(format!("Unknown PDF/A level: {level}")))?;
+        validate_pdfa(&PathBuf::from(path), lvl)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_convert_to_pdfa(
+    input: String,
+    level: String,
+    embed_fonts: bool,
+    output: String,
+) -> Result<PdfAConversionReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let lvl = PdfALevel::from_name(&level)
+            .ok_or_else(|| PdfError::InvalidInput(format!("Unknown PDF/A level: {level}")))?;
+        convert_to_pdfa_with_fonts(
+            &PathBuf::from(input),
+            lvl,
+            None,
+            None,
+            embed_fonts,
+            &PathBuf::from(output),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2383,6 +2432,8 @@ pub fn run() {
             cmd_add_form_fields,
             cmd_flatten_pdf,
             cmd_preflight_audit,
+            cmd_validate_pdfa,
+            cmd_convert_to_pdfa,
             cmd_insert_blank_page,
             cmd_probe_insert_file,
             cmd_insert_pages_from_files,

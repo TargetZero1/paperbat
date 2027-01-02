@@ -499,6 +499,54 @@ pub struct PreflightReport {
     pub score: u8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PdfALevel {
+    PdfA1b,
+    PdfA2b,
+    PdfA3b,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PdfASeverity {
+    Error,
+    Warning,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PdfAIssue {
+    pub code: String,
+    pub severity: PdfASeverity,
+    pub clause: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PdfAReport {
+    pub level: PdfALevel,
+    pub compliant: bool,
+    pub pdf_version: String,
+    pub declared_part: Option<String>,
+    pub declared_conformance: Option<String>,
+    pub has_xmp_metadata: bool,
+    pub has_output_intent: bool,
+    pub embedded_fonts: Vec<String>,
+    pub unembedded_fonts: Vec<String>,
+    pub errors: Vec<PdfAIssue>,
+    pub warnings: Vec<PdfAIssue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PdfAConversionReport {
+    pub level: PdfALevel,
+    pub pdf_version: String,
+    pub actions_taken: Vec<String>,
+    pub compliant: bool,
+    pub remaining_errors: Vec<PdfAIssue>,
+    pub warnings: Vec<PdfAIssue>,
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     if bytes >= 1_048_576 {
         format!("{:.2} MB", bytes as f64 / 1_048_576.0)
@@ -1739,8 +1787,41 @@ pub async fn annotate_measurement(
     .await
 }
 
-pub async fn preflight_audit(path: &str) -> Result<PreflightReport, String> {
-    tauri_invoke("cmd_preflight_audit", &serde_json::json!({ "path": path })).await
+pub async fn preflight_audit_with_profile(
+    path: &str,
+    profile: &str,
+) -> Result<PreflightReport, String> {
+    tauri_invoke(
+        "cmd_preflight_audit",
+        &serde_json::json!({ "path": path, "profile": profile }),
+    )
+    .await
+}
+
+pub async fn validate_pdfa(path: &str, level: &str) -> Result<PdfAReport, String> {
+    tauri_invoke(
+        "cmd_validate_pdfa",
+        &serde_json::json!({ "path": path, "level": level }),
+    )
+    .await
+}
+
+pub async fn convert_to_pdfa(
+    input: &str,
+    level: &str,
+    embed_fonts: bool,
+    output: &str,
+) -> Result<PdfAConversionReport, String> {
+    tauri_invoke(
+        "cmd_convert_to_pdfa",
+        &serde_json::json!({
+            "input": input,
+            "level": level,
+            "embedFonts": embed_fonts,
+            "output": output,
+        }),
+    )
+    .await
 }
 
 pub async fn insert_blank_page(input: &str, after_page: u32, output: &str) -> Result<u32, String> {
@@ -2226,7 +2307,7 @@ pub fn now_hhmm() -> String {
 mod insert_wire_tests {
     use super::{
         BookmarkItem, FormFieldKind, InsertDestination, InsertSource, NewFormField, NormalizedRect,
-        PatternRedactReport,
+        PatternRedactReport, PdfAConversionReport, PdfALevel, PdfAReport, PdfASeverity,
     };
 
     #[test]
@@ -2286,5 +2367,44 @@ mod insert_wire_tests {
         assert!(json.contains(r#""kind":"dropdown""#));
         assert!(json.contains(r#""page_number":2"#));
         assert!(json.contains(r#""options":["ID","US"]"#));
+    }
+
+    #[test]
+    fn pdfa_report_dtos_deserialize_backend_wire_shape() {
+        let report: PdfAReport = serde_json::from_str(
+            r#"{
+                "level": "pdfa2b",
+                "compliant": false,
+                "pdf_version": "1.7",
+                "declared_part": "2",
+                "declared_conformance": "B",
+                "has_xmp_metadata": true,
+                "has_output_intent": false,
+                "embedded_fonts": ["DejaVuSans"],
+                "unembedded_fonts": ["Helvetica"],
+                "errors": [{"code":"FONT_NOT_EMBEDDED","severity":"error","clause":"6.2.11.4","message":"Helvetica is not embedded"}],
+                "warnings": [{"code":"NO_OUTPUT_INTENT","severity":"warning","clause":"6.2.4","message":"Missing OutputIntent"}]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(report.level, PdfALevel::PdfA2b);
+        assert!(!report.compliant);
+        assert_eq!(report.errors[0].severity, PdfASeverity::Error);
+        assert_eq!(report.warnings[0].severity, PdfASeverity::Warning);
+
+        let conv: PdfAConversionReport = serde_json::from_str(
+            r#"{
+                "level": "pdfa1b",
+                "pdf_version": "1.4",
+                "actions_taken": ["Wrote pdfaid XMP metadata"],
+                "compliant": true,
+                "remaining_errors": [],
+                "warnings": []
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(conv.level, PdfALevel::PdfA1b);
+        assert!(conv.compliant);
+        assert_eq!(conv.actions_taken.len(), 1);
     }
 }
