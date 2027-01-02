@@ -9,9 +9,9 @@ use pdf_core::{
     add_text_annotation, add_watermark, annotate_measurement, build_or_update_search_index,
     burst_pdf, calibrate_scale, compare_pdfs, compare_pdfs_all_pages, compress_pdf,
     convert_to_pdfa_with_fonts, create_template_pdf_localized, crop_pages, delete_bookmark,
-    docx_to_pdf, edit_ink, export_pages_to_images, export_tables_to_csv, export_tables_to_xlsx,
-    export_to_docx, export_to_html, export_to_markdown, extract_citation, extract_ocr_suspects,
-    extract_signature_image, extract_tables, extract_text, fill_form_fields,
+    docx_to_pdf, edit_ink, export_bibtex_library, export_pages_to_images, export_tables_to_csv,
+    export_tables_to_xlsx, export_to_docx, export_to_html, export_to_markdown, extract_citation,
+    extract_ocr_suspects, extract_signature_image, extract_tables, extract_text, fill_form_fields,
     find_supporting_quotes, flatten_pdf, images_to_pdf, insert_blank_page, insert_file_pages_after,
     insert_image_on_page, inspect_pdf, inspect_signatures, list_bookmarks, list_form_fields,
     list_ink_strokes, measure_on_page, merge_pdfs, ocr_confidence_summary, ocr_pdf_with_options,
@@ -27,6 +27,29 @@ use std::path::{Component, Path, PathBuf};
 
 /// Maximum JSON-RPC request size (4 MiB) to defend against memory exhaustion over stdio.
 const MAX_JSONRPC_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum auxiliary input file size (64 MiB) for signatures, images, and ICC profiles.
+const MAX_AUX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    if size > max_bytes {
+        return Err(format!(
+            "File is too large ({size} bytes); maximum allowed size is {max_bytes} bytes"
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "File exceeds the maximum allowed size of {max_bytes} bytes"
+        ));
+    }
+    Ok(bytes)
+}
 
 /// Tools that never modify files on disk and remain permitted under `--read-only`.
 const READ_ONLY_TOOLS: &[&str] = &[
@@ -48,6 +71,7 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "pdf_measure",
     "pdf_extract_citation",
     "pdf_find_quotes",
+    "pdf_export_bibtex",
 ];
 
 /// Access-control policy for the opt-in stdio MCP server.
@@ -1666,6 +1690,18 @@ fn tool_definitions_part3() -> Value {
             }
     },
     {
+            "name": "pdf_export_bibtex",
+            "description": "Export a deduplicated BibTeX library from one or more local PDF files or a folder completely offline.",
+            "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                            "paths": { "type": "array", "items": { "type": "string" } },
+                            "dir": { "type": "string" },
+                            "recursive": { "type": "boolean", "default": true }
+                    }
+            }
+    },
+    {
             "name": "pdf_search",
             "description": "Search for text across all pages of a PDF.",
             "inputSchema": {
@@ -2492,7 +2528,8 @@ fn dispatch_tool(name: &str, args: &Value, policy: &McpSecurityPolicy) -> Result
             let input = policy.check_read_path(&get_str("input")?)?;
             let signature = policy.check_read_path(&get_str("signature")?)?;
             let output = policy.check_write_file(&get_str("output")?)?;
-            let sig_bytes = std::fs::read(&signature).map_err(|e| e.to_string())?;
+            let sig_bytes =
+                read_file_bounded(&signature, MAX_AUX_FILE_BYTES.min(policy.max_file_bytes))?;
             let target_pages = match args.get("pages").and_then(Value::as_str) {
                 Some(spec) if spec.trim().eq_ignore_ascii_case("all") => {
                     let meta = inspect_pdf(&input).map_err(|e| e.to_string())?;
@@ -2524,7 +2561,7 @@ fn dispatch_tool(name: &str, args: &Value, policy: &McpSecurityPolicy) -> Result
                 None => None,
             };
             let cut = extract_signature_image(
-                &std::fs::read(&image).map_err(|e| e.to_string())?,
+                &read_file_bounded(&image, MAX_AUX_FILE_BYTES.min(policy.max_file_bytes))?,
                 &SignatureExtractOptions {
                     sensitivity: Some(
                         args.get("sensitivity")
@@ -2754,7 +2791,10 @@ fn dispatch_tool(name: &str, args: &Value, policy: &McpSecurityPolicy) -> Result
             let icc_bytes = match args.get("icc_path").and_then(Value::as_str) {
                 Some(raw) if !raw.trim().is_empty() => {
                     let p = policy.check_read_path(raw)?;
-                    Some(std::fs::read(p).map_err(|e| format!("Failed to read ICC profile: {e}"))?)
+                    Some(
+                        read_file_bounded(&p, MAX_AUX_FILE_BYTES.min(policy.max_file_bytes))
+                            .map_err(|e| format!("Failed to read ICC profile: {e}"))?,
+                    )
                 }
                 _ => None,
             };
@@ -2851,6 +2891,31 @@ fn dispatch_tool(name: &str, args: &Value, policy: &McpSecurityPolicy) -> Result
             let quotes =
                 find_supporting_quotes(&paths, &claim, max_results).map_err(|e| e.to_string())?;
             Ok(json!([{ "type": "text", "text": to_pretty_json(&quotes)? }]))
+        }
+        "pdf_export_bibtex" => {
+            let mut paths = Vec::new();
+            if let Some(arr) = args.get("paths").and_then(Value::as_array) {
+                for v in arr {
+                    if let Some(raw) = v.as_str() {
+                        paths.push(policy.check_read_path(raw)?);
+                    }
+                }
+            }
+            if let Some(dir_raw) = args.get("dir").and_then(Value::as_str)
+                && !dir_raw.trim().is_empty()
+            {
+                let dir = policy.check_read_dir(dir_raw)?;
+                let recursive = args
+                    .get("recursive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                collect_mcp_pdfs(&dir, recursive, 0, 200, &mut paths);
+            }
+            if paths.is_empty() {
+                return Err("Provide at least one path in 'paths' or a folder in 'dir'".into());
+            }
+            let bibtex = export_bibtex_library(&paths).map_err(|e| e.to_string())?;
+            Ok(json!([{ "type": "text", "text": bibtex }]))
         }
         "pdf_search" => {
             let path = policy.check_read_path(&get_str("path")?)?;
@@ -2977,7 +3042,7 @@ mod tests {
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
-        assert_eq!(names.len(), 63);
+        assert_eq!(names.len(), 64);
         for expected in [
             "pdf_word_to_pdf",
             "pdf_template",
@@ -3002,6 +3067,7 @@ mod tests {
             "pdf_protect",
             "pdf_extract_citation",
             "pdf_find_quotes",
+            "pdf_export_bibtex",
             "pdf_search",
         ] {
             assert!(names.contains(&expected), "missing {expected}");
@@ -3125,8 +3191,28 @@ mod tests {
             )
             .is_ok()
         );
+        assert!(
+            dispatch_tool(
+                "pdf_export_bibtex",
+                &json!({ "paths": [template.to_str().unwrap()] }),
+                &ro
+            )
+            .is_ok()
+        );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mcp_read_file_bounded_rejects_oversized_file() {
+        let path = std::env::temp_dir().join(format!(
+            "paperbat_mcp_bounded_test_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, vec![1u8; 64]).unwrap();
+        assert_eq!(read_file_bounded(&path, 64).unwrap().len(), 64);
+        assert!(read_file_bounded(&path, 32).is_err());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
