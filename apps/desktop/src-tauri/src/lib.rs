@@ -19,14 +19,15 @@ use pdf_core::{
     AddTextOptions, AppearanceLabels, BookmarkItem, CertSignOptions, CompressOptions,
     CompressPreset, CompressionReport, CropMargins, DocumentAnnotation, FormFieldInfo,
     HeaderFooterConfig, ImageExportFormat, IndexSearchHit, IndexUpdateReport, InkStroke,
-    InkStrokeRef, InsertDestination, InsertFileInfo, InsertSource, NewFormField, NewIdentity,
+    InkStrokeRef, InsertDestination, InsertFileInfo, InsertSource, MeasurementCalibration,
+    MeasurementKind, MeasurementResult, MeasurementUnit, NewFormField, NewIdentity, NormPoint,
     NormalizedRect, OcrResult, OcrRunOptions, OcrStatus, PageEditableContent, PageTransform,
     PdfCitation, PdfError, PdfMetadata, PdfRenderCache, PdfSummary, PreflightReport, QuoteCitation,
     RedactPreset, RgbColor, SearchHit, SignatureExtractOptions, SignatureInfo, SigningIdentity,
     SigningIdentityInfo, SigningTime, StoredInkStroke, SystemFontFamily, TemplateKind,
     TextEditStyle, TextMarkupKind, add_form_fields, add_header_footer_bates, add_highlight_rect,
     add_redact_rect, add_stamp, add_sticky_note, add_text_annotation_rich, add_text_highlight,
-    add_text_markup, add_watermark, build_or_update_search_index, burst_pdf, compare_pdfs,
+    add_text_markup, add_watermark, annotate_measurement, build_or_update_search_index, burst_pdf, compare_pdfs,
     compress_pdf, create_identity_pkcs12, create_sample_pdf, create_template_pdf_localized,
     crop_page_to_rect, crop_pages, delete_annotation, delete_pdf_image, docx_to_pdf, edit_ink,
     edit_text_block_styled, export_bibtex_library, export_pages_to_images, export_to_docx,
@@ -1245,6 +1246,55 @@ async fn cmd_search_local_index(
 }
 
 #[tauri::command]
+async fn cmd_annotate_measurement(
+    input: String,
+    page: u32,
+    kind: String,
+    points: Vec<NormPoint>,
+    unit: String,
+    scale_ratio: Option<String>,
+    output: String,
+) -> Result<MeasurementResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mkind = MeasurementKind::from_name(&kind).ok_or_else(|| {
+            PdfError::InvalidInput(format!("Unknown measurement kind '{kind}'"))
+        })?;
+        let munit = MeasurementUnit::from_name(&unit).ok_or_else(|| {
+            PdfError::InvalidInput(format!("Unknown measurement unit '{unit}'"))
+        })?;
+        let cal = scale_ratio
+            .as_deref()
+            .and_then(|s| s.split_once(':'))
+            .and_then(|(a, b)| {
+                let num: f64 = a.trim().parse().ok()?;
+                let den: f64 = b.trim().parse().ok()?;
+                if num > 0.0 && den > 0.0 {
+                    Some(MeasurementCalibration {
+                        units_per_pt: munit.units_per_pt() * (den / num),
+                        unit: munit,
+                        reference_pt: 1.0,
+                        known_value: munit.units_per_pt() * (den / num),
+                    })
+                } else {
+                    None
+                }
+            });
+        annotate_measurement(
+            &PathBuf::from(input),
+            page,
+            mkind,
+            &points,
+            munit,
+            cal.as_ref(),
+            &PathBuf::from(output),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn cmd_create_template_pdf(
     kind: TemplateKind,
     locale: Option<String>,
@@ -2294,6 +2344,7 @@ pub fn run() {
             cmd_export_bibtex_library,
             cmd_build_or_update_search_index,
             cmd_search_local_index,
+            cmd_annotate_measurement,
             cmd_create_template_pdf,
             cmd_protect_pdf,
             cmd_unlock_pdf,

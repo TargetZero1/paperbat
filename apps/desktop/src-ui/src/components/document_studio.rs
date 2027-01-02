@@ -239,6 +239,7 @@ enum RightDrawerTab {
     Forms,
     Signatures,
     Preflight,
+    Measure,
     Metadata,
     Summary,
     Text,
@@ -2058,6 +2059,11 @@ pub fn DocumentStudio(
     let (ocr_last_pages, set_ocr_last_pages) = signal::<Vec<tauri_api::OcrPageResult>>(Vec::new());
     let (ocr_min_conf, set_ocr_min_conf) = signal::<f32>(75.0);
     let (show_ocr_suspects, set_show_ocr_suspects) = signal(true);
+    let (meas_kind, set_meas_kind) = signal("distance".to_string());
+    let (meas_unit, set_meas_unit) = signal(init_home_prefs.measure_unit.clone());
+    let (meas_scale, set_meas_scale) = signal(init_home_prefs.measure_scale_ratio.clone());
+    let (meas_points, set_meas_points) =
+        signal::<Vec<(f32, f32)>>(vec![(20.0, 30.0), (60.0, 30.0)]);
     // PP-OCR Arabic-script model pack download state.
     let (ppocr_downloading, set_ppocr_downloading) = signal(false);
     let (ppocr_dl_progress, set_ppocr_dl_progress) =
@@ -5685,6 +5691,64 @@ pub fn DocumentStudio(
                             ),
                         });
                     }
+                    Err(err) => on_status.run((StatusKind::Err, err)),
+                },
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.try_set(false);
+        });
+    };
+
+    let handle_bake_measurement = move |_| {
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
+        let page = current_source_page.get_untracked();
+        let kind = meas_kind.get_untracked();
+        let unit = meas_unit.get_untracked();
+        let scale = meas_scale.get_untracked();
+        let pts: Vec<NormPoint> = meas_points
+            .get_untracked()
+            .into_iter()
+            .map(|(x, y)| NormPoint {
+                x: (x / 100.0).clamp(0.0, 1.0),
+                y: (y / 100.0).clamp(0.0, 1.0),
+            })
+            .collect();
+        let needed = if kind == "distance" { 2 } else { 3 };
+        if pts.len() < needed {
+            on_status.run((
+                StatusKind::Err,
+                i18n.tf(
+                    "studio.measure.err_points",
+                    "Add at least {count} point(s) for this measurement.",
+                    &[("count", &needed.to_string())],
+                ),
+            ));
+            return;
+        }
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::create_temp_output("measured").await {
+                Ok(out) => match tauri_api::annotate_measurement(
+                    &path,
+                    page,
+                    &kind,
+                    &pts,
+                    &unit,
+                    Some(&scale),
+                    &out,
+                )
+                .await
+                {
+                    Ok(res) => on_apply_edit.run(AppliedEdit {
+                        tab_id: src_tab_id,
+                        source_path: path,
+                        new_path: out,
+                        label: i18n.tf(
+                            "studio.status.measured",
+                            "Added measurement: {value}",
+                            &[("value", &res.formatted)],
+                        ),
+                    }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -9986,6 +10050,58 @@ pub fn DocumentStudio(
                                                     }}
                                                 </Show>
 
+                                                // Live 2D measurement preview overlay
+                                                <Show when=move || right_tab.get() == Some(RightDrawerTab::Measure) && src_page == current_source_page.get()>
+                                                    {move || {
+                                                        let pts = meas_points.get();
+                                                        if pts.len() < 2 {
+                                                            return ().into_any();
+                                                        }
+                                                        let kind = meas_kind.get();
+                                                        let color = home_prefs.get().measure_color;
+                                                        let pts_attr = pts
+                                                            .iter()
+                                                            .map(|(x, y)| format!("{x:.2},{y:.2}"))
+                                                            .collect::<Vec<_>>()
+                                                            .join(" ");
+                                                        let close = matches!(kind.as_str(), "perimeter" | "area") && pts.len() >= 3;
+                                                        let (cx, cy) = pts.iter().fold((0.0_f32, 0.0_f32), |(sx, sy), (x, y)| (sx + x, sy + y));
+                                                        let n = pts.len() as f32;
+                                                        let mx = cx / n;
+                                                        let my = cy / n;
+                                                        let page_info = tab.with(|t| {
+                                                            t.meta.pages.iter().find(|p| p.page_number == src_page).map(|p| (p.width_pt, p.height_pt))
+                                                        }).unwrap_or((612.0, 792.0));
+                                                        let label = compute_live_measurement(
+                                                            page_info.0,
+                                                            page_info.1,
+                                                            &kind,
+                                                            &pts,
+                                                            &meas_unit.get(),
+                                                            &meas_scale.get(),
+                                                            home_prefs.get().measure_precision,
+                                                        )
+                                                        .map(|(_, s)| s)
+                                                        .unwrap_or_default();
+                                                        let poly_style = format!("stroke:{color};stroke-width:0.5;fill:{};", if kind == "area" { "rgba(15,118,110,0.14)" } else { "none" });
+                                                        let badge_style = format!("position:absolute;left:{mx:.2}%;top:{my:.2}%;transform:translate(-50%,-120%);background:var(--bg-card-elevated);border:1.5px solid {color};color:{color};font-size:11px;font-weight:700;padding:2px 6px;border-radius:999px;white-space:nowrap;");
+                                                        view! {
+                                                            <div style="position:absolute;inset:0;pointer-events:none;z-index:7">
+                                                                <svg viewBox="0 0 100 100" preserveAspectRatio="none" style="width:100%;height:100%">
+                                                                    {if close {
+                                                                        view! { <polygon points=pts_attr style=poly_style /> }.into_any()
+                                                                    } else {
+                                                                        view! { <polyline points=pts_attr style=poly_style /> }.into_any()
+                                                                    }}
+                                                                </svg>
+                                                                {(!label.is_empty()).then(|| view! {
+                                                                    <span style=badge_style>{label}</span>
+                                                                })}
+                                                            </div>
+                                                        }.into_any()
+                                                    }}
+                                                </Show>
+
                                                 // Passive low-confidence OCR suspect highlights
                                                 <Show when=move || show_ocr_suspects.get() && !ocr_last_pages.get().is_empty()>
                                                     {move || {
@@ -10239,6 +10355,7 @@ pub fn DocumentStudio(
                                     Some(RightDrawerTab::Forms) => i18n.t("studio.drawer.forms", "PDF Form Fields"),
                                     Some(RightDrawerTab::Signatures) => i18n.t("studio.drawer.signatures", "Signatures"),
                                     Some(RightDrawerTab::Preflight) => i18n.t("studio.drawer.preflight", "Preflight Audit"),
+                                    Some(RightDrawerTab::Measure) => i18n.t("studio.drawer.measure", "Measure (2D)"),
                                     Some(RightDrawerTab::Metadata) => i18n.t("studio.drawer.metadata", "Document Info"),
                                     Some(RightDrawerTab::Summary) => i18n.t("studio.drawer.summary", "Summary"),
                                     Some(RightDrawerTab::Text) => i18n.t("studio.drawer.text", "Extracted Text"),
@@ -11011,6 +11128,123 @@ pub fn DocumentStudio(
                                 </div>
                             }.into_any(),
 
+                            Some(RightDrawerTab::Measure) => view! {
+                                <div style="padding:12px;overflow-y:auto;display:flex;flex-direction:column;gap:10px;font-size:12px">
+                                    <div style="display:flex;justify-content:space-between;align-items:center">
+                                        <strong>{move || i18n.t("studio.measure.title", "2D Engineering Measure")}</strong>
+                                        <span class="all-tools-category-count">
+                                            {move || i18n.tf("common.page_n_colon", "Page {page}:", &[("page", &current_source_page.get().to_string())])}
+                                        </span>
+                                    </div>
+                                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px">
+                                        <label style="font-size:11px;color:var(--text-muted)">
+                                            {move || i18n.t("studio.measure.kind", "Type")}
+                                            <select class="select" style="width:100%" prop:value=move || meas_kind.get() on:change=move |ev| set_meas_kind.set(event_target_value(&ev))>
+                                                <option value="distance">{move || i18n.t("studio.measure.distance", "Distance")}</option>
+                                                <option value="perimeter">{move || i18n.t("studio.measure.perimeter", "Perimeter")}</option>
+                                                <option value="area">{move || i18n.t("studio.measure.area", "Area")}</option>
+                                            </select>
+                                        </label>
+                                        <label style="font-size:11px;color:var(--text-muted)">
+                                            {move || i18n.t("settings.measure_unit", "Default display unit")}
+                                            <select class="select" style="width:100%" prop:value=move || meas_unit.get() on:change=move |ev| set_meas_unit.set(event_target_value(&ev))>
+                                                <option value="mm">"mm"</option>
+                                                <option value="cm">"cm"</option>
+                                                <option value="m">"m"</option>
+                                                <option value="in">"in"</option>
+                                                <option value="ft">"ft"</option>
+                                                <option value="pt">"pt"</option>
+                                            </select>
+                                        </label>
+                                    </div>
+                                    <label style="font-size:11px;color:var(--text-muted)">
+                                        {move || i18n.t("settings.measure_scale", "Default drawing scale")}
+                                        <select class="select" style="width:100%" prop:value=move || meas_scale.get() on:change=move |ev| set_meas_scale.set(event_target_value(&ev))>
+                                            <option value="1:1">"1:1"</option>
+                                            <option value="1:10">"1:10"</option>
+                                            <option value="1:25">"1:25"</option>
+                                            <option value="1:50">"1:50"</option>
+                                            <option value="1:100">"1:100"</option>
+                                            <option value="1:200">"1:200"</option>
+                                        </select>
+                                    </label>
+                                    <div style="display:flex;flex-direction:column;gap:5px">
+                                        {move || {
+                                            let pts = meas_points.get();
+                                            pts.into_iter().enumerate().map(|(idx, (px, py))| {
+                                                view! {
+                                                    <div style="display:grid;grid-template-columns:28px 1fr 1fr auto;gap:5px;align-items:center">
+                                                        <span style="font-size:11px;color:var(--text-muted)">{format!("P{}", idx + 1)}</span>
+                                                        <input type="number" min="0" max="100" step="1" class="input" style="padding:3px 5px;font-size:11px"
+                                                            prop:value=format!("{px:.0}")
+                                                            on:input=move |ev| {
+                                                                if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                                                    set_meas_points.update(|list| {
+                                                                        if let Some(p) = list.get_mut(idx) { p.0 = v.clamp(0.0, 100.0); }
+                                                                    });
+                                                                }
+                                                            }
+                                                        />
+                                                        <input type="number" min="0" max="100" step="1" class="input" style="padding:3px 5px;font-size:11px"
+                                                            prop:value=format!("{py:.0}")
+                                                            on:input=move |ev| {
+                                                                if let Ok(v) = event_target_value(&ev).parse::<f32>() {
+                                                                    set_meas_points.update(|list| {
+                                                                        if let Some(p) = list.get_mut(idx) { p.1 = v.clamp(0.0, 100.0); }
+                                                                    });
+                                                                }
+                                                            }
+                                                        />
+                                                        <button type="button" class="mini-btn danger" on:click=move |_| {
+                                                            set_meas_points.update(|list| {
+                                                                if list.len() > 2 { list.remove(idx); }
+                                                            });
+                                                        }>
+                                                            {svg_icon(IC_X, 12, "currentColor")}
+                                                        </button>
+                                                    </div>
+                                                }
+                                            }).collect_view()
+                                        }}
+                                        <div style="display:flex;gap:6px">
+                                            <button type="button" class="btn btn-sm" on:click=move |_| {
+                                                set_meas_points.update(|list| {
+                                                    if list.len() < 12 { list.push((60.0, 60.0)); }
+                                                });
+                                            }>
+                                                {svg_icon(IC_PLUS, 12, "currentColor")}
+                                                " " {move || i18n.t("studio.measure.add_point", "Add Point")}
+                                            </button>
+                                            <button type="button" class="btn btn-sm" on:click=move |_| {
+                                                set_meas_points.set(vec![(20.0, 30.0), (60.0, 30.0)]);
+                                            }>
+                                                {move || i18n.t("settings.reset_btn", "Reset")}
+                                            </button>
+                                        </div>
+                                    </div>
+                                    <div style="padding:10px;border:1px solid var(--border-subtle);border-radius:8px;background:var(--bg-card);text-align:center">
+                                        <div style="font-size:11px;color:var(--text-muted)">{move || i18n.t("studio.measure.result", "Live Measurement")}</div>
+                                        <div style=move || format!("font-size:18px;font-weight:750;margin-top:2px;color:{}", home_prefs.get().measure_color)>
+                                            {move || {
+                                                let pg = current_source_page.get();
+                                                let (pw, ph) = tab.with(|t| {
+                                                    t.meta.pages.iter().find(|p| p.page_number == pg).map(|p| (p.width_pt, p.height_pt))
+                                                }).unwrap_or((612.0, 792.0));
+                                                compute_live_measurement(
+                                                    pw, ph, &meas_kind.get(), &meas_points.get(), &meas_unit.get(), &meas_scale.get(), home_prefs.get().measure_precision,
+                                                )
+                                                .map(|(_, s)| s)
+                                                .unwrap_or_else(|| "-".to_string())
+                                            }}
+                                        </div>
+                                    </div>
+                                    <button type="button" class="btn btn-primary" disabled=move || busy.get() on:click=handle_bake_measurement>
+                                        {svg_icon(IC_CHECK, 13, "currentColor")}
+                                        " " {move || i18n.t("studio.measure.bake", "Bake Measurement onto PDF")}
+                                    </button>
+                                </div>
+                            }.into_any(),
+
                             Some(RightDrawerTab::Summary) => view! {
                                 <div style="padding:12px;display:flex;flex-direction:column;gap:10px;overflow-y:auto">
                                     {move || match summary.get() {
@@ -11265,6 +11499,14 @@ pub fn DocumentStudio(
                             on:click=move |_| set_right_tab.update(|t| *t = if *t == Some(RightDrawerTab::Preflight) { None } else { Some(RightDrawerTab::Preflight) })
                         >
                             {svg_icon(IC_SHIELD, 16, "currentColor")}
+                        </button>
+                        <button
+                            type="button"
+                            class=move || if right_tab.get() == Some(RightDrawerTab::Measure) { "rail-btn active" } else { "rail-btn" }
+                            title=move || i18n.t("studio.drawer.measure", "Measure (2D)")
+                            on:click=move |_| set_right_tab.update(|t| *t = if *t == Some(RightDrawerTab::Measure) { None } else { Some(RightDrawerTab::Measure) })
+                        >
+                            {svg_icon(IC_CROP, 16, "currentColor")}
                         </button>
                         <button
                             type="button"
@@ -12959,5 +13201,122 @@ mod ocr_suspect_ui_tests {
         assert_eq!(suspects.len(), 2);
         assert_eq!(suspects[0].text, "gamma");
         assert_eq!(suspects[1].text, "beta");
+    }
+}
+
+fn measure_units_per_pt(unit: &str) -> f64 {
+    match unit {
+        "pt" => 1.0,
+        "in" => 1.0 / 72.0,
+        "cm" => 2.54 / 72.0,
+        "m" => 0.0254 / 72.0,
+        "ft" => 1.0 / (72.0 * 12.0),
+        _ => 25.4 / 72.0,
+    }
+}
+
+fn parse_scale_factor(ratio: &str) -> f64 {
+    ratio
+        .split_once(':')
+        .and_then(|(a, b)| {
+            let num: f64 = a.trim().parse().ok()?;
+            let den: f64 = b.trim().parse().ok()?;
+            (num > 0.0 && den > 0.0).then_some(den / num)
+        })
+        .unwrap_or(1.0)
+}
+
+fn compute_live_measurement(
+    page_w_pt: f32,
+    page_h_pt: f32,
+    kind: &str,
+    points_pct: &[(f32, f32)],
+    unit: &str,
+    scale_ratio: &str,
+    precision: u32,
+) -> Option<(f64, String)> {
+    let min_pts = if kind == "distance" { 2 } else { 3 };
+    if points_pct.len() < min_pts {
+        return None;
+    }
+    let pts: Vec<(f64, f64)> = points_pct
+        .iter()
+        .map(|(x, y)| {
+            (
+                f64::from(*x / 100.0) * f64::from(page_w_pt),
+                f64::from(*y / 100.0) * f64::from(page_h_pt),
+            )
+        })
+        .collect();
+    let scale = measure_units_per_pt(unit) * parse_scale_factor(scale_ratio);
+    let prec = precision.min(4) as usize;
+    let seg = |a: (f64, f64), b: (f64, f64)| (b.0 - a.0).hypot(b.1 - a.1);
+    match kind {
+        "perimeter" => {
+            let mut sum: f64 = pts.windows(2).map(|w| seg(w[0], w[1])).sum();
+            sum += seg(pts[pts.len() - 1], pts[0]);
+            let val = sum * scale;
+            Some((val, format!("{val:.prec$} {unit}")))
+        }
+        "area" => {
+            let mut twice = 0.0;
+            for i in 0..pts.len() {
+                let a = pts[i];
+                let b = pts[(i + 1) % pts.len()];
+                twice += a.0 * b.1 - b.0 * a.1;
+            }
+            let val = twice.abs() * 0.5 * scale * scale;
+            Some((val, format!("{val:.prec$} {unit}^2")))
+        }
+        _ => {
+            let val = seg(pts[0], pts[1]) * scale;
+            Some((val, format!("{val:.prec$} {unit}")))
+        }
+    }
+}
+
+#[cfg(test)]
+mod measure_ui_tests {
+    use super::compute_live_measurement;
+
+    #[test]
+    fn computes_distance_perimeter_area_and_scale() {
+        let (_, d) = compute_live_measurement(
+            72.0,
+            72.0,
+            "distance",
+            &[(0.0, 0.0), (100.0, 0.0)],
+            "in",
+            "1:1",
+            2,
+        )
+        .unwrap();
+        assert_eq!(d, "1.00 in");
+
+        let (v, s) = compute_live_measurement(
+            72.0,
+            72.0,
+            "distance",
+            &[(0.0, 0.0), (100.0, 0.0)],
+            "in",
+            "1:50",
+            1,
+        )
+        .unwrap();
+        assert!((v - 50.0).abs() < 1e-6);
+        assert_eq!(s, "50.0 in");
+
+        let (area, a_s) = compute_live_measurement(
+            72.0,
+            72.0,
+            "area",
+            &[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)],
+            "in",
+            "1:1",
+            2,
+        )
+        .unwrap();
+        assert!((area - 1.0).abs() < 1e-6);
+        assert_eq!(a_s, "1.00 in^2");
     }
 }

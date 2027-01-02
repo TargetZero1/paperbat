@@ -1688,6 +1688,41 @@ pub async fn search_local_index(
     .await
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeasurementResult {
+    pub page_number: u32,
+    pub kind: String,
+    pub unit: String,
+    pub value: f64,
+    pub formatted: String,
+    pub raw_value_pt: f64,
+    pub scale_units_per_pt: f64,
+}
+
+pub async fn annotate_measurement(
+    input: &str,
+    page: u32,
+    kind: &str,
+    points: &[NormPoint],
+    unit: &str,
+    scale_ratio: Option<&str>,
+    output: &str,
+) -> Result<MeasurementResult, String> {
+    tauri_invoke(
+        "cmd_annotate_measurement",
+        &serde_json::json!({
+            "input": input,
+            "page": page,
+            "kind": kind,
+            "points": points,
+            "unit": unit,
+            "scaleRatio": scale_ratio,
+            "output": output,
+        }),
+    )
+    .await
+}
+
 pub async fn preflight_audit(path: &str) -> Result<PreflightReport, String> {
     tauri_invoke("cmd_preflight_audit", &serde_json::json!({ "path": path })).await
 }
