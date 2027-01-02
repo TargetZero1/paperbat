@@ -100,7 +100,7 @@ scoop bucket add extras
 scoop install paperbat
 ```
 
-Windows Winget (`microsoft/winget-pkgs#517532` passed checks, awaiting moderator merge):
+Windows Winget (official, live now via `microsoft/winget-pkgs#517532`):
 
 ```powershell
 winget install TargetZero1.Paperbat
