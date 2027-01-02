@@ -100,8 +100,10 @@ fn collect_pdfs(dir: &Path, recursive: bool, depth: usize, out: &mut Vec<PathBuf
     }
 }
 
+const MAX_SEARCH_INDEX_BYTES: u64 = 128 * 1024 * 1024;
+
 fn load_index(path: &Path) -> SearchIndex {
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(bytes) = crate::load::read_bounded(path, MAX_SEARCH_INDEX_BYTES) else {
         return SearchIndex::default();
     };
     match serde_json::from_slice::<SearchIndex>(&bytes) {
@@ -250,7 +252,7 @@ pub fn search_local_index(
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    let bytes = std::fs::read(index_path)?;
+    let bytes = crate::load::read_bounded(index_path, MAX_SEARCH_INDEX_BYTES)?;
     let index: SearchIndex = serde_json::from_slice(&bytes)
         .map_err(|e| PdfError::InvalidInput(format!("Invalid search index file: {e}")))?;
     if index.version != SEARCH_INDEX_VERSION {

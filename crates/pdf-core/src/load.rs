@@ -38,15 +38,15 @@ pub(crate) fn document(path: &Path) -> crate::Result<Document> {
     Ok(doc)
 }
 
-pub(crate) fn read(path: &Path) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_bounded(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     let file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
-    if size > MAX_PDF_FILE_BYTES {
+    if size > max_bytes {
         return Err(Error::new(
             ErrorKind::InvalidData,
             format!(
-                "PDF file is too large ({} bytes); maximum supported size is {} bytes",
-                size, MAX_PDF_FILE_BYTES
+                "File is too large ({} bytes); maximum supported size is {} bytes",
+                size, max_bytes
             ),
         ));
     }
@@ -54,16 +54,21 @@ pub(crate) fn read(path: &Path) -> std::io::Result<Vec<u8>> {
     // Bound the read itself as well as checking metadata, so a file that grows
     // between the metadata check and the read cannot bypass the limit.
     let mut bytes = Vec::new();
-    file.take(MAX_PDF_FILE_BYTES + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_PDF_FILE_BYTES {
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
         return Err(Error::new(
             ErrorKind::InvalidData,
             format!(
-                "PDF file exceeds the maximum supported size of {} bytes",
-                MAX_PDF_FILE_BYTES
+                "File exceeds the maximum supported size of {} bytes",
+                max_bytes
             ),
         ));
     }
+    Ok(bytes)
+}
+
+pub(crate) fn read(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut bytes = read_bounded(path, MAX_PDF_FILE_BYTES)?;
     normalize_xref(&mut bytes);
     Ok(bytes)
 }
@@ -165,5 +170,23 @@ mod tests {
             normalize_xref(&mut bytes);
             assert_eq!(bytes, data.as_bytes());
         }
+    }
+
+    #[test]
+    fn read_bounded_rejects_files_above_limit() {
+        let path = std::env::temp_dir().join(format!(
+            "paperbat_read_bounded_test_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, vec![0xABu8; 128]).unwrap();
+
+        let ok = read_bounded(&path, 128).unwrap();
+        assert_eq!(ok.len(), 128);
+
+        let err = read_bounded(&path, 64).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("too large"));
+
+        std::fs::remove_file(path).unwrap();
     }
 }

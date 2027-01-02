@@ -187,7 +187,12 @@ fn try_recompress_image_stream(
             let decoded = if filters.is_empty() {
                 Some(stream.content.clone())
             } else {
-                stream.decompressed_content_with_limit(expected).ok()
+                // Use MAX_DECOMPRESSED_STREAM_BYTES for intermediate filter stages
+                // (e.g. ASCII85Decode over stored-zlib can briefly exceed `expected`
+                // before FlateDecode runs); exact `raw.len() == expected` is still enforced below.
+                stream
+                    .decompressed_content_with_limit(crate::load::MAX_DECOMPRESSED_STREAM_BYTES)
+                    .ok()
             };
             decoded
                 .filter(|raw| raw.len() == expected)

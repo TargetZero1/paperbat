@@ -341,7 +341,11 @@ impl SigningIdentity {
     }
 
     pub fn from_pkcs12_file(path: &Path, password: &str) -> Result<Self> {
-        Self::from_pkcs12(&std::fs::read(path)?, password)
+        const MAX_PKCS12_BYTES: u64 = 16 * 1024 * 1024;
+        Self::from_pkcs12(
+            &crate::load::read_bounded(path, MAX_PKCS12_BYTES)?,
+            password,
+        )
     }
 
     pub fn info(&self) -> Result<SigningIdentityInfo> {
@@ -1157,7 +1161,7 @@ pub fn sign_pdf_with_certificate(
         _ => {}
     }
 
-    let mut original = std::fs::read(input)?;
+    let mut original = crate::load::read_bounded(input, crate::load::MAX_PDF_FILE_BYTES)?;
     let mut prev = crate::load::parse_original(&original)?;
     if prev.is_encrypted() || prev.encryption_state.is_some() {
         return Err(invalid(

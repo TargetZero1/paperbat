@@ -282,7 +282,7 @@ pub fn render_page_png_from_bytes(
 }
 
 pub fn render_page_png(path: &Path, page_1based: u32, scale: f32) -> Result<RenderedPage> {
-    let bytes = std::fs::read(path)?;
+    let bytes = crate::load::read(path)?;
     render_page_png_from_bytes(bytes, page_1based, scale)
 }
 
@@ -375,7 +375,7 @@ impl PdfRenderCache {
             return Ok(pdf);
         }
 
-        let pdf = Arc::new(parse_pdf(std::fs::read(&key.path)?)?);
+        let pdf = Arc::new(parse_pdf(crate::load::read(&key.path)?)?);
 
         if let Ok(mut guard) = self.inner.lock() {
             guard.stats.doc_misses += 1;

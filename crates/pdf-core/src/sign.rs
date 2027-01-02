@@ -904,7 +904,10 @@ fn collect_sig_fields(
 /// Inspect digital signature (`/FT /Sig`) fields inside a PDF, extracting metadata, certificate
 /// properties, and verifying the CMS `messageDigest` over `/ByteRange` completely offline.
 pub fn inspect_signatures(path: &Path) -> Result<Vec<SignatureInfo>> {
-    inspect_signatures_bytes(&std::fs::read(path)?)
+    inspect_signatures_bytes(&crate::load::read_bounded(
+        path,
+        crate::load::MAX_PDF_FILE_BYTES,
+    )?)
 }
 
 pub(crate) fn inspect_signatures_bytes(raw_pdf: &[u8]) -> Result<Vec<SignatureInfo>> {
