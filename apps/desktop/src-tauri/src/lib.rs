@@ -17,18 +17,22 @@ mod word_engine;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use pdf_core::{
     AddTextOptions, AppearanceLabels, BookmarkItem, CertSignOptions, CompressOptions,
-    CompressPreset, CompressionReport, CropMargins, DocumentAnnotation, FormFieldInfo,
+    CompressPreset, CompressionReport, CropMargins, DocumentAnnotation, DocumentDiffReport,
+    FormFieldInfo,
     HeaderFooterConfig, ImageExportFormat, IndexSearchHit, IndexUpdateReport, InkStroke,
     InkStrokeRef, InsertDestination, InsertFileInfo, InsertSource, MeasurementCalibration,
     MeasurementKind, MeasurementResult, MeasurementUnit, NewFormField, NewIdentity, NormPoint,
-    NormalizedRect, OcrResult, OcrRunOptions, OcrStatus, PageEditableContent, PageTransform,
+    NormalizedRect, OcrResult, OcrRunOptions, OcrStatus, PageEditableContent, PageSizePreset,
+    PageTransform,
     PdfAConversionReport, PdfALevel, PdfAReport, PdfCitation, PdfError, PdfMetadata, PdfRenderCache,
     PdfSummary, PreflightProfile, PreflightReport, QuoteCitation,
-    RedactPreset, RgbColor, SearchHit, SignatureExtractOptions, SignatureInfo, SigningIdentity,
+    RedactPreset, RgbColor, SanitizeReport, SearchHit, SignatureExtractOptions, SignatureInfo,
+    SigningIdentity,
     SigningIdentityInfo, SigningTime, StoredInkStroke, SystemFontFamily, TemplateKind,
     TextEditStyle, TextMarkupKind, add_form_fields, add_header_footer_bates, add_highlight_rect,
     add_redact_rect, add_stamp, add_sticky_note, add_text_annotation_rich, add_text_highlight,
-    add_text_markup, add_watermark, annotate_measurement, build_or_update_search_index, burst_pdf, compare_pdfs,
+    add_text_markup, add_watermark, annotate_measurement, build_or_update_search_index, burst_pdf,
+    compare_pdfs, compare_pdfs_all_pages,
     compress_pdf, convert_to_pdfa_with_fonts, create_identity_pkcs12, create_sample_pdf, create_template_pdf_localized,
     crop_page_to_rect, crop_pages, delete_annotation, delete_pdf_image, docx_to_pdf, edit_ink,
     edit_text_block_styled, export_bibtex_library, export_pages_to_images, export_tables_to_csv,
@@ -40,7 +44,8 @@ use pdf_core::{
     list_form_fields, list_ink_strokes, list_system_fonts, merge_pdfs, ocr_pdf_with_progress,
     ocr_status, parse_page_ranges, preflight_audit_with_profile, probe_insert_file, protect_pdf,
     read_image_preview_png, redact_text_patterns, reorder_and_transform, replace_pdf_image,
-    rotate_pdf_image, sanitize_metadata, search_local_index, search_text, set_bookmarks,
+    resize_pages, rotate_pdf_image, sanitize_metadata, sanitize_pdf_deep, search_local_index,
+    search_text, set_bookmarks,
     sign_pdf_with_certificate, split_pdf, split_pdf_by_bookmarks, stamp_signature_png_pages,
     summarize_pdf, unlock_pdf, update_annotation, update_metadata, validate_pdfa,
     write_identity_file,
@@ -1172,6 +1177,54 @@ async fn cmd_compare_pdfs(
             added_lines: rep.added_lines,
             removed_lines: rep.removed_lines,
         })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_sanitize_pdf_deep(input: String, output: String) -> Result<SanitizeReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        sanitize_pdf_deep(&PathBuf::from(input), &PathBuf::from(output))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_compare_pdfs_all_pages(
+    path_a: String,
+    path_b: String,
+) -> Result<DocumentDiffReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        compare_pdfs_all_pages(&PathBuf::from(path_a), &PathBuf::from(path_b))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn cmd_resize_pages(
+    input: String,
+    preset: String,
+    scale_content: bool,
+    output: String,
+) -> Result<usize, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let size = PageSizePreset::from_name(&preset)
+            .ok_or_else(|| PdfError::InvalidInput(format!("Unknown page size preset: {preset}")))?;
+        let (w, h) = size.points();
+        resize_pages(
+            &PathBuf::from(input),
+            None,
+            w,
+            h,
+            scale_content,
+            &PathBuf::from(output),
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2408,6 +2461,9 @@ pub fn run() {
             cmd_add_header_footer_bates,
             cmd_sanitize_metadata,
             cmd_compare_pdfs,
+            cmd_sanitize_pdf_deep,
+            cmd_compare_pdfs_all_pages,
+            cmd_resize_pages,
             cmd_summarize_pdf,
             cmd_extract_citation,
             cmd_find_supporting_quotes,

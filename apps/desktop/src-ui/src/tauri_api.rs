@@ -348,6 +348,35 @@ pub struct CompareReport {
     pub removed_lines: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SanitizeReport {
+    pub info_removed: u32,
+    pub xmp_streams_removed: u32,
+    pub embedded_files_removed: u32,
+    pub javascript_removed: u32,
+    pub actions_removed: u32,
+    pub piece_info_removed: u32,
+    pub total_removed: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageDiffSummary {
+    pub page_number: u32,
+    pub status: String,
+    pub added_lines: Vec<String>,
+    pub removed_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentDiffReport {
+    pub pages_a: u32,
+    pub pages_b: u32,
+    pub pages_changed: usize,
+    pub total_added_lines: usize,
+    pub total_removed_lines: usize,
+    pub pages: Vec<PageDiffSummary>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PdfSummary {
     pub word_count: usize,
@@ -1361,9 +1390,9 @@ pub async fn add_header_footer_bates(
     .await
 }
 
-pub async fn sanitize_metadata(input: &str, output: &str) -> Result<usize, String> {
+pub async fn sanitize_pdf_deep(input: &str, output: &str) -> Result<SanitizeReport, String> {
     tauri_invoke(
-        "cmd_sanitize_metadata",
+        "cmd_sanitize_pdf_deep",
         &serde_json::json!({ "input": input, "output": output }),
     )
     .await
@@ -1373,6 +1402,35 @@ pub async fn compare_pdfs(path_a: &str, path_b: &str, page: u32) -> Result<Compa
     tauri_invoke(
         "cmd_compare_pdfs",
         &serde_json::json!({ "pathA": path_a, "pathB": path_b, "page": page }),
+    )
+    .await
+}
+
+pub async fn compare_pdfs_all_pages(
+    path_a: &str,
+    path_b: &str,
+) -> Result<DocumentDiffReport, String> {
+    tauri_invoke(
+        "cmd_compare_pdfs_all_pages",
+        &serde_json::json!({ "pathA": path_a, "pathB": path_b }),
+    )
+    .await
+}
+
+pub async fn resize_pages(
+    input: &str,
+    preset: &str,
+    scale_content: bool,
+    output: &str,
+) -> Result<usize, String> {
+    tauri_invoke(
+        "cmd_resize_pages",
+        &serde_json::json!({
+            "input": input,
+            "preset": preset,
+            "scaleContent": scale_content,
+            "output": output,
+        }),
     )
     .await
 }
@@ -2306,8 +2364,9 @@ pub fn now_hhmm() -> String {
 #[cfg(test)]
 mod insert_wire_tests {
     use super::{
-        BookmarkItem, FormFieldKind, InsertDestination, InsertSource, NewFormField, NormalizedRect,
-        PatternRedactReport, PdfAConversionReport, PdfALevel, PdfAReport, PdfASeverity,
+        BookmarkItem, DocumentDiffReport, FormFieldKind, InsertDestination, InsertSource,
+        NewFormField, NormalizedRect, PatternRedactReport, PdfAConversionReport, PdfALevel,
+        PdfAReport, PdfASeverity, SanitizeReport,
     };
 
     #[test]
@@ -2406,5 +2465,41 @@ mod insert_wire_tests {
         assert_eq!(conv.level, PdfALevel::PdfA1b);
         assert!(conv.compliant);
         assert_eq!(conv.actions_taken.len(), 1);
+    }
+
+    #[test]
+    fn sanitize_and_document_diff_dtos_deserialize_backend_wire_shape() {
+        let san: SanitizeReport = serde_json::from_str(
+            r#"{
+                "info_removed": 1,
+                "xmp_streams_removed": 1,
+                "embedded_files_removed": 2,
+                "javascript_removed": 0,
+                "actions_removed": 1,
+                "piece_info_removed": 0,
+                "total_removed": 5
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(san.total_removed, 5);
+        assert_eq!(san.embedded_files_removed, 2);
+
+        let diff: DocumentDiffReport = serde_json::from_str(
+            r#"{
+                "pages_a": 2,
+                "pages_b": 2,
+                "pages_changed": 1,
+                "total_added_lines": 3,
+                "total_removed_lines": 1,
+                "pages": [
+                    {"page_number": 1, "status": "unchanged", "added_lines": [], "removed_lines": []},
+                    {"page_number": 2, "status": "modified", "added_lines": ["new"], "removed_lines": ["old"]}
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(diff.pages_changed, 1);
+        assert_eq!(diff.pages[1].page_number, 2);
+        assert_eq!(diff.pages[1].status, "modified");
     }
 }

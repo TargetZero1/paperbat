@@ -9,11 +9,12 @@ use crate::i18n::use_i18n;
 use crate::icons::*;
 use crate::ink::{self, INK_WIDTHS, InkSession, PageSlot};
 use crate::tauri_api::{
-    self, BookmarkItem, CompareReport, CropMargins, DocumentAnnotation, EditableImageBlock,
-    EditableObjectKind, EditableTextBlock, FormFieldInfo, HeaderFooterConfig, InkPoint, NormPoint,
-    NormalizedRect, PageEditableContent, PageInfo, PageTransform, PatternRedactReport,
-    PdfAConversionReport, PdfAReport, PdfSummary, PreflightReport, RenderedPage, RgbColor,
-    SearchHit, SignatureInfo, SystemFontFamily, format_bytes, hex_to_rgb, rgb_to_hex,
+    self, BookmarkItem, CompareReport, CropMargins, DocumentAnnotation, DocumentDiffReport,
+    EditableImageBlock, EditableObjectKind, EditableTextBlock, FormFieldInfo, HeaderFooterConfig,
+    InkPoint, NormPoint, NormalizedRect, PageEditableContent, PageInfo, PageTransform,
+    PatternRedactReport, PdfAConversionReport, PdfAReport, PdfSummary, PreflightReport,
+    RenderedPage, RgbColor, SearchHit, SignatureInfo, SystemFontFamily, format_bytes, hex_to_rgb,
+    rgb_to_hex,
 };
 use crate::tool_registry::HomePrefs;
 use crate::types::{AppliedEdit, AppliedSignature, OpenTab, OrganizeGridItem, StatusKind};
@@ -1948,6 +1949,10 @@ pub fn DocumentStudio(
     let (extracted_text, set_extracted_text) = signal::<Option<String>>(None);
     let (summary, set_summary) = signal::<Option<PdfSummary>>(None);
     let (compare_report, set_compare_report) = signal::<Option<CompareReport>>(None);
+    let (compare_other_path, set_compare_other_path) = signal::<Option<String>>(None);
+    let (compare_all_report, set_compare_all_report) = signal::<Option<DocumentDiffReport>>(None);
+    let (resize_preset, set_resize_preset) = signal("a4".to_string());
+    let (resize_scale_content, set_resize_scale_content) = signal(true);
     let (bookmarks, set_bookmarks) = signal::<Option<Vec<BookmarkItem>>>(None);
     let (bookmark_editing, set_bookmark_editing) = signal(false);
     let (bookmark_draft, set_bookmark_draft) = signal::<Vec<BookmarkItem>>(Vec::new());
@@ -2993,6 +2998,8 @@ pub fn DocumentStudio(
                 scroll_to_page_after_layout(restored_index);
                 set_rendered_pages.set(HashMap::new());
                 set_compare_report.set(None);
+                set_compare_other_path.set(None);
+                set_compare_all_report.set(None);
                 set_meta_title.set(current.meta.title.clone().unwrap_or_default());
                 set_meta_author.set(current.meta.author.clone().unwrap_or_default());
                 set_meta_subject.set(current.meta.subject.clone().unwrap_or_default());
@@ -3221,6 +3228,9 @@ pub fn DocumentStudio(
                                 return;
                             };
                             set_busy.try_set(true);
+                            set_compare_other_path.try_set(Some(other.clone()));
+                            let all_diff =
+                                tauri_api::compare_pdfs_all_pages(&path, &other).await.ok();
                             match tauri_api::compare_pdfs(&path, &other, page).await {
                                 Ok(rep) => {
                                     let msg = i18n.tf(
@@ -3231,6 +3241,7 @@ pub fn DocumentStudio(
                                             ("pct", &format!("{:.2}", rep.diff_pixel_percent)),
                                         ],
                                     );
+                                    set_compare_all_report.try_set(all_diff);
                                     set_compare_report.try_set(Some(rep));
                                     on_status.run((StatusKind::Ok, msg));
                                 }
@@ -3245,14 +3256,15 @@ pub fn DocumentStudio(
                         set_busy.set(true);
                         wasm_bindgen_futures::spawn_local(async move {
                             match tauri_api::create_temp_output("sanitize").await {
-                                Ok(out) => match tauri_api::sanitize_metadata(&path, &out).await {
-                                    Ok(_) => on_apply_edit.run(AppliedEdit {
+                                Ok(out) => match tauri_api::sanitize_pdf_deep(&path, &out).await {
+                                    Ok(rep) => on_apply_edit.run(AppliedEdit {
                                         tab_id: src_tab_id,
                                         source_path: path,
                                         new_path: out,
-                                        label: i18n.t(
-                                            "studio.status.sanitized",
-                                            "Sanitized hidden metadata",
+                                        label: i18n.tf(
+                                            "studio.status.sanitized_deep",
+                                            "Deep sanitized PDF ({count} hidden item(s) removed)",
+                                            &[("count", &rep.total_removed.to_string())],
                                         ),
                                     }),
                                     Err(err) => on_status.run((StatusKind::Err, err)),
@@ -4098,6 +4110,8 @@ pub fn DocumentStudio(
                 set_pending_insert_image_preview.set(None);
                 set_pending_insert_image_aspect.set(None);
                 set_compare_report.set(None);
+                set_compare_other_path.set(None);
+                set_compare_all_report.set(None);
                 set_organize_grid_open.set(false);
                 return;
             }
@@ -4967,6 +4981,8 @@ pub fn DocumentStudio(
                 return;
             };
             set_busy.try_set(true);
+            set_compare_other_path.try_set(Some(other.clone()));
+            let all_diff = tauri_api::compare_pdfs_all_pages(&path, &other).await.ok();
             match tauri_api::compare_pdfs(&path, &other, page).await {
                 Ok(rep) => {
                     let msg = i18n.tf(
@@ -4977,6 +4993,7 @@ pub fn DocumentStudio(
                             ("pct", &format!("{:.2}", rep.diff_pixel_percent)),
                         ],
                     );
+                    set_compare_all_report.try_set(all_diff);
                     set_compare_report.try_set(Some(rep));
                     on_status.run((StatusKind::Ok, msg));
                 }
@@ -6306,12 +6323,16 @@ pub fn DocumentStudio(
         set_busy.set(true);
         wasm_bindgen_futures::spawn_local(async move {
             match tauri_api::create_temp_output("sanitize").await {
-                Ok(out) => match tauri_api::sanitize_metadata(&path, &out).await {
-                    Ok(_) => on_apply_edit.run(AppliedEdit {
+                Ok(out) => match tauri_api::sanitize_pdf_deep(&path, &out).await {
+                    Ok(rep) => on_apply_edit.run(AppliedEdit {
                         tab_id: src_tab_id,
                         source_path: path,
                         new_path: out,
-                        label: i18n.t("studio.status.sanitized", "Sanitized hidden metadata"),
+                        label: i18n.tf(
+                            "studio.status.sanitized_deep",
+                            "Deep sanitized PDF ({count} hidden item(s) removed)",
+                            &[("count", &rep.total_removed.to_string())],
+                        ),
                     }),
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
@@ -6350,6 +6371,35 @@ pub fn DocumentStudio(
                             &[("pct", &pct.to_string())],
                         ),
                     }),
+                    Err(err) => on_status.run((StatusKind::Err, err)),
+                },
+                Err(err) => on_status.run((StatusKind::Err, err)),
+            }
+            set_busy.try_set(false);
+        });
+    };
+
+    let handle_resize_pages = move |_| {
+        let (src_tab_id, path) = tab.with_untracked(|t| (t.id.clone(), t.meta.file_path.clone()));
+        let preset = resize_preset.get_untracked();
+        let scale = resize_scale_content.get_untracked();
+        set_busy.set(true);
+        wasm_bindgen_futures::spawn_local(async move {
+            match tauri_api::create_temp_output("resize").await {
+                Ok(out) => match tauri_api::resize_pages(&path, &preset, scale, &out).await {
+                    Ok(count) => {
+                        let preset_label = preset.to_ascii_uppercase();
+                        on_apply_edit.run(AppliedEdit {
+                            tab_id: src_tab_id,
+                            source_path: path,
+                            new_path: out,
+                            label: i18n.tf(
+                                "studio.status.resized_pages",
+                                "Resized {count} page(s) to {preset}",
+                                &[("count", &count.to_string()), ("preset", &preset_label)],
+                            ),
+                        });
+                    }
                     Err(err) => on_status.run((StatusKind::Err, err)),
                 },
                 Err(err) => on_status.run((StatusKind::Err, err)),
@@ -7679,6 +7729,41 @@ pub fn DocumentStudio(
                                     >
                                         {move || i18n.t("studio.crop.action", "Apply Crop Live")}
                                     </button>
+                                    <div style="border-top:1px solid var(--border);margin-top:8px;padding-top:8px;display:flex;flex-direction:column;gap:6px">
+                                        <strong style="font-size:12px">{move || i18n.t("studio.resize.title", "Resize Pages")}</strong>
+                                        <label style="font-size:11px;color:var(--text-muted);display:flex;flex-direction:column;gap:3px">
+                                            {move || i18n.t("studio.resize.preset", "Target page size")}
+                                            <select
+                                                class="select"
+                                                style="width:100%"
+                                                prop:value=move || resize_preset.get()
+                                                on:change=move |ev| set_resize_preset.set(event_target_value(&ev))
+                                            >
+                                                <option value="a4">"A4 (210 x 297 mm)"</option>
+                                                <option value="letter">"US Letter (8.5 x 11 in)"</option>
+                                                <option value="legal">"US Legal (8.5 x 14 in)"</option>
+                                                <option value="a3">"A3 (297 x 420 mm)"</option>
+                                                <option value="a5">"A5 (148 x 210 mm)"</option>
+                                                <option value="tabloid">"Tabloid (11 x 17 in)"</option>
+                                            </select>
+                                        </label>
+                                        <label style="display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-muted);cursor:pointer">
+                                            <input
+                                                type="checkbox"
+                                                prop:checked=move || resize_scale_content.get()
+                                                on:change=move |ev| set_resize_scale_content.set(event_target_checked(&ev))
+                                            />
+                                            <span>{move || i18n.t("studio.resize.scale_content", "Scale content & annotations to fit")}</span>
+                                        </label>
+                                        <button
+                                            type="button"
+                                            class="btn"
+                                            disabled=move || busy.get()
+                                            on:click=handle_resize_pages
+                                        >
+                                            {move || i18n.t("studio.resize.action", "Resize Pages Live")}
+                                        </button>
+                                    </div>
                                 </div>
                             }.into_any(),
 
@@ -12630,8 +12715,14 @@ pub fn DocumentStudio(
                 } else {
                     rep.removed_lines.join("\n")
                 };
+                let active_page_num = rep.page_number;
+                let close_compare = move || {
+                    set_compare_report.set(None);
+                    set_compare_all_report.set(None);
+                    set_compare_other_path.set(None);
+                };
                 view! {
-                    <div class="modal-backdrop" on:click=move |_| set_compare_report.set(None)>
+                    <div class="modal-backdrop" on:click=move |_| close_compare()>
                         <div
                             class="modal"
                             style="width:780px;max-height:88vh"
@@ -12642,12 +12733,83 @@ pub fn DocumentStudio(
                                 <button
                                     type="button"
                                     class="mini-btn"
-                                    on:click=move |_| set_compare_report.set(None)
+                                    on:click=move |_| close_compare()
                                 >
                                     {svg_icon(IC_X, 16, "currentColor")}
                                 </button>
                             </div>
                             <p style="font-size:12px;color:var(--text-muted)">{sub}</p>
+                            {move || compare_all_report.get().map(|doc_diff| {
+                                let total_pages = doc_diff.pages.len().to_string();
+                                let changed_count = doc_diff.pages_changed.to_string();
+                                let added_total = doc_diff.total_added_lines.to_string();
+                                let removed_total = doc_diff.total_removed_lines.to_string();
+                                let summary_txt = i18n.tf(
+                                    "studio.compare.all_pages_summary",
+                                    "All pages: {changed} of {total} changed (+{added} / -{removed} lines)",
+                                    &[
+                                        ("changed", &changed_count),
+                                        ("total", &total_pages),
+                                        ("added", &added_total),
+                                        ("removed", &removed_total),
+                                    ],
+                                );
+                                view! {
+                                    <div style="display:flex;flex-direction:column;gap:6px;padding:8px;border-radius:6px;background:var(--bg-input);border:1px solid var(--border)">
+                                        <div style="font-size:11.5px;font-weight:600">{summary_txt}</div>
+                                        <div style="display:flex;gap:5px;overflow-x:auto;padding-bottom:2px">
+                                            {doc_diff.pages.into_iter().map(|p| {
+                                                let page_num = p.page_number;
+                                                let is_changed = p.status != "unchanged";
+                                                let is_active = page_num == active_page_num;
+                                                let border_color = if is_active {
+                                                    "var(--accent)"
+                                                } else if is_changed {
+                                                    "#f59e0b"
+                                                } else {
+                                                    "var(--border)"
+                                                };
+                                                let text_color = if is_changed { "#fbbf24" } else { "var(--text-muted)" };
+                                                let status_hint = if is_changed {
+                                                    i18n.t("studio.compare.page_changed", "Changed")
+                                                } else {
+                                                    i18n.t("studio.compare.page_same", "Same")
+                                                };
+                                                let pill_style = format!(
+                                                    "padding:3px 8px;font-size:11px;border-radius:999px;border:1px solid {border_color};color:{text_color};background:{};cursor:pointer;white-space:nowrap",
+                                                    if is_active { "var(--bg-hover)" } else { "transparent" }
+                                                );
+                                                view! {
+                                                    <button
+                                                        type="button"
+                                                        style=pill_style
+                                                        title=status_hint
+                                                        disabled=move || busy.get()
+                                                        on:click=move |_| {
+                                                            let Some(other) = compare_other_path.get_untracked() else {
+                                                                return;
+                                                            };
+                                                            let path = tab.with_untracked(|t| t.meta.file_path.clone());
+                                                            set_busy.try_set(true);
+                                                            wasm_bindgen_futures::spawn_local(async move {
+                                                                match tauri_api::compare_pdfs(&path, &other, page_num).await {
+                                                                    Ok(next_rep) => {
+                                                                        set_compare_report.try_set(Some(next_rep));
+                                                                    }
+                                                                    Err(err) => on_status.run((StatusKind::Err, err)),
+                                                                }
+                                                                set_busy.try_set(false);
+                                                            });
+                                                        }
+                                                    >
+                                                        {format!("P{page_num}")}
+                                                    </button>
+                                                }
+                                            }).collect_view()}
+                                        </div>
+                                    </div>
+                                }
+                            })}
                             <div style="display:grid;grid-template-columns:1.3fr 1fr;gap:12px;overflow:auto">
                                 <div style="background:#fff;border-radius:6px;overflow:hidden">
                                     <img
@@ -12667,7 +12829,7 @@ pub fn DocumentStudio(
                                 <button
                                     type="button"
                                     class="btn btn-primary"
-                                    on:click=move |_| set_compare_report.set(None)
+                                    on:click=move |_| close_compare()
                                 >
                                     {move || i18n.t("common.close", "Close")}
                                 </button>
