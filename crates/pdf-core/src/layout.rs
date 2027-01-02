@@ -415,7 +415,9 @@ fn extract_stream_fragments(
                                 .and_then(|r| resolve_dict_ref(doc, r))
                                 .cloned()
                                 .unwrap_or_else(|| resources.clone());
-                            if let Ok(decoded) = stream.decompressed_content() {
+                            if let Ok(decoded) = stream.decompressed_content_with_limit(
+                                crate::load::MAX_DECOMPRESSED_STREAM_BYTES,
+                            ) {
                                 extract_stream_fragments(
                                     doc,
                                     &decoded,

@@ -102,7 +102,9 @@ fn sub_dict(doc: &Document, dict: &Dictionary, key: &[u8]) -> Dictionary {
 /// instead of being silently passed through as raw bytes.
 fn decoded_stream(stream: &Stream) -> Result<Vec<u8>> {
     if stream.dict.has(b"Filter") {
-        Ok(stream.decompressed_content()?)
+        stream
+            .decompressed_content_with_limit(crate::load::MAX_DECOMPRESSED_STREAM_BYTES)
+            .map_err(|e| PdfError::InvalidInput(format!("Stream could not be decoded: {e}")))
     } else {
         Ok(stream.content.clone())
     }

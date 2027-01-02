@@ -2335,8 +2335,8 @@ fn validate_pdfa_doc(doc: &Document, level: PdfALevel) -> PdfAReport {
     {
         has_xmp_metadata = true;
         let bytes = stream
-            .decompressed_content()
-            .unwrap_or_else(|_| stream.content.clone());
+            .decompressed_content_with_limit(crate::load::MAX_DECOMPRESSED_STREAM_BYTES)
+            .unwrap_or_default();
         let xml = String::from_utf8_lossy(&bytes);
         declared_part = extract_xmp_value(&xml, "pdfaid:part");
         declared_conformance = extract_xmp_value(&xml, "pdfaid:conformance");

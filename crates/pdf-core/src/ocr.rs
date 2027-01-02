@@ -1680,10 +1680,15 @@ fn graft_invisible_text_layer(
             // the original streams.
             let mut combined_orig = Vec::new();
             for &sid in &kept {
+                let remaining =
+                    crate::load::MAX_DECOMPRESSED_STREAM_BYTES.saturating_sub(combined_orig.len());
+                if remaining == 0 {
+                    break;
+                }
                 if let Ok(stream) = doc.get_object(sid).and_then(Object::as_stream) {
-                    let bytes = stream
-                        .decompressed_content()
-                        .unwrap_or_else(|_| stream.content.clone());
+                    let Ok(bytes) = stream.decompressed_content_with_limit(remaining) else {
+                        continue;
+                    };
                     combined_orig.extend_from_slice(&bytes);
                     combined_orig.push(b'\n');
                 }
