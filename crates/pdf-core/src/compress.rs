@@ -173,20 +173,24 @@ fn try_recompress_image_stream(
             // No filter means the content already is the samples; a sample
             // filter chain (Flate alone, or ASCII85 over Flate, in either
             // the name or the array form) is decoded by lopdf.
-            let decoded = if filters.is_empty() {
-                Some(stream.content.clone())
-            } else {
-                stream.decompressed_content().ok()
-            };
             // The samples must fill the picture exactly. Anything longer is
             // not plain DeviceRGB rows (a predictor, padding, or bytes that
             // were never decoded), and RgbImage::from_raw would happily
             // take the first width*height*3 of them as pixels.
-            let expected = (width as usize)
+            let Some(expected) = (width as usize)
                 .checked_mul(height as usize)
-                .and_then(|pixels| pixels.checked_mul(3));
+                .and_then(|pixels| pixels.checked_mul(3))
+                .filter(|&n| n <= crate::load::MAX_DECOMPRESSED_STREAM_BYTES)
+            else {
+                return false;
+            };
+            let decoded = if filters.is_empty() {
+                Some(stream.content.clone())
+            } else {
+                stream.decompressed_content_with_limit(expected).ok()
+            };
             decoded
-                .filter(|raw| Some(raw.len()) == expected)
+                .filter(|raw| raw.len() == expected)
                 .and_then(|raw| RgbImage::from_raw(width, height, raw))
                 .map(DynamicImage::ImageRgb8)
         } else {

@@ -3,8 +3,8 @@
 
 use lopdf::{Document, Object, Stream, dictionary};
 use pdf_core::{
-    PageTransform, PdfError, RedactPreset, inspect_page_elements, list_bookmarks,
-    redact_text_patterns, render_page_png, reorder_and_transform, split_pdf,
+    NormalizedRect, PageTransform, PdfError, RedactPreset, add_redact_rect, inspect_page_elements,
+    list_bookmarks, redact_text_patterns, render_page_png, reorder_and_transform, split_pdf,
 };
 use std::path::PathBuf;
 
@@ -276,6 +276,53 @@ fn oversized_decompressed_content_stream_is_rejected() {
     doc.save(&src).unwrap();
 
     let err = inspect_page_elements(&src, 1).unwrap_err();
+    assert!(matches!(err, PdfError::InvalidInput(_)));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn oversized_decompressed_redact_stream_is_rejected() {
+    let dir = temp_dir("redact_stream_bomb");
+    let src = dir.join("bomb.pdf");
+    let out = dir.join("out.pdf");
+
+    let big = vec![0u8; 66 * 1024 * 1024];
+    let mut stream = Stream::new(dictionary! {}, big);
+    stream.compress().unwrap();
+
+    let mut doc = Document::with_version("1.4");
+    let pages_id = doc.new_object_id();
+    let content_id = doc.add_object(stream);
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Contents" => content_id,
+    });
+    doc.objects.insert(
+        pages_id,
+        dictionary! { "Type" => "Pages", "Count" => 1, "Kids" => vec![page_id.into()] }.into(),
+    );
+    let cat = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", cat);
+    doc.save(&src).unwrap();
+
+    let err = add_redact_rect(
+        &src,
+        1,
+        NormalizedRect {
+            x: 0.1,
+            y: 0.1,
+            width: 0.2,
+            height: 0.2,
+        },
+        &out,
+    )
+    .unwrap_err();
     assert!(matches!(err, PdfError::InvalidInput(_)));
 
     let _ = std::fs::remove_dir_all(dir);
