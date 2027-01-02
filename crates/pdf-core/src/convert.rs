@@ -546,6 +546,20 @@ enum DocxField {
     NumPages,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DocxFamily {
+    #[default]
+    Sans,
+    Serif,
+    Mono,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DocxLink {
+    External(String),
+    Internal(String),
+}
+
 #[derive(Clone, Debug)]
 struct DocxWord {
     text: String,
@@ -555,6 +569,33 @@ struct DocxWord {
     color: Option<(f32, f32, f32)>,
     /// PAGE / NUMPAGES field, evaluated at render time.
     field: Option<DocxField>,
+    family: DocxFamily,
+    underline: bool,
+    strike: bool,
+    highlight: Option<(f32, f32, f32)>,
+    link: Option<DocxLink>,
+    line_break: bool,
+    page_break: bool,
+}
+
+impl DocxWord {
+    fn plain(text: String, size: f32) -> Self {
+        DocxWord {
+            text,
+            bold: false,
+            italic: false,
+            size,
+            color: None,
+            field: None,
+            family: DocxFamily::Sans,
+            underline: false,
+            strike: false,
+            highlight: None,
+            link: None,
+            line_break: false,
+            page_break: false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -581,6 +622,8 @@ struct DocxParagraph {
     page_break_before: bool,
     /// Footnote ids referenced from this paragraph, in order.
     footnotes: Vec<i64>,
+    bookmarks: Vec<String>,
+    section_break: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -614,6 +657,19 @@ struct DocxStyle {
     size: Option<f32>,
     list_num_id: Option<u32>,
     list_level: u8,
+    color: Option<(f32, f32, f32)>,
+    family: Option<DocxFamily>,
+    underline: bool,
+    highlight: Option<(f32, f32, f32)>,
+    page_break_before: bool,
+}
+
+/// Parse context shared by every part of one document.
+#[derive(Default)]
+struct DocxParseCtx {
+    styles: std::collections::HashMap<String, DocxStyle>,
+    theme: std::collections::HashMap<String, (f32, f32, f32)>,
+    rels: std::collections::HashMap<String, String>,
 }
 
 fn parse_hex_color(val: &str) -> Option<(f32, f32, f32)> {
@@ -627,6 +683,145 @@ fn parse_hex_color(val: &str) -> Option<(f32, f32, f32)> {
     Some((r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0))
 }
 
+fn highlight_color(name: &str) -> Option<(f32, f32, f32)> {
+    Some(match name {
+        "yellow" => (1.0, 1.0, 0.0),
+        "green" => (0.0, 1.0, 0.0),
+        "cyan" => (0.0, 1.0, 1.0),
+        "magenta" => (1.0, 0.0, 1.0),
+        "blue" => (0.0, 0.0, 1.0),
+        "red" => (1.0, 0.0, 0.0),
+        "darkBlue" => (0.0, 0.0, 0.55),
+        "darkCyan" => (0.0, 0.55, 0.55),
+        "darkGray" => (0.5, 0.5, 0.5),
+        "darkGreen" => (0.0, 0.5, 0.0),
+        "darkMagenta" => (0.55, 0.0, 0.55),
+        "darkRed" => (0.55, 0.0, 0.0),
+        "darkYellow" => (0.55, 0.55, 0.0),
+        "lightGray" => (0.83, 0.83, 0.83),
+        "black" => (0.0, 0.0, 0.0),
+        "white" => (1.0, 1.0, 1.0),
+        _ => return None,
+    })
+}
+
+fn family_from_font_name(name: &str) -> DocxFamily {
+    let lower = name.to_ascii_lowercase();
+    if ["courier", "consolas", "mono", "menlo", "typewriter"]
+        .iter()
+        .any(|k| lower.contains(k))
+    {
+        DocxFamily::Mono
+    } else if [
+        "times",
+        "georgia",
+        "garamond",
+        "cambria",
+        "serif",
+        "book antiqua",
+        "palatino",
+        "baskerville",
+        "didot",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+        && !lower.contains("sans")
+    {
+        DocxFamily::Serif
+    } else {
+        DocxFamily::Sans
+    }
+}
+
+/// Colour from a run-properties block: direct hex, or theme colour with
+/// tint/shade, in that order.
+fn rpr_color(
+    rpr: &str,
+    theme: &std::collections::HashMap<String, (f32, f32, f32)>,
+) -> Option<(f32, f32, f32)> {
+    let tag = xml_tag(rpr, "w:color")?;
+    if let Some(hex) = xml_attr(tag, "w:val")
+        && let Some(c) = parse_hex_color(&hex)
+    {
+        return Some(c);
+    }
+    let name = xml_attr(tag, "w:themeColor")?;
+    let (mut r, mut g, mut b) = *theme.get(&name)?;
+    if let Some(tint) = xml_attr(tag, "w:themeTint").and_then(|v| u8::from_str_radix(&v, 16).ok()) {
+        let t = tint as f32 / 255.0;
+        r += (1.0 - r) * t;
+        g += (1.0 - g) * t;
+        b += (1.0 - b) * t;
+    }
+    if let Some(shade) = xml_attr(tag, "w:themeShade").and_then(|v| u8::from_str_radix(&v, 16).ok())
+    {
+        let t = shade as f32 / 255.0;
+        r *= t;
+        g *= t;
+        b *= t;
+    }
+    Some((r, g, b))
+}
+
+fn rpr_family(rpr: &str) -> Option<DocxFamily> {
+    let tag = xml_tag(rpr, "w:rFonts")?;
+    let name = xml_attr(tag, "w:ascii")
+        .or_else(|| xml_attr(tag, "w:hAnsi"))
+        .or_else(|| xml_attr(tag, "w:cs"))
+        .or_else(|| xml_attr(tag, "w:eastAsia"))?;
+    Some(family_from_font_name(&name))
+}
+
+fn rpr_highlight(rpr: &str) -> Option<(f32, f32, f32)> {
+    xml_val(rpr, "w:highlight")
+        .and_then(|v| highlight_color(&v))
+        .or_else(|| {
+            xml_tag(rpr, "w:shd")
+                .and_then(|tag| xml_attr(tag, "w:fill"))
+                .and_then(|v| parse_hex_color(&v))
+        })
+}
+
+/// theme1.xml colour scheme: dk1/lt1/dk2/lt2/accent1..6/hlink/folHlink.
+fn parse_docx_theme(xml: &str) -> std::collections::HashMap<String, (f32, f32, f32)> {
+    let mut theme = std::collections::HashMap::new();
+    let Some(scheme) = xml_inner(xml, "a:clrScheme") else {
+        return theme;
+    };
+    for name in [
+        "dk1", "lt1", "dk2", "lt2", "accent1", "accent2", "accent3", "accent4", "accent5",
+        "accent6", "hlink", "folHlink",
+    ] {
+        if let Some(inner) = xml_inner(scheme, &format!("a:{name}")) {
+            let color = xml_tag(inner, "a:srgbClr")
+                .and_then(|t| xml_attr(t, "val"))
+                .and_then(|v| parse_hex_color(&v))
+                .or_else(|| {
+                    xml_tag(inner, "a:sysClr")
+                        .and_then(|t| xml_attr(t, "lastClr"))
+                        .and_then(|v| parse_hex_color(&v))
+                });
+            if let Some(c) = color {
+                theme.insert(name.to_string(), c);
+            }
+        }
+    }
+    theme
+}
+
+/// Only web/mail links become PDF actions; anything else is plain text.
+fn safe_link_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty() || url.len() > 2048 {
+        return None;
+    }
+    let lower = url.to_ascii_lowercase();
+    ["https://", "http://", "mailto:"]
+        .iter()
+        .any(|p| lower.starts_with(p))
+        .then(|| url.to_string())
+}
+
 fn heading_level_from_name(name: &str) -> Option<u8> {
     let lower = name.to_ascii_lowercase().replace([' ', '-', '_'], "");
     if lower == "title" {
@@ -636,8 +831,37 @@ fn heading_level_from_name(name: &str) -> Option<u8> {
     rest.parse::<u8>().ok().filter(|n| (1..=6).contains(n))
 }
 
-fn parse_docx_styles(xml: &str) -> std::collections::HashMap<String, DocxStyle> {
+fn parse_docx_styles(
+    xml: &str,
+    theme: &std::collections::HashMap<String, (f32, f32, f32)>,
+) -> std::collections::HashMap<String, DocxStyle> {
     let mut styles = std::collections::HashMap::new();
+    // docDefaults are the base of every style chain.
+    if let Some(defaults) = xml_inner(xml, "w:docDefaults") {
+        let rpr = xml_inner(defaults, "w:rPrDefault")
+            .and_then(|d| xml_inner(d, "w:rPr"))
+            .unwrap_or("");
+        let ppr = xml_inner(defaults, "w:pPrDefault")
+            .and_then(|d| xml_inner(d, "w:pPr"))
+            .unwrap_or("");
+        styles.insert(
+            "__docDefaults".to_string(),
+            DocxStyle {
+                align: parse_jc(ppr),
+                rtl: xml_flag(ppr, "w:bidi"),
+                bold: xml_flag(rpr, "w:b"),
+                italic: xml_flag(rpr, "w:i"),
+                size: xml_val(rpr, "w:sz")
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .map(|half| half / 2.0),
+                color: rpr_color(rpr, theme),
+                family: rpr_family(rpr),
+                underline: xml_val(rpr, "w:u").is_some_and(|v| v != "none"),
+                highlight: rpr_highlight(rpr),
+                ..Default::default()
+            },
+        );
+    }
     for block in xml_blocks(xml, "w:style") {
         let Some(open_tag) = xml_tag(block, "w:style") else {
             continue;
@@ -674,6 +898,11 @@ fn parse_docx_styles(xml: &str) -> std::collections::HashMap<String, DocxStyle> 
                 list_level: xml_val(num_pr, "w:ilvl")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0),
+                color: rpr_color(rpr, theme),
+                family: rpr_family(rpr),
+                underline: xml_val(rpr, "w:u").is_some_and(|v| v != "none"),
+                highlight: rpr_highlight(rpr),
+                page_break_before: xml_flag(ppr, "w:pageBreakBefore"),
             },
         );
     }
@@ -746,7 +975,9 @@ fn parse_docx_rels(xml: &str) -> std::collections::HashMap<String, String> {
     let mut rest = xml;
     while let Some(tag) = xml_tag(rest, "Relationship") {
         if let (Some(id), Some(target)) = (xml_attr(tag, "Id"), xml_attr(tag, "Target")) {
-            let path = if let Some(stripped) = target.strip_prefix('/') {
+            let path = if target.contains("://") || target.starts_with("mailto:") {
+                target.clone()
+            } else if let Some(stripped) = target.strip_prefix('/') {
                 stripped.to_string()
             } else if target.starts_with("word/") {
                 target.clone()
@@ -785,16 +1016,16 @@ fn resolve_style<'a>(
         chain.push(style);
         current = style.based_on.as_deref();
     }
+    if let Some(defaults) = styles.get("__docDefaults") {
+        chain.push(defaults);
+    }
     chain
 }
 
-fn parse_docx_paragraph(
-    block: &str,
-    styles: &std::collections::HashMap<String, DocxStyle>,
-) -> DocxParagraph {
+fn parse_docx_paragraph(block: &str, ctx: &DocxParseCtx) -> DocxParagraph {
     let ppr = xml_inner(block, "w:pPr").unwrap_or("");
     let style_id = xml_val(ppr, "w:pStyle");
-    let chain = resolve_style(styles, style_id.as_deref());
+    let chain = resolve_style(&ctx.styles, style_id.as_deref());
     let heading = chain
         .iter()
         .find_map(|s| s.heading)
@@ -872,21 +1103,104 @@ fn parse_docx_paragraph(
             rest = &rest[adv..];
         }
     }
+    // Hyperlink spans: runs inside <w:hyperlink> carry the link target.
+    let mut link_spans: Vec<(usize, usize, DocxLink)> = Vec::new();
+    {
+        let mut rest = block;
+        let mut base = 0usize;
+        while let Some(at) = find_element_start(rest, "w:hyperlink") {
+            let Some(tag) = xml_tag(&rest[at..], "w:hyperlink") else {
+                break;
+            };
+            let start = base + at;
+            if !tag.ends_with("/>") {
+                let end = block[start..]
+                    .find("</w:hyperlink>")
+                    .map(|e| start + e)
+                    .unwrap_or(block.len());
+                let link = xml_attr(tag, "r:id")
+                    .and_then(|id| ctx.rels.get(&id).cloned())
+                    .and_then(|url| safe_link_url(&url))
+                    .map(DocxLink::External)
+                    .or_else(|| {
+                        xml_attr(tag, "w:anchor")
+                            .filter(|a| !a.is_empty() && a.len() <= 255)
+                            .map(DocxLink::Internal)
+                    });
+                if let Some(link) = link {
+                    link_spans.push((start, end, link));
+                }
+            }
+            let adv = at + tag.len();
+            base += adv;
+            rest = &rest[adv..];
+        }
+    }
+    let mut bookmarks: Vec<String> = Vec::new();
+    {
+        let mut rest = block;
+        while let Some(tag) = xml_tag(rest, "w:bookmarkStart") {
+            if let Some(name) = xml_attr(tag, "w:name")
+                && !name.starts_with('_')
+            {
+                bookmarks.push(name);
+            }
+            let Some(at) = rest.find(tag) else { break };
+            rest = &rest[at + tag.len()..];
+        }
+    }
     // Complex-field state across runs (begin / instrText / separate / end).
     let mut complex_instr = String::new();
     let mut in_complex = false;
     let mut complex_separated = false;
     for run in xml_blocks(block, "w:r") {
         let rpr = xml_inner(run, "w:rPr").unwrap_or("");
-        let bold = heading.is_some() || style_bold || xml_flag(rpr, "w:b");
-        let italic = style_italic || xml_flag(rpr, "w:i");
+        // Character style (w:rStyle) sits between paragraph style and
+        // direct run formatting.
+        let char_chain = resolve_style(&ctx.styles, xml_val(rpr, "w:rStyle").as_deref());
+        let run_at_pos = run.as_ptr() as usize - block.as_ptr() as usize;
+        let link = link_spans
+            .iter()
+            .find(|(start, end, _)| run_at_pos >= *start && run_at_pos < *end)
+            .map(|(_, _, l)| l.clone());
+        let bold = heading.is_some()
+            || style_bold
+            || char_chain.iter().any(|s| s.bold)
+            || xml_flag(rpr, "w:b");
+        let italic = style_italic || char_chain.iter().any(|s| s.italic) || xml_flag(rpr, "w:i");
         let size = xml_val(rpr, "w:sz")
             .and_then(|v| v.parse::<f32>().ok())
             .map(|half| half / 2.0)
+            .or_else(|| char_chain.iter().find_map(|s| s.size))
             .or(style_size)
             .unwrap_or(default_size)
             .clamp(5.0, 72.0);
-        let color = xml_val(rpr, "w:color").and_then(|v| parse_hex_color(&v));
+        let cs_size = xml_val(rpr, "w:szCs")
+            .and_then(|v| v.parse::<f32>().ok())
+            .map(|half| (half / 2.0).clamp(5.0, 72.0));
+        let cs_bold = xml_flag(rpr, "w:bCs");
+        let cs_italic = xml_flag(rpr, "w:iCs");
+        let color = rpr_color(rpr, &ctx.theme)
+            .or_else(|| char_chain.iter().find_map(|s| s.color))
+            .or_else(|| chain.iter().find_map(|s| s.color))
+            .or_else(|| {
+                // Hyperlinks default to the theme link colour.
+                link.as_ref()
+                    .and_then(|_| ctx.theme.get("hlink").copied())
+                    .or_else(|| link.as_ref().map(|_| (0.02, 0.33, 0.85)))
+            });
+        let family = rpr_family(rpr)
+            .or_else(|| char_chain.iter().find_map(|s| s.family))
+            .or_else(|| chain.iter().find_map(|s| s.family))
+            .unwrap_or_default();
+        let underline = xml_val(rpr, "w:u").is_some_and(|v| v != "none")
+            || char_chain.iter().any(|s| s.underline)
+            || chain.iter().any(|s| s.underline)
+            || link.is_some();
+        let strike = xml_flag(rpr, "w:strike") || xml_flag(rpr, "w:dstrike");
+        let highlight = rpr_highlight(rpr)
+            .or_else(|| char_chain.iter().find_map(|s| s.highlight))
+            .or_else(|| chain.iter().find_map(|s| s.highlight));
         // Run inside a simple field: first run emits the live value,
         // cached-result runs are skipped.
         {
@@ -896,12 +1210,8 @@ fn parse_docx_paragraph(
                 if run_at >= *start && run_at < *end {
                     if !*emitted {
                         words.push(DocxWord {
-                            text: String::new(),
-                            bold,
-                            italic,
-                            size,
-                            color,
                             field: Some(*field),
+                            ..DocxWord::plain(String::new(), size)
                         });
                         *emitted = true;
                     }
@@ -951,12 +1261,8 @@ fn parse_docx_paragraph(
                 Some("end") => {
                     if in_complex && let Some(field) = parse_field_instr(&complex_instr) {
                         words.push(DocxWord {
-                            text: String::new(),
-                            bold,
-                            italic,
-                            size,
-                            color,
                             field: Some(field),
+                            ..DocxWord::plain(String::new(), size)
                         });
                     }
                     in_complex = false;
@@ -996,13 +1302,26 @@ fn parse_docx_paragraph(
                         };
                         let text = unescape_xml_entities(&cursor[start..start + end_rel]);
                         for word in text.split_whitespace() {
+                            // Complex-script sizing applies to RTL words.
+                            let rtl_word = crate::rtl::has_rtl_chars(word);
                             words.push(DocxWord {
                                 text: word.to_string(),
-                                bold,
-                                italic,
-                                size,
+                                bold: bold || (rtl_word && cs_bold),
+                                italic: italic || (rtl_word && cs_italic),
+                                size: if rtl_word {
+                                    cs_size.unwrap_or(size)
+                                } else {
+                                    size
+                                },
                                 color,
                                 field: None,
+                                family,
+                                underline,
+                                strike,
+                                highlight,
+                                link: link.clone(),
+                                line_break: false,
+                                page_break: false,
                             });
                         }
                         cursor = &cursor[start + end_rel + 6..];
@@ -1016,11 +1335,19 @@ fn parse_docx_paragraph(
                     .unwrap_or(at + 6);
                 cursor = &cursor[next..];
             } else {
-                let next = cursor[at..]
+                let tag_end = cursor[at..]
                     .find('>')
                     .map(|gt| at + gt + 1)
                     .unwrap_or(at + 5);
-                cursor = &cursor[next..];
+                let tag = &cursor[at..tag_end];
+                let page = xml_attr(tag, "w:type").as_deref() == Some("page")
+                    || tag.starts_with("<w:lastRenderedPageBreak");
+                words.push(DocxWord {
+                    line_break: !page,
+                    page_break: page,
+                    ..DocxWord::plain(String::new(), size)
+                });
+                cursor = &cursor[tag_end..];
             }
         }
     }
@@ -1046,8 +1373,11 @@ fn parse_docx_paragraph(
         space_before: spacing("w:before"),
         space_after: spacing("w:after"),
         line_spacing,
-        page_break_before: xml_flag(ppr, "w:pageBreakBefore"),
+        page_break_before: xml_flag(ppr, "w:pageBreakBefore")
+            || chain.iter().any(|s| s.page_break_before),
         footnotes,
+        bookmarks,
+        section_break: xml_inner(ppr, "w:sectPr").and_then(|sect| xml_val(sect, "w:type")),
     }
 }
 
@@ -1066,10 +1396,7 @@ fn parse_field_instr(instr: &str) -> Option<DocxField> {
     }
 }
 
-fn parse_docx_table(
-    block: &str,
-    styles: &std::collections::HashMap<String, DocxStyle>,
-) -> DocxTable {
+fn parse_docx_table(block: &str, ctx: &DocxParseCtx) -> DocxTable {
     let tbl_pr = xml_inner(block, "w:tblPr").unwrap_or("");
     let rtl = xml_flag(tbl_pr, "w:bidiVisual");
     let mut col_widths_pt: Vec<f32> = Vec::new();
@@ -1097,7 +1424,7 @@ fn parse_docx_table(
                 .and_then(|v| parse_hex_color(&v));
             let paragraphs = xml_blocks(cell_block, "w:p")
                 .into_iter()
-                .map(|p| parse_docx_paragraph(p, styles))
+                .map(|p| parse_docx_paragraph(p, ctx))
                 .collect();
             cells.push(DocxCell {
                 paragraphs,
@@ -1126,10 +1453,7 @@ fn parse_docx_table(
 }
 
 /// Top-level blocks of the document body, in order.
-fn parse_docx_blocks(
-    xml: &str,
-    styles: &std::collections::HashMap<String, DocxStyle>,
-) -> Vec<DocxBlock> {
+fn parse_docx_blocks(xml: &str, ctx: &DocxParseCtx) -> Vec<DocxBlock> {
     // Walk the body once, taking whichever of <w:p> / <w:tbl> comes first.
     let mut blocks = Vec::new();
     let mut rest = xml;
@@ -1142,7 +1466,7 @@ fn parse_docx_blocks(
                     break;
                 };
                 let len = block.len();
-                blocks.push(DocxBlock::Table(parse_docx_table(block, styles)));
+                blocks.push(DocxBlock::Table(parse_docx_table(block, ctx)));
                 rest = &rest[t + len..];
             }
             (Some(p), _) => {
@@ -1150,7 +1474,7 @@ fn parse_docx_blocks(
                     break;
                 };
                 let len = block.len();
-                blocks.push(DocxBlock::Paragraph(parse_docx_paragraph(block, styles)));
+                blocks.push(DocxBlock::Paragraph(parse_docx_paragraph(block, ctx)));
                 rest = &rest[p + len..];
             }
             (None, Some(t)) => {
@@ -1158,7 +1482,7 @@ fn parse_docx_blocks(
                     break;
                 };
                 let len = block.len();
-                blocks.push(DocxBlock::Table(parse_docx_table(block, styles)));
+                blocks.push(DocxBlock::Table(parse_docx_table(block, ctx)));
                 rest = &rest[t + len..];
             }
             (None, None) => break,
@@ -1273,7 +1597,7 @@ fn parse_docx_section(xml: &str) -> DocxSection {
 /// footnotes.xml: id -> paragraphs (separator entries skipped).
 fn parse_docx_footnotes(
     xml: &str,
-    styles: &std::collections::HashMap<String, DocxStyle>,
+    ctx: &DocxParseCtx,
 ) -> std::collections::HashMap<i64, Vec<DocxParagraph>> {
     let mut notes = std::collections::HashMap::new();
     for block in xml_blocks(xml, "w:footnote") {
@@ -1288,7 +1612,7 @@ fn parse_docx_footnotes(
         };
         let paragraphs = xml_blocks(block, "w:p")
             .into_iter()
-            .map(|p| parse_docx_paragraph(p, styles))
+            .map(|p| parse_docx_paragraph(p, ctx))
             .filter(|p| !p.words.is_empty())
             .collect::<Vec<_>>();
         if !paragraphs.is_empty() {
@@ -1364,8 +1688,14 @@ fn helvetica_width(text: &str, size: f32, bold: bool) -> f32 {
     units / 1000.0 * size * if bold { 1.02 } else { 1.0 }
 }
 
+struct DocxLinkAnnot {
+    rect: [f32; 4],
+    link: DocxLink,
+}
+
 struct DocxPage {
     ops: Vec<Operation>,
+    links: Vec<DocxLinkAnnot>,
     fonts: std::collections::BTreeMap<String, lopdf::ObjectId>,
     xobjects: std::collections::BTreeMap<String, lopdf::ObjectId>,
 }
@@ -1409,6 +1739,8 @@ struct DocxRenderer {
     total_pages_hint: Option<u32>,
     /// Page currently being drawn into (header/footer/footnote pass).
     draw_page: Option<usize>,
+    /// Bookmark name -> physical page index, for internal links.
+    bookmarks: std::collections::HashMap<String, usize>,
 }
 
 impl DocxRenderer {
@@ -1420,6 +1752,7 @@ impl DocxRenderer {
         self.page_footnotes.push(Vec::new());
         self.pages.push(DocxPage {
             ops: Vec::new(),
+            links: Vec::new(),
             fonts: self.base_fonts.clone(),
             xobjects: std::collections::BTreeMap::new(),
         });
@@ -1492,7 +1825,11 @@ impl DocxRenderer {
                 Err(_) => word.text.chars().count() as f32 * word.size * 0.55,
             }
         } else {
-            helvetica_width(&word.text, word.size, word.bold)
+            match word.family {
+                DocxFamily::Mono => word.text.chars().count() as f32 * word.size * 0.6,
+                DocxFamily::Serif => helvetica_width(&word.text, word.size, word.bold) * 0.95,
+                DocxFamily::Sans => helvetica_width(&word.text, word.size, word.bold),
+            }
         }
     }
 
@@ -1586,11 +1923,19 @@ impl DocxRenderer {
             }
             page.ops.push(Operation::new("ET", vec![]));
         } else {
-            let font_key = match (word.bold, word.italic) {
-                (true, true) => "F4",
-                (true, false) => "F2",
-                (false, true) => "F3",
-                (false, false) => "F1",
+            let font_key = match (word.family, word.bold, word.italic) {
+                (DocxFamily::Serif, true, true) => "F8",
+                (DocxFamily::Serif, true, false) => "F6",
+                (DocxFamily::Serif, false, true) => "F7",
+                (DocxFamily::Serif, false, false) => "F5",
+                (DocxFamily::Mono, true, true) => "F12",
+                (DocxFamily::Mono, true, false) => "F10",
+                (DocxFamily::Mono, false, true) => "F11",
+                (DocxFamily::Mono, false, false) => "F9",
+                (DocxFamily::Sans, true, true) => "F4",
+                (DocxFamily::Sans, true, false) => "F2",
+                (DocxFamily::Sans, false, true) => "F3",
+                (DocxFamily::Sans, false, false) => "F1",
             };
             let page = self.page_mut();
             page.ops.push(Operation::new("BT", vec![]));
@@ -1635,6 +1980,12 @@ impl DocxRenderer {
         let mut line_w = 0.0f32;
         let mut avail = first_width.max(40.0);
         for word in words {
+            if word.line_break || word.page_break {
+                lines.push(std::mem::take(&mut line));
+                line_w = 0.0;
+                avail = width.max(40.0);
+                continue;
+            }
             let w = self.word_width(word);
             let space = if line.is_empty() {
                 0.0
@@ -1711,12 +2062,20 @@ impl DocxRenderer {
         while i < line.len() {
             let (first, _) = &line[i];
             let mut j = i + 1;
-            while j < line.len() {
+            while j < line.len() && !Self::needs_unicode(first) {
+                // Unicode (RTL) words stay single: the line is already
+                // in visual order, and shaping a joined phrase would
+                // reverse it a second time.
                 let (w, _) = &line[j];
                 if w.bold == first.bold
                     && w.italic == first.italic
                     && (w.size - first.size).abs() < 0.01
                     && w.color == first.color
+                    && w.family == first.family
+                    && w.underline == first.underline
+                    && w.strike == first.strike
+                    && w.highlight == first.highlight
+                    && w.link == first.link
                     && Self::needs_unicode(w) == Self::needs_unicode(first)
                 {
                     j += 1;
@@ -1735,7 +2094,6 @@ impl DocxRenderer {
             } else {
                 0.0
             };
-            self.draw_phrase(&phrase_text, first, cx, baseline, tw);
             let seg_w: f32 = line[i..j].iter().map(|(_, w)| *w).sum::<f32>()
                 + seg_spaces * first.size * 0.28
                 + if tw > 0.0 {
@@ -1743,6 +2101,58 @@ impl DocxRenderer {
                 } else {
                     0.0
                 };
+            // Highlight/shading behind the text, then the text, then
+            // underline/strike rules and the link annotation rect.
+            if let Some((r, g, b)) = first.highlight {
+                let page = self.page_mut();
+                page.ops
+                    .push(Operation::new("rg", vec![r.into(), g.into(), b.into()]));
+                page.ops.push(Operation::new(
+                    "re",
+                    vec![
+                        (cx - 1.0).into(),
+                        (baseline - first.size * 0.22).into(),
+                        (seg_w + 2.0).into(),
+                        (first.size * 1.18).into(),
+                    ],
+                ));
+                page.ops.push(Operation::new("f", vec![]));
+            }
+            self.draw_phrase(&phrase_text, first, cx, baseline, tw);
+            for (on, dy) in [
+                (first.underline, -first.size * 0.14),
+                (first.strike, first.size * 0.32),
+            ] {
+                if on {
+                    let (r, g, b) = first.color.unwrap_or((0.1, 0.1, 0.12));
+                    let page = self.page_mut();
+                    page.ops
+                        .push(Operation::new("RG", vec![r.into(), g.into(), b.into()]));
+                    page.ops.push(Operation::new(
+                        "w",
+                        vec![(first.size * 0.06).max(0.5).into()],
+                    ));
+                    page.ops
+                        .push(Operation::new("m", vec![cx.into(), (baseline + dy).into()]));
+                    page.ops.push(Operation::new(
+                        "l",
+                        vec![(cx + seg_w).into(), (baseline + dy).into()],
+                    ));
+                    page.ops.push(Operation::new("S", vec![]));
+                }
+            }
+            if let Some(link) = &first.link {
+                let rect = [
+                    cx,
+                    baseline - first.size * 0.25,
+                    cx + seg_w,
+                    baseline + first.size * 0.95,
+                ];
+                self.page_mut().links.push(DocxLinkAnnot {
+                    rect,
+                    link: link.clone(),
+                });
+            }
             cx += seg_w;
             i = j;
         }
@@ -1788,19 +2198,38 @@ impl DocxRenderer {
                 format!("{}.", format_list_number(&fmt, n))
             }
         };
-        DocxWord {
-            text,
-            bold: false,
-            italic: false,
-            size,
-            color: None,
-            field: None,
-        }
+        DocxWord::plain(text, size)
     }
 
     fn render_paragraph(&mut self, para: &DocxParagraph) {
         if para.page_break_before && self.y < self.page_h - self.margin_top - 1.0 {
             self.new_page();
+        }
+        if self.draw_page.is_none() {
+            let index = self.pages.len().saturating_sub(1);
+            for name in &para.bookmarks {
+                self.bookmarks.entry(name.clone()).or_insert(index);
+            }
+            // Explicit page breaks split the paragraph across pages.
+            if para.words.iter().any(|w| w.page_break) {
+                let mut segment = para.clone();
+                segment.bookmarks.clear();
+                segment.section_break = None;
+                let mut first = true;
+                for chunk in para.words.split(|w| w.page_break) {
+                    if !first {
+                        self.new_page();
+                    }
+                    first = false;
+                    segment.words = chunk.to_vec();
+                    segment.page_break_before = false;
+                    if !segment.words.is_empty() || !segment.images.is_empty() {
+                        self.render_paragraph(&segment);
+                    }
+                }
+                self.apply_section_break(para);
+                return;
+            }
         }
         // Footnotes referenced here: reserve their height at the foot of
         // this page (moving to a fresh page when they cannot fit) and
@@ -1845,14 +2274,9 @@ impl DocxRenderer {
                     if let Some(page_notes) = self.page_footnotes.last_mut() {
                         page_notes.push((number, id, height));
                     }
-                    evaluated.words.push(DocxWord {
-                        text: number.to_string(),
-                        bold: false,
-                        italic: false,
-                        size: (size * 0.72).max(7.0),
-                        color: None,
-                        field: None,
-                    });
+                    evaluated
+                        .words
+                        .push(DocxWord::plain(number.to_string(), (size * 0.72).max(7.0)));
                 }
             }
             owned = evaluated;
@@ -1934,6 +2358,33 @@ impl DocxRenderer {
             self.render_image(image, para.align, para.rtl);
         }
         self.y -= space_after;
+        self.apply_section_break(para);
+    }
+
+    /// Section end (sectPr inside pPr): nextPage/oddPage/evenPage start
+    /// a fresh page; continuous and column breaks do not.
+    fn apply_section_break(&mut self, para: &DocxParagraph) {
+        if self.draw_page.is_some() {
+            return;
+        }
+        let Some(kind) = para.section_break.as_deref() else {
+            return;
+        };
+        let at_top = self.y >= self.page_h - self.margin_top - 1.0;
+        match kind {
+            "nextPage" if !at_top => self.new_page(),
+            "oddPage" | "evenPage" => {
+                if !at_top {
+                    self.new_page();
+                }
+                let display = self.display_page(self.pages.len().saturating_sub(1));
+                let want_odd = kind == "oddPage";
+                if (display % 2 == 1) != want_odd {
+                    self.new_page();
+                }
+            }
+            _ => {}
+        }
     }
 
     fn image_object(&mut self, rel_id: &str) -> Option<(lopdf::ObjectId, u32, u32)> {
@@ -2259,17 +2710,9 @@ impl DocxRenderer {
                                 word.size = word.size.min(9.0);
                             }
                             if i == 0 {
-                                note_para.words.insert(
-                                    0,
-                                    DocxWord {
-                                        text: format!("{number}."),
-                                        bold: false,
-                                        italic: false,
-                                        size: 9.0,
-                                        color: None,
-                                        field: None,
-                                    },
-                                );
+                                note_para
+                                    .words
+                                    .insert(0, DocxWord::plain(format!("{number}."), 9.0));
                             }
                             note_para.space_before = 0.0;
                             note_para.space_after = 2.0;
@@ -2288,8 +2731,12 @@ impl DocxRenderer {
         }
         self.draw_page_furniture();
         let page_count = self.pages.len() as u32;
+        let page_ids: Vec<lopdf::ObjectId> = (0..self.pages.len())
+            .map(|_| self.doc.new_object_id())
+            .collect();
+        let bookmarks = self.bookmarks.clone();
         let mut kids = Vec::with_capacity(self.pages.len());
-        for page in self.pages {
+        for (page_index, page) in self.pages.into_iter().enumerate() {
             let content = Content {
                 operations: page.ops,
             };
@@ -2308,13 +2755,52 @@ impl DocxRenderer {
                 }
                 resources.set("XObject", xo);
             }
-            let page_id = self.doc.add_object(dictionary! {
+            let mut annot_ids = Vec::new();
+            for annot in &page.links {
+                let action = match &annot.link {
+                    DocxLink::External(url) => dictionary! {
+                        "S" => "URI",
+                        "URI" => Object::string_literal(url.clone()),
+                    },
+                    DocxLink::Internal(name) => {
+                        let Some(&target) = bookmarks.get(name) else {
+                            continue;
+                        };
+                        let Some(&target_id) = page_ids.get(target) else {
+                            continue;
+                        };
+                        dictionary! {
+                            "S" => "GoTo",
+                            "D" => vec![
+                                Object::Reference(target_id),
+                                Object::Name(b"Fit".to_vec()),
+                            ],
+                        }
+                    }
+                };
+                let annot_id = self.doc.add_object(dictionary! {
+                    "Type" => "Annot",
+                    "Subtype" => "Link",
+                    "Rect" => annot.rect.iter().map(|v| Object::from(*v)).collect::<Vec<_>>(),
+                    "Border" => vec![0.into(), 0.into(), 0.into()],
+                    "A" => action,
+                });
+                annot_ids.push(Object::Reference(annot_id));
+            }
+            let page_id = page_ids[page_index];
+            let mut page_dict = dictionary! {
                 "Type" => "Page",
                 "Parent" => self.pages_id,
                 "MediaBox" => vec![0.into(), 0.into(), self.page_w.into(), self.page_h.into()],
                 "Resources" => resources,
                 "Contents" => content_id,
-            });
+            };
+            if !annot_ids.is_empty() {
+                page_dict.set("Annots", annot_ids);
+            }
+            self.doc
+                .objects
+                .insert(page_id, Object::Dictionary(page_dict));
             kids.push(Object::Reference(page_id));
         }
         self.doc.objects.insert(
@@ -2375,7 +2861,9 @@ fn read_docx_entry(
 /// Convert a Microsoft Word `.docx` document into a multi-page selectable
 /// PDF (100% pure Rust). Headings, lists, alignment, RTL paragraphs,
 /// simple tables, embedded images, headers/footers with PAGE/NUMPAGES
-/// fields, and footnotes are carried over; everything is
+/// fields, footnotes, hyperlinks, style/theme colours, highlight,
+/// standard font families, and explicit page/section breaks are
+/// carried over; everything is
 /// read in memory with size caps (zero disk extraction).
 pub fn docx_to_pdf(input: &Path, output: &Path) -> Result<u32> {
     let (pages, has_numpages) = docx_to_pdf_inner(input, output, None)?;
@@ -2398,8 +2886,11 @@ fn docx_to_pdf_inner(
             PdfError::InvalidInput("Not a valid .docx archive (missing word/document.xml)".into())
         })?;
     let document_xml = String::from_utf8_lossy(&document_xml).into_owned();
+    let theme = read_docx_entry(&mut archive, "word/theme/theme1.xml", MAX_DOCX_XML_BYTES)
+        .map(|b| parse_docx_theme(&String::from_utf8_lossy(&b)))
+        .unwrap_or_default();
     let styles = read_docx_entry(&mut archive, "word/styles.xml", MAX_DOCX_XML_BYTES)
-        .map(|b| parse_docx_styles(&String::from_utf8_lossy(&b)))
+        .map(|b| parse_docx_styles(&String::from_utf8_lossy(&b), &theme))
         .unwrap_or_default();
     let numbering = read_docx_entry(&mut archive, "word/numbering.xml", MAX_DOCX_XML_BYTES)
         .map(|b| parse_docx_numbering(&String::from_utf8_lossy(&b)))
@@ -2411,6 +2902,11 @@ fn docx_to_pdf_inner(
     )
     .map(|b| parse_docx_rels(&String::from_utf8_lossy(&b)))
     .unwrap_or_default();
+    let ctx = DocxParseCtx {
+        styles,
+        theme,
+        rels: rels.clone(),
+    };
     let mut media: std::collections::HashMap<String, Vec<u8>> = std::collections::HashMap::new();
     let media_names: Vec<String> = archive
         .file_names()
@@ -2432,7 +2928,7 @@ fn docx_to_pdf_inner(
     }
 
     let section = parse_docx_section(&document_xml);
-    let blocks = parse_docx_blocks(&document_xml, &styles);
+    let blocks = parse_docx_blocks(&document_xml, &ctx);
     let even_odd = read_docx_entry(&mut archive, "word/settings.xml", MAX_DOCX_XML_BYTES)
         .map(|b| xml_flag(&String::from_utf8_lossy(&b), "w:evenAndOddHeaders"))
         .unwrap_or(false);
@@ -2446,7 +2942,7 @@ fn docx_to_pdf_inner(
                 && let Some(bytes) = read_docx_entry(archive, path, MAX_DOCX_XML_BYTES)
             {
                 let xml = String::from_utf8_lossy(&bytes).into_owned();
-                parts.insert(kind.clone(), parse_docx_blocks(&xml, &styles));
+                parts.insert(kind.clone(), parse_docx_blocks(&xml, &ctx));
             }
         }
         parts
@@ -2454,7 +2950,7 @@ fn docx_to_pdf_inner(
     let headers = load_parts(&mut archive, &section.header_refs);
     let footers = load_parts(&mut archive, &section.footer_refs);
     let footnotes = read_docx_entry(&mut archive, "word/footnotes.xml", MAX_DOCX_XML_BYTES)
-        .map(|b| parse_docx_footnotes(&String::from_utf8_lossy(&b), &styles))
+        .map(|b| parse_docx_footnotes(&String::from_utf8_lossy(&b), &ctx))
         .unwrap_or_default();
     // NUMPAGES anywhere needs the total before rendering: two passes.
     let has_numpages = {
@@ -2483,6 +2979,14 @@ fn docx_to_pdf_inner(
         ("F2", "Helvetica-Bold"),
         ("F3", "Helvetica-Oblique"),
         ("F4", "Helvetica-BoldOblique"),
+        ("F5", "Times-Roman"),
+        ("F6", "Times-Bold"),
+        ("F7", "Times-Italic"),
+        ("F8", "Times-BoldItalic"),
+        ("F9", "Courier"),
+        ("F10", "Courier-Bold"),
+        ("F11", "Courier-Oblique"),
+        ("F12", "Courier-BoldOblique"),
     ] {
         let id = doc.add_object(dictionary! {
             "Type" => "Font",
@@ -2524,6 +3028,7 @@ fn docx_to_pdf_inner(
         footnote_counter: 0,
         total_pages_hint,
         draw_page: None,
+        bookmarks: std::collections::HashMap::new(),
     };
     renderer.new_page();
 
@@ -2535,14 +3040,7 @@ fn docx_to_pdf_inner(
         let empty = DocxParagraph {
             words: ["(Empty", "Word", "document)"]
                 .into_iter()
-                .map(|t| DocxWord {
-                    text: t.to_string(),
-                    bold: false,
-                    italic: false,
-                    size: 11.0,
-                    color: None,
-                    field: None,
-                })
+                .map(|t| DocxWord::plain(t.to_string(), 11.0))
                 .collect(),
             line_spacing: 1.0,
             ..Default::default()
